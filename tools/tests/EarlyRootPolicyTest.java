@@ -749,6 +749,41 @@ public class EarlyRootPolicyTest {
         check(EarlyRootPolicy.earlyLoadAuthorized(DZIF_FP, DEFEX_V2_KSUD),
                 "the owner authorized the DEFEX v2 DZIF pair for an early attempt"
                         + " on 2026-10-18");
+        final String OWO_FP = "samsung/pa3qxxx/pa3q:17/CP2A.260605.016/"
+                + "S938BXXUCDZIF_OWOCDZIF:user/release-keys";
+        final String OWO_KSUD =
+                "be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591";
+        check(EarlyRootPolicy.earlyLoadFirmwareListed(OWO_FP)
+                        && EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_KSUD),
+                "the exact distributed OWO transient pair may be armed");
+        check(!EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, REPAIRED_KSUD)
+                        && !EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, DEFEX_V2_KSUD)
+                        && !EarlyRootPolicy.earlyLoadAuthorized(DZIF_FP, OWO_KSUD)
+                        && !EarlyRootPolicy.earlyLoadAuthorized(OWO_FP,
+                                "f680f959472e994110eb1281d6aa47ed3cd934ae5775f5e9e378a2e946ae69e3"),
+                "OWO does not inherit an OXM daemon or the panicked pair");
+        in = ready();
+        in.deviceFingerprint = OWO_FP;
+        in.ksudSha256 = OWO_KSUD;
+        in.armRecord = EarlyRootPolicy.formatArm(ARMED_BOOT,
+                EarlyRootPolicy.EXPECTED_JOB_ID, NS, 15_000L, 1, CODE, NAME,
+                OWO_KSUD, OWO_FP, 300_000L, 1759000000000L, GEN);
+        in.qualificationRecord = AutoRootPolicy.formatQualification(CODE, NAME,
+                OWO_KSUD, OWO_FP, QUAL_BOOT, 1759000000000L, false, QUAL_BOOT);
+        check(EarlyRootPolicy.evaluate(in).allow,
+                "OWO arm and dispatch use the same fingerprint and pinned daemon");
+        in.cycleRecord = claimedCycle(EarlyRootPolicy.TRIGGER_JOB, BOOT);
+        in.role = EarlyRootPolicy.ROLE_CLAIMED_RUN;
+        check(EarlyRootPolicy.evaluate(in).allow,
+                "the claimed OWO run passes the same exact-pair gate");
+        in.ksudSha256 = DEFEX_V2_KSUD;
+        check(!EarlyRootPolicy.evaluate(in).allow,
+                "a changed daemon refuses after OWO arming");
+        in.ksudSha256 = OWO_KSUD;
+        in.journalRecord = EarlyRootPolicy.formatJournal(BOOT,
+                AutoRootPolicy.PHASE_STARTED, 1, true);
+        check(!EarlyRootPolicy.evaluate(in).allow,
+                "a previously started native OWO run cannot repeat");
         check(!EarlyRootPolicy.earlyLoadAuthorized("other/firmware", DEFEX_V2_KSUD),
                 "the DEFEX v2 authorization does not travel to another firmware");
         check(!EarlyRootPolicy.earlyLoadAuthorized(DZIF_FP,

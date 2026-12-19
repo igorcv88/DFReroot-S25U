@@ -154,8 +154,11 @@ overwritten; Wallet or STRONG regress.
   `docs/POSTFLASH_TRANSPORT_REVIEW.md` holds the detail. Qualify separately,
   after the manual chain is proven. Not with permissive SELinux or a generic
   relabel.
-- **Early Integrated Root.** Physical proof still pending, and a prior run
-  panicked in KernelSU's manager scanner. Stays disarmed.
+- **Early Integrated Root.** The exact current OWO pair was authorized for a
+  one-shot physical trial on 2026-12-19. A different DZIF pair panicked in
+  KernelSU's manager scanner; authorization is not physical qualification.
+  Test Early Root alone first, then the optional pre-unlock soft reboot; three
+  consecutive clean boots are required for a consolidated PASS.
 - **Auto Root.** Off until Gates 1–4 all pass.
 - **A ZTO-exclusive gate.** The property names are known
   (`ro.boot.sales_code`, `ro.csc.sales_code`, `ro.boot.carrierid`) but the
@@ -172,3 +175,29 @@ CI proves host logic, compilation and packaging. It proves nothing about
 `system_server`, the Samsung linker, kernel stability under the LKM, Wallet
 acceptance, or the durability of the `packages.xml` edit. Preserving Wallet and
 STRONG is a **stop condition**, not a property static analysis can demonstrate.
+
+The earlier offline daemon rows document `ea71739...`; the current transient
+DFR asset is 5,819,432 bytes with SHA-256 `be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591`
+(imported in PR #104). Neither the old offline rows nor Auto Root acceptance
+qualify this daemon's early-load timing or its pre-unlock soft reboot.
+
+## 2026-12-19 physical sequence
+
+On a full boot, first test Auto Root followed by an immediate manual Apply
+Modules request, without waiting for BootChecker. Record `[DFR][SOFT_REBOOT]`,
+`[DFR][SOFT_REBOOT_HEALTH]`, the current `boot_id`, post-root status and the
+framework's return. Next arm and test Early Root without the chained option.
+Only after that run passes should a separate full boot test the chained option.
+In each soft-reboot test, observe the same boot for at least five minutes after
+the framework returns; inspect CrashRecovery, rollback and full-reboot reasons.
+Three consecutive Early Root boots without a relevant `_KP` entry are needed
+for physical PASS, including an observation of the following boot.
+
+The existing collection scripts are `tools/earlyroot_collect_timeline.sh` and
+`tools/earlyroot_collect_pass.sh`; use their existing device instructions in
+`docs/EARLY_ROOT.md`. For a short immediate log capture on the device:
+
+```sh
+su -c 'cat /proc/sys/kernel/random/boot_id; cat /data/system/dfreroot-post-root'
+logcat -d -v threadtime -s DFReroot:* > /sdcard/Download/DFR_early_softreboot.log
+```
