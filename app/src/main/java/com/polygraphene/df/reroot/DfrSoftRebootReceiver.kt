@@ -3,8 +3,6 @@ package com.polygraphene.df.reroot
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.PowerManager
-import android.os.SystemClock
 import android.util.Log
 
 /**
@@ -48,16 +46,15 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
             return
         }
         val requestBootId = intent.getStringExtra(RootNotifier.EXTRA_BOOT_ID) ?: ""
-        val waitForHealth = intent.getBooleanExtra(EXTRA_WAIT_FOR_BOOT_HEALTH, false)
         /*
          * onReceive runs on the main thread of a process that is, on this
-         * firmware, system_server. Hashing a 6.5 MB binary and waiting on a shell
+         * firmware, system_server. Hashing a 6.5 MB binary and opening a shell
          * there would block it; a blocked system_server main thread is a watchdog
          * reboot. So nothing below this line runs here.
          */
         Thread({
             try {
-                dispatch(context.applicationContext, requestBootId, waitForHealth)
+                dispatch(context.applicationContext, requestBootId)
             } catch (t: Throwable) {
                 Log.e(TAG, "[DFR][SOFT_REBOOT] FAIL unexpected: $t", t)
                 RootNotifier.notifySoftReboot(
@@ -69,8 +66,7 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         }, "dfr-softreboot").start()
     }
 
-    private fun dispatch(context: Context, requestBootId: String,
-                         waitForHealth: Boolean) {
+    private fun dispatch(context: Context, requestBootId: String) {
         /*
          * Two taps in quick succession give two receiver threads, and both could
          * clear the policy before either had written the lock. The persistent lock
@@ -94,40 +90,9 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         val inputs = SoftRebootPolicy.Inputs()
         inputs.currentBootId = bootId
         inputs.requestBootId = requestBootId
-        /*
-         * Scope first, then measure.
-         *
-         * The boot-health handshake is an OEM mechanism, so on a device that does
-         * not assert this target's model or codename there is nothing here to
-         * measure and AGENTS.md section 1 says it takes the unchanged upstream
-         * path. Inferring that from the properties alone was not enough: a failed
-         * SystemProperties lookup read UNKNOWN and refused the dispatch, and a ROM
-         * reusing one of those names read "partially present" and refused it too -
-         * on a path that previously made none of these readings. So an unrelated
-         * device gets no sweep, no gate, no record and no observer.
-         *
-         * Unreadable identity counts as in scope (see targetAnchorAsserted): "I
-         * could not tell what device this is" must not be what disables a check.
-         *
-         * In scope, it is ONE reading used twice: it decides the gate below, and
-         * it becomes the pre-teardown half of the record. Two readings would mean
-         * the state that permitted the dispatch and the state the record reports
-         * are different states, and the value of this record is that it says what
-         * the decision was made on. The state can still move before the exec,
-         * which is what the boundary re-read further down is for.
-         */
+        // Capture the OEM state once before dispatch. It is diagnostic only.
         val anchorAsserted = SoftRebootHealth.targetAnchorAsserted()
-        var healthSnapshot = if (anchorAsserted) SoftRebootHealth.snapshot() else null
-        if (waitForHealth && anchorAsserted && healthSnapshot != null) {
-            // A stale broadcast must not stay alive waiting for another boot.
-            if (requestBootId.isEmpty() || requestBootId != bootId) {
-                Log.i(TAG, "[DFR][SOFT_REBOOT_WAIT] REFUSED stale or absent boot_id")
-                return
-            }
-            healthSnapshot = awaitBootHealth(context, bootId, healthSnapshot) ?: return
-        }
-        // The automatic wait may last two minutes. Authorisation must describe
-        // the state after it, especially the live SELinux mode and boot lock.
+        val healthSnapshot = if (anchorAsserted) SoftRebootHealth.snapshot() else null
         inputs.postRootRecord = readPostRoot()
         inputs.liveSelinux = DfrRootCoordinator.readLiveSelinux()
         inputs.lockRecord = AutoRootStore.softRebootLock()
@@ -328,38 +293,9 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
                 )
                 return
             }
-            /*
-             * The gate again, at the boundary it actually guards.
-             *
-             * The snapshot above decided the dispatch, and since then this code
-             * has staged a helper, built a root transport, taken a privileged
-             * shell, hashed two candidates and written a durable claim - easily
-             * seconds. The point of the gate is not to add a teardown to a boot
-             * that is already going wrong, and a reading taken before all of that
-             * can miss a CrashRecovery that started in the middle of it.
-             *
-             * So the decision snapshot stays in the pre half, unchanged - it is
-             * what authorised this - and a fresh reading decides whether the exec
-             * still happens. A refusal here gets its own exec outcome, because
-             * "it was never allowed" and "it was allowed and then was not" send
-             * the next investigation to different places.
-             */
+            // Record a fresh boundary reading without withholding the verified exec.
             val finalVerdict = SoftRebootHealth.liveVerdict()
-            if (!SoftRebootHealthPolicy.permitsDispatch(finalVerdict)) {
-                Log.e(TAG, "[DFR][SOFT_REBOOT] REFUSED boot health moved to $finalVerdict" +
-                    " before the exec")
-                SoftRebootHealth.recordExecOutcome(
-                    bootId, SoftRebootHealthPolicy.EXEC_REFUSED_HEALTH
-                )
-                RootNotifier.notifySoftReboot(
-                    context, context.getString(R.string.notif_soft_reboot_refused),
-                    "the firmware's boot-health state changed to $finalVerdict between the" +
-                        " decision and the handover, so nothing was executed. Root is" +
-                        " unaffected, but this boot's one dispatch claim is already spent:" +
-                        " a retry needs a full reboot."
-                )
-                return
-            }
+            Log.i(TAG, "[DFR][SOFT_REBOOT_HEALTH] BEFORE_EXEC=$finalVerdict boot_id=$bootId")
         }
         if (refuseWithoutTrace(context, bootId, "EXEC_ENTER path=${decision.binaryPath}",
                 claimSpent = true)) {
@@ -466,76 +402,6 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         }
     }
 
-    /** The automatic request waits for the OEM handshake; manual taps are immediate. */
-    private fun awaitBootHealth(
-        context: Context, bootId: String, initial: SoftRebootHealthPolicy.Snapshot
-    ): SoftRebootHealthPolicy.Snapshot? {
-        val wakeLock = try {
-            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DFReroot:softreboot-wait")
-                .apply {
-                    setReferenceCounted(false)
-                    acquire(BOOT_HEALTH_WAIT_MS + WAKELOCK_MARGIN_MS)
-                }
-        } catch (t: Throwable) {
-            Log.e(TAG, "[DFR][SOFT_REBOOT_WAIT] REFUSED no wake lock", t)
-            RootNotifier.notifySoftReboot(context,
-                context.getString(R.string.notif_soft_reboot_refused),
-                "automatic soft reboot could not keep the boot-health wait awake")
-            return null
-        }
-        try {
-            val started = SystemClock.elapsedRealtime()
-            var snapshot = initial
-            var lastDetails: String? = null
-            while (true) {
-                val elapsed = SystemClock.elapsedRealtime() - started
-                val verdict = SoftRebootHealthPolicy.verdict(snapshot)
-                val decision = SoftRebootHealthPolicy.waitDecision(
-                    verdict, elapsed, BOOT_HEALTH_WAIT_MS)
-                val phase = if (decision == SoftRebootHealthPolicy.WAIT) "WAITING" else decision
-                val details = SoftRebootHealth.snapshotDetails(snapshot)
-                // Before waiting or dispatching, persist the exact values behind the verdict.
-                // Repeated polls write only when the snapshot changes or the wait ends.
-                if (lastDetails != details || decision != SoftRebootHealthPolicy.WAIT) {
-                    val failure = AutoRootStore.writeSoftRebootWait(
-                        SoftRebootHealth.waitRecord(bootId, phase, elapsed, snapshot))
-                    if (failure != null) {
-                        Log.e(TAG, "[DFR][SOFT_REBOOT_WAIT] REFUSED trace write: $failure")
-                        RootNotifier.notifySoftReboot(context,
-                            context.getString(R.string.notif_soft_reboot_refused),
-                            "the automatic boot-health record could not be written ($failure)")
-                        return null
-                    }
-                    lastDetails = details
-                }
-                if (decision == SoftRebootHealthPolicy.ALLOW) {
-                    Log.i(TAG, "[DFR][SOFT_REBOOT_WAIT] READY after ${elapsed}ms " + details)
-                    return snapshot
-                }
-                if (decision != SoftRebootHealthPolicy.WAIT) {
-                    Log.i(TAG, "[DFR][SOFT_REBOOT_WAIT] $decision after ${elapsed}ms " + details)
-                    RootNotifier.notifySoftReboot(context,
-                        context.getString(R.string.notif_soft_reboot_refused),
-                        "automatic soft reboot stopped: $decision ($verdict); root is unaffected")
-                    return null
-                }
-                Thread.sleep(BOOT_HEALTH_POLL_MS)
-                if (DfrRootCoordinator.readBootId() != bootId) {
-                    Log.e(TAG, "[DFR][SOFT_REBOOT_WAIT] REFUSED boot_id changed")
-                    return null
-                }
-                snapshot = SoftRebootHealth.snapshot()
-            }
-        } finally {
-            try {
-                wakeLock.release()
-            } catch (t: Throwable) {
-                Log.e(TAG, "[DFR][SOFT_REBOOT_WAIT] wake lock release failed", t)
-            }
-        }
-    }
-
     /**
      * Write the pre-operation breadcrumb, or refuse the operation.
      *
@@ -606,11 +472,6 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
 
         const val ACTION_APPLY_MODULES =
             "com.polygraphene.df.reroot.action.APPLY_MODULES_SOFT_REBOOT"
-        const val EXTRA_WAIT_FOR_BOOT_HEALTH =
-            "com.polygraphene.df.reroot.extra.WAIT_FOR_BOOT_HEALTH"
-        const val BOOT_HEALTH_WAIT_MS = 120_000L
-        const val BOOT_HEALTH_POLL_MS = 1_000L
-        const val WAKELOCK_MARGIN_MS = 15_000L
 
         /** KernelSU's own daemon path, offered as a candidate but never trusted. */
         const val ADB_KSUD = "/data/adb/ksud"

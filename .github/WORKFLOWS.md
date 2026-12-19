@@ -21,3 +21,13 @@ The October 2026 `dzif-defex-apk-review.yml` and `postflash-apk-review.yml` sign
 The Companion remains useful, even after DirtyFrag's POST_ROOT success. The current interactive provider-detection / RMG-reuse path uses it. It is **not** the native exploit or the POST_ROOT completion mechanism. Avoid uninstalling it while the existing RMG provider remains in use until the next cold-boot behavior has been verified without relying on it.
 
 Deleting a workflow YAML does not erase its historical runs from GitHub's Actions UI; the historical items may remain visible under the workflow history.
+
+## Temporary owner-signed physical preview
+
+After PR CI passes, manually dispatch `ci.yml` on the review branch with
+`preview=true`. The existing build job reruns with the repository signing key
+only for that manual dispatch, uploads `df_reroot.apk`, `df_installer.apk` and
+`SHA256SUMS` as a seven-day Actions artifact, and does not tag or publish a
+release. Ordinary PR builds use only a throwaway key and upload no APK. The
+preview version uses the next patch's versionCode with `-preview` in the name;
+confirm the installed versionCode before installing in place.

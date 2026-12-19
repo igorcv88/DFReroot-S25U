@@ -1054,7 +1054,12 @@ public final class EarlyRootPolicy {
             // docs/EARLY_ROOT.md records the decision.
             artefactKey(
                     "samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OXMCDZIF:user/release-keys",
-                    "89eb37bd8a3b9c5e9f7e7391ccacf634bf6391cf3c8f6a305a7e7eb54e8a4a9e"));
+                    "89eb37bd8a3b9c5e9f7e7391ccacf634bf6391cf3c8f6a305a7e7eb54e8a4a9e"),
+            // Owner decision 2026-12-19: authorize one early-load trial of the
+            // exact distributed OWO transient pair. Authorization is not physical PASS.
+            artefactKey(
+                    "samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys",
+                    "be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591"));
 
     private EarlyRootPolicy() {}
 

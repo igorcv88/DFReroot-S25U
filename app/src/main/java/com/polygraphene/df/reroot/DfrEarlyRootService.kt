@@ -394,18 +394,11 @@ class DfrEarlyRootService : Service() {
             Log.e(TAG, "[DFR][EARLY_ROOT] journal phase=$phase was not persisted:" +
                 " $journalFailure")
         }
-        // The verdict, where a human can see it. Never a gate: see RootNotifier.
+        // Persist and dispatch the optional chain before offering a manual action.
+        val chainedSoftReboot = chainSoftReboot(context, bootId, result.success)
         try {
-            /*
-             * No Apply Modules action from this path. See RootNotifier: the
-             * soft reboot is a physical FAIL twice with an unmeasured cause, and
-             * offering it from a path with no evidence at all, mid-boot, is
-             * inviting a tap at the worst moment. The verdict itself is still
-             * posted - an unattended run that says nothing is the defect the
-             * notifier exists for.
-             */
             RootNotifier.notifyRunVerdict(context, result, "earlyroot",
-                offerApplyModules = false)
+                offerApplyModules = !chainedSoftReboot)
         } catch (t: Throwable) {
             Log.e(TAG, "[DFR][EARLY_ROOT] cannot post the verdict notification: $t")
         }
@@ -418,27 +411,14 @@ class DfrEarlyRootService : Service() {
                 " selinux=${result.liveSelinux} phase=$phase" +
                 " native_started=${result.nativeStarted} reason=${result.reason}")
         }
-        /*
-         * On BOTH paths, and dispatching only on DISPATCH.
-         *
-         * Calling it only under `result.success` made
-         * CHAIN_SOFT_REBOOT_ROOT_INCOMPLETE unreachable in production - modelled
-         * and tested but dead, so a failed run recorded nothing about why this
-         * boundary did not hand over. A dead branch reads as a check
-         * (AGENTS.md 5), and the step's own contract is that it is written on
-         * every outcome. Found by Codex review on PR #81.
-         */
-        chainSoftReboot(context, bootId, result.success)
     }
 
     /**
      * Hand this boot to the soft reboot, if the owner ticked the box when they
      * armed it.
      *
-     * The handoff still happens immediately after post-root. The receiver now
-     * waits for the OEM boot-health handshake to converge before it attempts a
-     * teardown (owner's follow-up after the 2026-10-17 physical refusal).
-     * This service does not read a boot phase or duplicate that receiver's gate.
+     * The handoff occurs after post-root, without waiting for an OEM boot phase.
+     * The receiver independently verifies root, boot identity and daemon bytes.
      *
      * ## Why this is a broadcast and not a call
      *
@@ -456,10 +436,9 @@ class DfrEarlyRootService : Service() {
      * one shape that could turn a module re-apply into a second chain run.
      * Pointing at the receiver from here adds no such path.
      *
-     * The handoff is a request, not permission. The receiver's bounded wait
-     * and its existing final boundary gate decide whether it may execute.
+     * The handoff is a request, not permission. The receiver independently verifies root and the pinned daemon before exec.
      */
-    private fun chainSoftReboot(context: Context, bootId: String, rootSucceeded: Boolean) {
+    private fun chainSoftReboot(context: Context, bootId: String, rootSucceeded: Boolean): Boolean {
         val armRecord = try {
             EarlyRootStore.readArm()
         } catch (t: Throwable) {
@@ -490,23 +469,24 @@ class DfrEarlyRootService : Service() {
                 " trace was not persisted ($traceFailure); a teardown with no" +
                 " pre-operation attribution is the absence-as-permission this" +
                 " record exists to prevent")
-            return
+            return false
         }
         if (EarlyRootPolicy.CHAIN_SOFT_REBOOT_DISPATCH != verdict) {
             Log.i(TAG, "[DFR][EARLY_ROOT] SOFT_REBOOT_CHAIN=$verdict boot_id=$bootId")
-            return
+            return false
         }
         try {
             context.sendBroadcast(
                 Intent(context, DfrSoftRebootReceiver::class.java)
                     .setAction(DfrSoftRebootReceiver.ACTION_APPLY_MODULES)
-                    .putExtra(DfrSoftRebootReceiver.EXTRA_WAIT_FOR_BOOT_HEALTH, true)
                     .putExtra(RootNotifier.EXTRA_BOOT_ID, bootId)
             )
             Log.i(TAG, "[DFR][EARLY_ROOT] SOFT_REBOOT_CHAIN=$verdict boot_id=$bootId" +
                 " (dispatched to DfrSoftRebootReceiver, which re-derives every gate)")
+            return true
         } catch (t: Throwable) {
             Log.e(TAG, "[DFR][EARLY_ROOT] SOFT_REBOOT_CHAIN broadcast failed: $t", t)
+            return false
         }
     }
 

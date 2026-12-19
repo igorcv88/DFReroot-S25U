@@ -97,20 +97,8 @@ object RootNotifier {
         context: Context,
         result: DfrRootCoordinator.Result,
         who: String,
-        /*
-         * Whether the verdict may carry the Apply Modules action.
-         *
-         * Default true, so the button and Auto Root are unchanged. The early-boot
-         * dispatch passes false, and that is not timidity about a notification:
-         * POST_SOFT_REBOOT_STABILITY is a physical FAIL twice with a cause
-         * AGENTS.md 3.6.2 states nobody has measured, and the early path's own
-         * stability has no evidence at all. Offering the known-failing operation
-         * from the unproven path - while the boot animation is still running, to
-         * an owner who has just watched the device come up - would be inviting a
-         * tap at the worst available moment. It becomes an offer again when the
-         * early path has runs behind it, which is the owner's decision to make
-         * in the open.
-         */
+        /* The early path omits the manual action when its automatic request
+         * has already been sent to the shared receiver. */
         offerApplyModules: Boolean = true,
     ) {
         val b = base(context)

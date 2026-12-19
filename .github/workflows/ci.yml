@@ -10,6 +10,11 @@ name: CI
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      preview:
+        description: 'Build a temporary owner-signed APK for physical testing'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -239,3 +244,43 @@ jobs:
 
       - name: Build provenance record
         run: ./tools/repro_report.sh
+
+      # Only an explicit owner dispatch may use the installation key. PR builds
+      # retain their throwaway key and never expose installable review artifacts.
+      - name: Prepare owner-signed preview
+        if: github.event_name == 'workflow_dispatch' && inputs.preview
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64"
+          git fetch --tags
+          git tag -l > "$RUNNER_TEMP/tags"
+          sh tools/resolve_release_version.sh '' branch "$GITHUB_REF_NAME" \
+            "$RUNNER_TEMP/tags" > "$RUNNER_TEMP/preview-version"
+          . "$RUNNER_TEMP/preview-version"
+          echo "DFR_VERSION_NAME=${VER}-preview" >> "$GITHUB_ENV"
+          echo "DFR_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/preview.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/preview.jks" >> "$GITHUB_ENV"
+
+      - name: Build and audit owner-signed preview
+        if: github.event_name == 'workflow_dispatch' && inputs.preview
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./build.sh
+          ./tools/ci_build_audit.sh
+          sha256sum df_reroot.apk df_installer.apk > SHA256SUMS
+
+      - name: Upload temporary owner-signed preview
+        if: github.event_name == 'workflow_dispatch' && inputs.preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: dfr-preview-${{ github.sha }}
+          path: |
+            df_reroot.apk
+            df_installer.apk
+            SHA256SUMS
+          retention-days: 7

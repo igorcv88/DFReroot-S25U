@@ -482,3 +482,16 @@ SHA-256. The provenance records the LF digest — what `git show :<path>` produc
   answered (`0444`, read without root from `u:r:shell:s0`); the SELinux half is
   not, and `shell` does not stand in for `system_server`. This build's own
   startup line answers it on the next install — no manual probe required.
+
+## Early Root and immediate soft reboot, decision 2026-12-19
+
+The exact OWO fingerprint and pinned transient ksud digest
+`be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591`
+are authorized for a one-shot Early Root trial. The current 5,819,432-byte
+asset was imported in DFR PR #104 from RMGLabs-Payloads run `43339120879`,
+with the corrected embedded module and `throne-tracker-serialise` provenance
+recorded in `docs/EARLY_ROOT.md` §11. The older `ea71739...` table above
+records the preceding daemon and is not the currently distributed identity.
+This authorization does not confer physical PASS. After verified root, Apply
+Modules can dispatch without waiting for BootChecker; OEM state is still
+recorded before and after restart. The prior rollback incident remains open.

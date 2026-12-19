@@ -68,25 +68,14 @@ prerequisites exist" is answered. The question this path opens is the next one:
 EARLY_JOB -> POST_ROOT_COMPLETE, before BOOT_COMPLETED, in one boot_id
 ```
 
-That and nothing more. Specifically **not** in scope here, and deliberately not
-implemented in this path:
+That early implementation did not yet include the optional soft-reboot chain.
+Since 2026-10-15, the arm record can explicitly request it. Under the owner's
+2026-12-19 decision, successful Early Root without a chained dispatch offers
+the manual Apply Modules action. An armed chain hands off immediately after
+post-root to the same receiver, which records OEM boot-health but does not wait
+for convergence. The old rollback and `lmkd` incidents remain open and require
+separate physical validation of the early-load and pre-unlock teardown paths.
 
-- the KernelSU module lifecycle, ReZygisk, LSPosed, Zygisk-dependent modules;
-- any framework restart, soft reboot or `ksud soft-reboot` dispatch;
-- a persistent "always root early" switch.
-
-The verdict notification an early run posts also carries **no** Apply Modules
-action, unlike the button's and Auto Root's. Suppressing it is not timidity about
-a notification: it is one tap, offered mid-boot to an owner who has just watched
-the device come up, for an operation that is a physical FAIL twice. It becomes an
-offer again when this path has runs behind it.
-
-The reason is attribution. `POST_SOFT_REBOOT_STABILITY` is a physical **FAIL**
-twice (a `bootchecker_timeout` rollback, and an `lmkd` stall 66 minutes later),
-and AGENTS.md 3.6.2 records that the cause of the first is still an open
-question nobody has measured. Stacking a userspace teardown on top of an
-unproven early root would make the next failure impossible to attribute to
-either half. One thing at a time, each with its own record.
 
 ## 3. Why it is not Auto Root with one condition relaxed
 
@@ -597,24 +586,17 @@ the arming dialog's soft-reboot box was ticked for that boot. Leaving the old
 text would have made the specialised document deny a feature `AGENTS.md` §3.6.2
 already describes.
 
-The contract as it actually stands, in three states, because they are three
-different outcomes (3.7) and only the first is the old behaviour:
+The current contract (owner decision, 2026-12-19):
 
 | opt-in | what happens |
 |---|---|
-| **OFF** (the default; box unticked, or an arm record from a build without the field) | exactly the old boundary. The path ends at `POST_ROOT_COMPLETE`, nothing restarts userspace, and the verdict notification still carries no Apply Modules action. The chain records `EARLY_ROOT_CHAIN_SOFT_REBOOT=…NOT_REQUESTED` and stops. |
-| **ON, and the receiver's gates pass** | the handoff is broadcast and the receiver re-derives every permission it has always re-derived - the same-boot post-root record, the per-boot one-shot lock, the ksud digest, the `transport_fix` marker and the firmware boot-health verdict. Nothing was loosened to make this reachable. |
-| **ON, and the firmware boot-health verdict is not `CONVERGED`** | the receiver refuses, **and the refusal happens in `precheck()`, before `AutoRootStore.claimSoftReboot()`** - so the boot's one-shot attempt is NOT spent. What the current code does not do is come back: there is no retry and no re-evaluation, so the observable outcome is root PASS with modules unapplied, i.e. the manual tap this was meant to remove. That branch is live, untested end to end, and is this section's open item. |
+| **OFF** | Root completes, no automatic soft reboot. A successful Early Root verdict offers the manual Apply Modules action. |
+| **ON** | After post-root completion and a durable chain record, the service broadcasts to the shared receiver. It rechecks boot identity, post-root status, SELinux, transport and daemon identity, persists pre-exec evidence, then invokes the pinned `ksud soft-reboot`. No BootChecker wait or minimum uptime applies. The manual action is withheld once the chain broadcasts. |
 
-The third row is not hypothetical on this firmware. Convergence requires
-`sys.boot_completed=1`, `dev.bootcomplete=1`, `dev.platform_bootcomplete=1`,
-zygote `running` **and both** `init.svc.bootchecker` and
-`init.svc.bootchecker-bootc` reading `stopped`
-(`SoftRebootHealthPolicy.verdict()`). The chain reaches `POST_ROOT_COMPLETE`
-around 22-28 s, and a `bootchecker`-binary process was observed alive across
-ktime 27000 in one boot - service unidentified, so this does not prove a refusal,
-but it is exactly why the owed read of those two properties is the measurement
-that decides whether the opt-in works at all rather than a detail.
+`BOOT_HEALTH_PENDING`, `UNKNOWN` and `CRASH_RECOVERY` remain distinct diagnostic
+states. They alone cannot prevent or delay a verified soft reboot. The
+historical 2026-10-17 refusal and the later 120 s wait are retained in the
+incident history; neither is the current dispatch contract.
 
 **And the pre-unlock risk is accepted knowingly or not at all.**
 `DfrSoftRebootReceiver` had to be marked `android:directBootAware="true"` for the
@@ -798,6 +780,22 @@ promoted by the decision itself. The previous `3861dbd4…` entry is retained.
 The arming refusal text no longer says that any unlisted pair "ended in a
 kernel panic": that was true only of `f680f959…`, and it misreported every new
 daemon as the one that panicked.
+
+**Owner decision, 2026-12-19 (DZIF OWO):** authorize one early-load trial for
+`samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys`
+with daemon SHA-256
+`be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591`.
+The 5,819,432-byte asset matches the C, Kotlin and JSON pins. It was imported
+from RMGLabs-Payloads build `43339120879` by the importer added in DFR PR #104;
+that importer checked SHA256SUMS, ELF build IDs, the embedded module and the
+compiled transient/secure-late-load attestation. The embedded module SHA-256
+`4b8965cdd3c733315c84767d3d26c1f71eaec9071b07d13fa08940bd4fe8731c`
+corresponds to the corrected module already recorded in the OWO evidence;
+its provenance lists `throne-tracker-serialise` and the coalescing workqueue
+fix. This authorization is permission for a first physical trial. Auto Root
+PASS and OXM's earlier boots do not qualify the OWO early window. Record three
+consecutive clean boots before promoting it to physical PASS; run the chained
+soft reboot only after the isolated Early Root test passes.
 
 ### What three boots are for
 
