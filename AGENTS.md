@@ -523,8 +523,9 @@ captured during a run that then rolls back.
 Either way it is not a clearance. An unexplained, non-deterministic firmware
 reboot is a worse thing to automate than an understood one, so this measurement
 did not make the operation routine. §3.6.1 still governs: worst outcome is a
-full reboot with a staged rollback, so the gate stays and
-`BOOT_HEALTH_UNKNOWN` still refuses.
+full reboot with a staged rollback, so the historical caution remains documented. On 2026-12-19 the owner
+explicitly removed convergence as a dispatch precondition; UNKNOWN is recorded
+as a diagnostic and no longer refuses by itself.
 
 **And what is measured is the LATE dispatch only.** Both samples were dispatched
 into a fully settled boot (uptime 147 s and 81 s at the pre-read) with both
@@ -552,29 +553,24 @@ should hand off to the soft reboot as soon as post-root finishes, at whatever
 moment that falls, and `DfrEarlyRootService` now does so when the arming dialog's
 soft-reboot box was ticked for that boot. Three things about it are the point:
 
-**Follow-up on 2026-10-17:** A physical early-root run reached verified root at
-26.1 s and immediately handed off, but the receiver refused
-`BOOT_HEALTH_PENDING`. `sys.boot_completed` was already 1 by 19.8 s; the exact
-remaining OEM signal was not captured. The owner authorised waiting for the
-firmware handshake after that immediate handoff. The receiver now waits up to
-120 s on PENDING only, holds a bounded partial wake lock, persists the property
-snapshot, and refuses UNKNOWN, crash recovery, a changed boot id or timeout.
-The receiver re-reads the post-root record, SELinux and one-shot lock after the
-wait; its final gate still re-reads health immediately before exec. Manual
-actions retain their immediate check.
+**Follow-up on 2026-10-17 (historical):** An early run reached verified root
+at 26.1 s and the receiver refused `BOOT_HEALTH_PENDING`. The subsequent owner
+decision added a 120 s wait. **Decision on 2026-12-19:** the owner removed that
+wait and both boot-health refusals. The OEM verdict is still captured before
+exec and observed after restart. Root verification, the pinned daemon and
+persistent pre-operation records remain dispatch requirements.
 
 - **It removes no gate.** The handoff is the same intent the notification action
   sends, to the same receiver, which re-derives the post-root record, the
-  per-boot lock, the ksud digest, the `transport_fix` marker and the boot-health
-  verdict. "No checking" was about the MOMENT, never about permission.
+  per-boot lock, the ksud digest, the `transport_fix` marker. Boot health is recorded, not a gate. "No checking" was about the MOMENT, never about permission.
 - **The early-root service reads no boot phase**, and
   `tools/profile_binding_audit.py` fails if one is added. A later "just check
   `boot_completed` first" there would create a second decision path. The
-  receiver owns the OEM health reading and the bounded wait.
+  receiver owns the diagnostic OEM health reading.
 - **It is authorised per arming and spent with it** - an optional key in the arm
   record, never a standing switch (3.11).
 
-None of that makes the teardown safe in that window, and the paragraphs above
+This change does not establish physical stability in that window, and the paragraphs above
 are the reason: two unexplained rollbacks, no established cause, and the
 service state at ~27 s unread. `DfrSoftRebootReceiver` also had to be made
 `directBootAware` for the handoff to be delivered at all, since the chain runs

@@ -1829,35 +1829,14 @@ def audit(json_mode=False):
     if "fun resample(" not in health_code:
         fail("nothing re-samples the post half from the UI; the operator opening "
              "the app minutes after a dispatch is the most valuable observation")
-    # --- the gate itself ----------------------------------------------------
-    if "public String bootHealthVerdict = SoftRebootHealthPolicy.HEALTH_UNKNOWN;" \
-            not in soft_policy_code:
-        fail("SoftRebootPolicy.Inputs no longer defaults the boot-health verdict to "
-             "the refusing value; a caller that forgot to supply it would be "
-             "permitted")
-    if "permitsDispatch" not in health_policy_code:
-        fail("SoftRebootHealthPolicy no longer owns the single definition of which "
-             "verdicts permit a dispatch; two copies are how the gate and the "
-             "boundary re-read drift apart")
-    if "if (!SoftRebootHealthPolicy.permitsDispatch(in.bootHealthVerdict))" \
-            not in soft_policy_code:
-        fail("SoftRebootPolicy no longer refuses a dispatch from a boot whose "
-             "firmware boot-health handshake does not permit one")
-    for banned in ("PENDING.equals(in.bootHealthVerdict)",
-                   "HEALTH_UNKNOWN.equals(in.bootHealthVerdict)",
-                   "CRASH_RECOVERY.equals(in.bootHealthVerdict)"):
-        if banned in soft_policy_code:
-            fail("SoftRebootPolicy admits a boot-health verdict other than the "
-                 "permitted ones (%r)" % banned)
-    # In preCandidateChecks, so the unprivileged precheck refuses on it too - a
-    # gate only in evaluate() would still have spawned a root shell first.
-    pre_checks = soft_policy_code.find("private static Decision preCandidateChecks(")
-    select = soft_policy_code.find("private static Decision selectBinary(")
-    gate_at = soft_policy_code.find("in.bootHealthVerdict))")
-    if pre_checks < 0 or select < 0 or not (pre_checks < gate_at < select):
-        fail("the boot-health gate is not in SoftRebootPolicy's unprivileged "
-             "precheck; a refused dispatch would obtain a root shell first")
-    # --- one reading, used twice -------------------------------------------
+    # OEM state is diagnostic; no dispatch condition may consume its verdict.
+    if "bootHealthVerdict =" not in soft_policy_code:
+        fail("SoftRebootPolicy lost the diagnostic input")
+    if "in.bootHealthVerdict" in soft_policy_code.split(
+            "private static Decision preCandidateChecks(", 1)[1].split(
+            "private static Decision selectBinary(", 1)[0]:
+        fail("SoftRebootPolicy still gates dispatch on boot health")
+    # --- scoped diagnostic reading -----------------------------------------
     # The state that permitted the dispatch and the state the record reports have
     # to be the same reading, or the record says nothing about the decision.
     # Scope BEFORE measuring: the handshake is an OEM mechanism, and on a device
@@ -1882,57 +1861,20 @@ def audit(json_mode=False):
         fail("DfrBootReceiver completes the boot-health record off-target; that "
              "path writes no record and has nothing to complete")
     if "SoftRebootHealthPolicy.verdict(healthSnapshot)" not in soft_receiver_code:
-        fail("DfrSoftRebootReceiver no longer gates on the one boot-health reading "
-             "it records")
-    # ... and the gate again at the boundary it guards. The decision snapshot is
-    # taken before staging, a root shell, two hashes and a durable claim, so it can
-    # be seconds stale by the time the exec happens.
-    if "SoftRebootHealth.liveVerdict()" not in soft_receiver_code \
-            or "SoftRebootHealthPolicy.permitsDispatch(finalVerdict)" \
-            not in soft_receiver_code \
-            or "SoftRebootHealthPolicy.EXEC_REFUSED_HEALTH" not in soft_receiver_code:
-        fail("DfrSoftRebootReceiver never re-reads the boot-health state at the "
-             "dispatch boundary; a rollback starting during the staging would be "
-             "missed by the only gate that looks")
+        fail("DfrSoftRebootReceiver no longer records the boot-health reading")
+    # A boundary reading is recorded but cannot refuse after the claim is spent.
     boundary_at = soft_receiver_code.find("SoftRebootHealth.liveVerdict()")
     pre_at = soft_receiver_code.find("SoftRebootHealth.recordPreExec(")
     exec_at = soft_receiver_code.find("transport.execPinnedDaemon(")
     if not (0 <= pre_at < boundary_at < exec_at):
-        fail("the boundary boot-health re-read is not between the pre-teardown "
-             "record and the exec; the decision snapshot must stay in the record "
-             "and the fresh reading must gate the call")
-    # Automatic polls precede the decision. The final snapshot is used for both
-    # the dispatch gate and pre-exec record; the boundary re-read stays separate.
-    if soft_receiver_code.count("SoftRebootHealth.snapshot()") != 2 \
-            or "healthSnapshot = awaitBootHealth(context, bootId, healthSnapshot)" \
-            not in soft_receiver_code \
-            or "snapshot = SoftRebootHealth.snapshot()" not in soft_receiver_code:
-        fail("DfrSoftRebootReceiver no longer uses the final automatic-wait "
-             "snapshot for both the dispatch gate and pre-exec record")
-    if "if (waitForHealth && anchorAsserted" not in soft_receiver_code \
-            or "intent.getBooleanExtra(EXTRA_WAIT_FOR_BOOT_HEALTH, false)" \
-            not in soft_receiver_code \
-            or "SoftRebootHealthPolicy.waitDecision(" not in soft_receiver_code \
-            or "BOOT_HEALTH_WAIT_MS" not in soft_receiver_code \
-            or "DfrRootCoordinator.readBootId() != bootId" not in soft_receiver_code \
-            or "AutoRootStore.writeSoftRebootWait(" not in soft_receiver_code:
-        fail("automatic soft-reboot wait lost its scope, bounded decision, "
-             "boot identity check, or durable observation")
-    wait_at = soft_receiver_code.find(
-        "healthSnapshot = awaitBootHealth(context, bootId, healthSnapshot)")
-    for live_read in ("inputs.postRootRecord = readPostRoot()",
-                      "inputs.liveSelinux = DfrRootCoordinator.readLiveSelinux()",
-                      "inputs.lockRecord = AutoRootStore.softRebootLock()"):
-        if soft_receiver_code.find(live_read) < wait_at:
-            fail("automatic soft-reboot precheck uses %s sampled before the "
-                 "two-minute wait" % live_read)
-    if "PowerManager.PARTIAL_WAKE_LOCK" not in soft_receiver_code \
-            or "acquire(BOOT_HEALTH_WAIT_MS + WAKELOCK_MARGIN_MS)" \
-            not in soft_receiver_code \
-            or not re.search(r"finally\s*\{\s*try\s*\{\s*wakeLock\.release\(\)",
-                             soft_receiver_code):
-        fail("automatic boot-health wait lost its bounded partial wake lock "
-             "or guaranteed release")
+        fail("the diagnostic boundary reading must precede the pinned exec")
+    if "SoftRebootHealthPolicy.permitsDispatch" in soft_receiver_code \
+            or "EXEC_REFUSED_HEALTH" in soft_receiver_code:
+        fail("boot health still refuses the pinned exec after the one-shot claim")
+    if any(token in soft_receiver_code for token in (
+            "EXTRA_WAIT_FOR_BOOT_HEALTH", "awaitBootHealth(",
+            "BOOT_HEALTH_WAIT_MS", "PowerManager.PARTIAL_WAKE_LOCK")):
+        fail("soft reboot still waits for the OEM handshake")
     if "SoftRebootHealth.recordPreExec(bootId, healthSnapshot)" not in soft_receiver_code:
         fail("DfrSoftRebootReceiver no longer writes the pre-teardown boot-health "
              "half; the process that could report the outcome is the one `stop` "
@@ -2022,7 +1964,7 @@ def audit(json_mode=False):
         if "markerState() != AutoRootPolicy.MARKER_ABSENT" in chip_body:
             fail("MainActivity.updateChip() collapsed the marker states back into "
                  "ABSENT-or-not; PRESENT and UNKNOWN are different facts")
-    autoroot["soft_reboot_boot_health"] = "gated+recorded"
+    autoroot["soft_reboot_boot_health"] = "diagnostic+recorded"
 
     rcv2 = re.search(r"<receiver[^>]*DfrSoftRebootReceiver[^>]*/?>", manifest_code)
     if not rcv2:
@@ -3453,7 +3395,8 @@ def audit(json_mode=False):
     #      brace before reaching the call. Kotlin string templates make brace
     #      counting unreliable here; the call's own indentation does not lie.
     chain_call = "chainSoftReboot(context, bootId, result.success)"
-    if not re.search(r"(?m)^        " + re.escape(chain_call) + r"\s*$", service_src):
+    if not re.search(r"(?m)^        val chainedSoftReboot = " +
+                     re.escape(chain_call) + r"\s*$", service_src):
         fail("the chained soft reboot is no longer invoked at the terminal "
              "block's own level with the run's own verdict; calling it only "
              "under result.success makes ROOT_INCOMPLETE unreachable in "
@@ -3474,9 +3417,8 @@ def audit(json_mode=False):
         fail("the early chain no longer hands the soft reboot to "
              "DfrSoftRebootReceiver.ACTION_APPLY_MODULES; a second path into "
              "the teardown is a second place a gate can be forgotten (3.2)")
-    if ".putExtra(DfrSoftRebootReceiver.EXTRA_WAIT_FOR_BOOT_HEALTH, true)" \
-            not in service_src:
-        fail("the early chain no longer requests the bounded OEM-health wait")
+    if "EXTRA_WAIT_FOR_BOOT_HEALTH" in service_src:
+        fail("the early chain still requests an OEM-health wait")
     for banned in ("SoftRebootPolicy.evaluate", "RootTransport.prepare",
                    "SoftRebootHealth.recordPreExec"):
         if banned in service_src:
@@ -4216,14 +4158,9 @@ def audit(json_mode=False):
                  "before transaction 5 and before any root exists, so a "
                  "teardown reachable from there could fire with nothing rooted "
                  "and no post-root record to gate it" % forbidden)
-    # ...and it does not OFFER it either. The soft reboot is a physical FAIL
-    # twice with a cause nobody has measured; the early path has no evidence at
-    # all. A notification action is one tap, mid-boot, and the owner has just
-    # watched the device come up.
-    if "offerApplyModules = false" not in early_root_service_src:
-        fail("the early-root verdict may carry the Apply Modules action; a "
-             "known-failing operation must not be offered from a path with no "
-             "physical evidence, least of all while the boot animation is up")
+    # The manual action is offered only if the automatic handoff did not dispatch.
+    if "offerApplyModules = !chainedSoftReboot" not in early_root_service_src:
+        fail("early-root notification can offer a second soft reboot after chaining")
     if "offerApplyModules: Boolean = true" not in code_only(notifier_src):
         fail("RootNotifier lost the Apply Modules opt-out, so the early path "
              "cannot suppress an action it must not offer")
