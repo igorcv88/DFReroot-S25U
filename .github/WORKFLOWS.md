@@ -4,7 +4,7 @@ This repository deliberately keeps **five** workflows. They are not interchangea
 
 | Workflow | Trigger | Why it remains |
 | --- | --- | --- |
-| `ci.yml` | Pull request, manual | Offline policy tests, profile and payload binding, Android build/package checks. Required before merging code that ships in the APK. |
+| `ci.yml` | Pull request, manual | Offline gates, Android build/package checks and a signed APK artifact retained for one day. Required before merging code that ships in the APK. |
 | `release.yml` | Manual, version tag | Produces the release-signed DFReroot/DFInstaller APKs and publishes the GitHub Release. This is the release path; never replace with a review build. |
 | `companion-review-build.yml` | Manual on the default branch | Produces the separately signed DFR Companion used for RMG-provider identity and live `su` attestation. It is not in the main APK release. |
 | `build-dzif-dirtyfrag.yml` | Manual | Rebuilds and audits the exact DZIF DirtyFrag kernel module if its native source or pinned kernel changes. |
@@ -14,7 +14,9 @@ This repository deliberately keeps **five** workflows. They are not interchangea
 
 The October 2026 `dzif-defex-apk-review.yml` and `postflash-apk-review.yml` signed-review workflows were tied to historical review branches and duplicated the tests and signed-build functionality now provided by `ci.yml` and `release.yml`. They were removed from the active workflow directory, along with the unused postflash marker. Their implementation and logs remain recoverable from Git history and GitHub Actions history.
 
-**Do not auto-publish signed APKs on pull requests.** Use `ci.yml` on PRs and manually invoke `release.yml` after the audited change is on `main`.
+CI automatically uploads signed, temporary APK artifacts on successful runs.
+Publishing a tagged GitHub Release remains a separate manual operation in
+`release.yml` after review.
 
 ## DFR Companion
 
@@ -24,10 +26,9 @@ Deleting a workflow YAML does not erase its historical runs from GitHub's Action
 
 ## Temporary owner-signed physical preview
 
-After PR CI passes, manually dispatch `ci.yml` on the review branch with
-`preview=true`. The existing build job reruns with the repository signing key
-only for that manual dispatch, uploads `df_reroot.apk`, `df_installer.apk` and
-`SHA256SUMS` as a seven-day Actions artifact, and does not tag or publish a
-release. Ordinary PR builds use only a throwaway key and upload no APK. The
-preview version uses the next patch's versionCode with `-preview` in the name;
-confirm the installed versionCode before installing in place.
+Every successful CI run uploads `df_reroot.apk`, `df_installer.apk`,
+`df_companion.apk`, `SHA256SUMS.txt` and `build-provenance.txt` as one Actions
+artifact with one-day retention. It uses the repository signing key and a CI
+versionName with the next patch's versionCode. The signing certificate matches
+the installed build; check the device's current versionCode before an in-place
+install. A failed build or unavailable signing secret produces no usable APK.

@@ -5,16 +5,11 @@ name: CI
 # matrix in docs/S25U_ZZIC_COMPATIBILITY.md is the authority on what is actually
 # verified on the ZZIC device.
 #
-# Runs on every pull request to catch regressions before merge. Release builds
-# remain separately gated and signed only by the manual release workflow.
+# Every successful CI build uploads a short-lived, owner-signed preview.
+# Publishing a stable GitHub Release remains exclusive to release.yml.
 on:
   pull_request:
   workflow_dispatch:
-    inputs:
-      preview:
-        description: 'Build a temporary owner-signed APK for physical testing'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -222,65 +217,81 @@ jobs:
           echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
           echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
 
-      # CI has no release key: generate a throwaway one so the compile path is
-      # exercised. These APKs are NOT publishable - a release build must be
-      # signed with the real keystore (see release.yml), because DFInstaller
-      # injects DFReroot's certificate into packages.xml.
-      - name: Throwaway signing key (build check only)
+      # Derive a code above the latest tagged release, so an in-place review
+      # install can replace the owner's current app. The suffix distinguishes
+      # CI from the next stable release even when they share a versionCode.
+      - name: Resolve preview version
         run: |
-          keytool -genkeypair -keystore "$RUNNER_TEMP/ci.jks" -storetype JKS \
-            -keyalg RSA -keysize 2048 -validity 1 -alias dfreroot \
-            -storepass citestonly -keypass citestonly -dname "CN=dfreroot-ci-throwaway"
-          echo "KEYSTORE_FILE=$RUNNER_TEMP/ci.jks" >> "$GITHUB_ENV"
-          echo "KEYSTORE_PASSWORD=citestonly"      >> "$GITHUB_ENV"
-          echo "KEY_ALIAS=dfreroot"                >> "$GITHUB_ENV"
-          echo "KEY_PASSWORD=citestonly"           >> "$GITHUB_ENV"
-
-      - name: Build
-        run: ./build.sh
-
-      - name: Native packaging audit
-        run: ./tools/ci_build_audit.sh
-
-      - name: Build provenance record
-        run: ./tools/repro_report.sh
-
-      # Only an explicit owner dispatch may use the installation key. PR builds
-      # retain their throwaway key and never expose installable review artifacts.
-      - name: Prepare owner-signed preview
-        if: github.event_name == 'workflow_dispatch' && inputs.preview
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          test -n "$KEYSTORE_BASE64"
           git fetch --tags
           git tag -l > "$RUNNER_TEMP/tags"
           sh tools/resolve_release_version.sh '' branch "$GITHUB_REF_NAME" \
             "$RUNNER_TEMP/tags" > "$RUNNER_TEMP/preview-version"
           . "$RUNNER_TEMP/preview-version"
-          echo "DFR_VERSION_NAME=${VER}-preview" >> "$GITHUB_ENV"
+          echo "DFR_VERSION_NAME=${VER}-ci.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
           echo "DFR_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/preview.jks"
-          echo "KEYSTORE_FILE=$RUNNER_TEMP/preview.jks" >> "$GITHUB_ENV"
 
-      - name: Build and audit owner-signed preview
-        if: github.event_name == 'workflow_dispatch' && inputs.preview
+      # The owner authorizes CI to sign installable, 24-hour review artifacts.
+      # An unavailable secret fails this build; it never silently substitutes
+      # a different certificate for the one already installed on the device.
+      - name: Decode owner signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::KEYSTORE_BASE64 is unavailable; cannot sign an installable preview"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/ci-preview.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/ci-preview.jks" >> "$GITHUB_ENV"
+
+      - name: Build
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          ./build.sh
-          ./tools/ci_build_audit.sh
-          sha256sum df_reroot.apk df_installer.apk > SHA256SUMS
+        run: ./build.sh
 
-      - name: Upload temporary owner-signed preview
-        if: github.event_name == 'workflow_dispatch' && inputs.preview
+      - name: Native packaging audit
+        run: ./tools/ci_build_audit.sh
+
+      - name: Verify preview version and matching certificates
+        run: |
+          AAPT2="$ANDROID_SDK_ROOT/build-tools/36.0.0/aapt2"
+          APKSIGNER="$ANDROID_SDK_ROOT/build-tools/36.0.0/apksigner"
+          test -x "$AAPT2" && test -x "$APKSIGNER"
+          expected_cert=""
+          for apk in df_reroot.apk df_installer.apk df_companion.apk; do
+            line=$("$AAPT2" dump badging "$apk" | grep -m1 '^package:')
+            code=$(printf '%s' "$line" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
+            name=$(printf '%s' "$line" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+            test "$code" = "$DFR_VERSION_CODE" && test "$name" = "$DFR_VERSION_NAME" || {
+              echo "::error::$apk carries an unexpected version: $name ($code)"
+              exit 1
+            }
+            cert=$("$APKSIGNER" verify --print-certs "$apk" | grep -i 'SHA-256 digest' | head -1)
+            test -n "$cert" && { test -z "$expected_cert" || test "$cert" = "$expected_cert"; } || {
+              echo "::error::$apk has a missing or different signing certificate"
+              exit 1
+            }
+            expected_cert="$cert"
+            echo "$apk: $name ($code), $cert"
+          done
+
+      - name: Build provenance record
+        run: ./tools/repro_report.sh > build-provenance.txt
+
+      - name: Record preview digests
+        run: sha256sum df_reroot.apk df_installer.apk df_companion.apk build-provenance.txt > SHA256SUMS.txt
+
+      - name: Upload 24-hour signed APKs
         uses: actions/upload-artifact@v4
         with:
-          name: dfr-preview-${{ github.sha }}
+          name: dfr-preview-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             df_reroot.apk
             df_installer.apk
-            SHA256SUMS
-          retention-days: 7
+            df_companion.apk
+            build-provenance.txt
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1

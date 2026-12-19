@@ -917,19 +917,26 @@ and the `assets/df_reroot.apk` bundled inside the installer must be
 **byte-identical** to the published `df_reroot.apk` — `tools/ci_build_audit.sh`
 proves this.
 
-### 6.1 GitHub Actions: automatic PR gates, manual signed releases
+### 6.1 GitHub Actions: signed CI previews and manual releases
 
 - `.github/workflows/ci.yml` runs on pull requests and can also be dispatched manually.
   Offline Gate A/H/F/G tests and security audits must pass before Gate E builds
-  and audits the native package. The CI build uses a disposable signing key;
-  it is never an installable release artifact.
-- `.github/workflows/release.yml` remains manual and is the only path that
-  uses release signing secrets and publishes signed deliverables.
-- Keep the automatic PR workflow read-only and free of production credentials.
-  Do not enable automatic publishing on pull requests.
+  and audits the native package. **Owner decision 2026-12-19:** every successful
+  CI build uses the existing signing key for both APKs and uploads an installable
+  preview artifact with one-day retention. It includes the APKs, SHA-256 sums
+  and build provenance. Missing signing credentials must fail the build rather
+  than substitute an incompatible certificate. This replaces the previous
+  restriction that only releases could use the signing key.
+- `.github/workflows/release.yml` remains the separate path that publishes a
+  version tag and stable GitHub Release. CI artifacts are temporary review
+  outputs; they do not create tags or GitHub Releases. The CI workflow keeps
+  read-only repository permissions.
+- The CI preview versionCode is derived from the next release tag and its
+  versionName carries a CI suffix. Both APKs must have matching certificates
+  and version pairs. A later stable build may use the same versionCode.
 - A passing CI run proves host tests, compile and packaging only. It does not
   replace the firmware/device compatibility and evidence gates.
-- Do not dispatch signed release or hardware operations without the owner's
+- Do not publish a release or run hardware operations without the owner's
   specific instruction. Keep local commands in §5 usable for fast checks.
 
 ### 6.2 Every change goes through a pull request
