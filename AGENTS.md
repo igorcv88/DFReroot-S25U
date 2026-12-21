@@ -725,24 +725,44 @@ What must stay separate:
   the 2026-10-13 failure, reproduced on purpose.
   `tools/profile_binding_audit.py` fails if the re-arm moves to a boot action.
 
-  **And a shutdown that does not run leaves the next boot UNARMED.** A panic, a
-  battery pull or an undelivered broadcast all end the boot without a re-arm; the
+  **And a shutdown that does not run leaves the next boot UNARMED.** A panic, or any
+  other power loss that runs no orderly shutdown, ends the boot without a re-arm
+  — a DISCHARGE is **not** one of those, see below. The
   next boot then finds an arm record whose cycle that boot already claimed and
   every trigger refuses with `EARLY_ROOT_ARM_ALREADY_CLAIMED`. The degradation is
   "no early run", never "an early run nobody authorised", and it is stated
   because it is the one property of this mechanism a reader is likely to assume
-  the other way round. And the undelivered broadcast is the likely case, not the
-  exotic one: the `Intent` reference states that **as of `Build.VERSION_CODES.P`
+  the other way round.
+
+  **A manifest filter alone would have made that the usual case, not the rare
+  one.** The `Intent` reference states that **as of `Build.VERSION_CODES.P`
   `ACTION_SHUTDOWN` is sent only to receivers registered through
-  `Context.registerReceiver`**, so the manifest filter for it is expected not to
-  fire on this API 36 firmware. `ACTION_REBOOT` carries no such restriction
-  there, so it is the entry that may arrive, on a reboot and not a power-off;
-  whether this platform broadcasts it at all is what remains unverified. The
-  handler logs which action reached it so the next physical shutdown measures
-  that. A runtime registration would cover the documented case and needs a
-  process alive at shutdown — the permanent component the owner excluded — so
-  whether to add one is an owner decision, not an agent's; it was raised by an
-  automated review of PR #108 and is recorded in `docs/EARLY_ROOT.md` §6a.
+  `Context.registerReceiver`**; this firmware is API 36, so the manifest entry
+  for it does not fire. `DfrBootReceiver.ensureShutdownReceiverRegistered`
+  therefore registers the same class at run time from the boot path — one
+  handler, one once-per-shutdown guard, both deliveries. The manifest entry stays
+  for `ACTION_REBOOT`, which carries no such restriction, and the handler logs
+  `via=registered` or `via=manifest` so the next physical shutdown measures which
+  arrives. `tools/profile_binding_audit.py` fails if the registration, its call
+  site, its filter actions, its identity as an instance of that same class, or
+  the guard disappears.
+
+  **Why that registration is not the permanent component §3.11 excludes.** It was
+  raised by an automated review of PR #108 and declined once on the premise that
+  a runtime registration needs a process kept alive at shutdown. The premise is
+  false here and nobody had read it: the manifest declares
+  `android:process="system"`, so this code runs inside `system_server`, which the
+  platform keeps for the whole boot. What is added is one `BroadcastReceiver`
+  object and one `IntentFilter` — no service, no thread, no polling.
+
+  **And the case it was declined over is the owner's only unattended shutdown.**
+  A discharge to the battery cutoff is not a power loss here: the platform runs
+  its ordinary shutdown sequence, so the broadcast is sent and the registered
+  receiver gets it. On a device whose owner does not reboot, that is the only
+  shutdown there is, so without this the feature would have worked exactly and
+  only in the reboots taken to test it. What remains uncovered is a power loss
+  with **no** orderly shutdown — a panic, or a cutoff the discharge did not get
+  ahead of — and that residual is irreducible from userspace.
 - **And that evidence came back negative, so the window is suspended by an
   ALLOWLIST, not a denylist.** The first physical early load panicked the kernel
   inside `kernelsu.ko`'s manager discovery, so

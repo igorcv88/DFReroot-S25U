@@ -442,45 +442,59 @@ latency spent by however long the device then stays up, and the next boot's
 callback would land outside the early window — the 2026-10-13 failure, on
 purpose. So the re-arm happens at `ACTION_SHUTDOWN`/`REBOOT` and nowhere else.
 
-A panic, a battery pull or an undelivered broadcast all end a boot without a
-re-arm. The next boot then finds an arm record whose cycle that boot already
+A panic, or any other power loss that runs no orderly shutdown, ends a boot
+without a re-arm. A discharge to the battery cutoff is **not** one of those: see
+the next subsection. The next boot then finds an arm record whose cycle that boot already
 claimed, and every trigger refuses with `EARLY_ROOT_ARM_ALREADY_CLAIMED`. **The
 degradation is "no early run", never "an early run nobody authorised."**
 
-#### Which shutdown broadcast actually arrives
+#### Which shutdown broadcast actually arrives, and how it is received
 
 Corrected 2026-12-21, after an automated review of PR #108 raised it and the
-`Intent` API reference was read rather than recalled. The earlier text here said
-this was simply "unmeasured"; half of it is documented.
+`Intent` API reference was read rather than recalled. The earlier text here
+called this "unmeasured"; half of it is documented, and the documented half is
+the half that matters.
 
-| Action | What the `Intent` reference says | Expected here (API 36) |
+| Action | What the `Intent` reference says | Consequence |
 |---|---|---|
-| `ACTION_SHUTDOWN` | "As of `Build.VERSION_CODES.P` this broadcast is only sent to receivers registered through `Context.registerReceiver`" | **Does not reach the manifest receiver** |
-| `ACTION_REBOOT` | "Have the device reboot. This is only for use by system code." No registered-only restriction stated. | May arrive — on a reboot, not a power-off. Whether this platform broadcasts it at all is **unverified** |
+| `ACTION_SHUTDOWN` | "As of `Build.VERSION_CODES.P` this broadcast is only sent to receivers registered through `Context.registerReceiver`" | The **manifest** entry does not fire on this API 36 firmware. Covered by the runtime registration below |
+| `ACTION_REBOOT` | "Have the device reboot. This is only for use by system code." No registered-only restriction stated. | The manifest entry may serve it. Whether this platform broadcasts it at all is **unverified** |
 
-So as shipped, the standing enablement's re-arm is expected to work on a reboot
-*if* `ACTION_REBOOT` is broadcast, and not to work on a power-off at all.
-`DfrBootReceiver` logs `REARM_TRIGGER action=…`, so the next physical shutdown
-and the next physical reboot each answer their own half. Until then, treat a boot
-that was not re-armed as the expected outcome rather than a defect, and read
-`/data/system/dfreroot-early-root-arm` to see which boot last armed.
+`DfrBootReceiver.ensureShutdownReceiverRegistered` registers **the same class**
+through `Context.registerReceiver`, from the boot path, for both actions. Both
+deliveries therefore arrive at one handler behind one once-per-shutdown guard,
+and the handler logs `REARM_TRIGGER action=… via=registered|manifest`, so the
+next physical shutdown and the next physical reboot each measure their own half.
+`tools/profile_binding_audit.py` fails if the registration, its call site, its
+filter actions, its identity as an instance of that class, or the guard goes
+away.
 
-**The fix that is NOT being applied unilaterally.** The documented case is
-covered by registering the receiver through `Context.registerReceiver`, which
-only helps while a process of this app is alive at shutdown. Guaranteeing that
-means a long-lived component, which the owner's handoff excluded ("não criar um
-serviço de monitoramento permanente"). The failure mode without it is
-fail-closed — the next boot is unarmed, never armed unauthorised — so this is a
-functionality gap, not a safety one, and the choice between
+**Why this is not the permanent component §3.11 excludes.** The first answer to
+the review declined it, reasoning that a runtime registration only helps while a
+process of this app is alive at shutdown and that guaranteeing this means a
+long-lived component — which the owner's handoff excluded in as many words
+("não criar um serviço de monitoramento permanente"). The premise was false and
+unread: `AndroidManifest.xml` declares `android:process="system"`, so this code
+runs inside `system_server`, a process the platform keeps for the whole boot.
+What the registration adds is one `BroadcastReceiver` object and one
+`IntentFilter`. No service, no thread, no wakelock, no polling.
 
-1. leaving it as is and re-arming manually after a power-off,
-2. a runtime registration that works only when the process happens to be alive,
-3. a long-lived component,
+**A discharge is an orderly shutdown, not a power loss.** This is the case the
+registration exists for, and the reason the gap was not cosmetic. When the
+battery reaches its cutoff the platform runs its ordinary shutdown sequence, so
+`ACTION_SHUTDOWN` is broadcast and the registered receiver gets it. On a device
+whose owner does not reboot, that is the **only** unattended shutdown there is —
+so with a manifest filter alone the standing enablement would have re-armed
+exactly and only in the controlled reboots taken to test it, which empties the
+2026-12-19 decision of its content.
 
-is the owner's. Option 2 is the one an agent would be tempted to call free; it is
-not, because it reports success on the reboots where it happens to work and
-silently does nothing on the others, which is the same shape as a gate whose
-evidence it cannot obtain.
+**What is still not covered, and cannot be.** A power loss with no orderly
+shutdown — a kernel panic, or a hardware cutoff a deep discharge did not get
+ahead of — broadcasts nothing. Nothing re-arms, and the next boot finds an arm
+record whose cycle it already claimed. Treat such a boot as the expected outcome
+rather than a defect, read `/data/system/dfreroot-early-root-arm` to see which
+boot last armed, and re-arm from the app. The degradation stays "no early run",
+never "an early run nobody authorised".
 
 #### Where the previous cycle's evidence goes
 

@@ -4653,6 +4653,47 @@ def audit(json_mode=False):
         fail("the re-arm handler references BOOT_COMPLETED; re-arming at boot "
              "spends the job's persisted latency on the uptime that follows "
              "(the 2026-10-13 failure)")
+    # The shutdown broadcast reaches a MANIFEST receiver only before Android 9.
+    # The Intent reference: "As of Build.VERSION_CODES.P this broadcast is only
+    # sent to receivers registered through Context.registerReceiver". This app
+    # targets API 36, so without the runtime registration the standing
+    # enablement re-arms on a reboot at best - and on the owner's device the only
+    # unattended shutdown is the battery cutoff, which is a shutdown and not a
+    # reboot, so the feature would work only in the reboots taken to test it.
+    # Raised by an automated review of PR #108; the first answer to it declined
+    # on the premise that a registration needs a long-lived component, which is
+    # false here because the manifest declares android:process="system" and the
+    # code runs inside system_server.
+    boot_recv_src = code_only(dfr_source("DfrBootReceiver.kt"))
+    if "fun ensureShutdownReceiverRegistered(" not in boot_recv_src:
+        fail("DfrBootReceiver no longer registers for the shutdown broadcast at "
+             "run time; the manifest filter does not receive ACTION_SHUTDOWN on "
+             "API 28+, so the standing enablement would not re-arm on a "
+             "discharge or a power-off")
+    if "ensureShutdownReceiverRegistered(context)" not in boot_recv_src:
+        fail("ensureShutdownReceiverRegistered is never called from the boot "
+             "path; a registration function nothing invokes is the same as no "
+             "registration")
+    if "registerReceiver(shutdownReceiver" not in boot_recv_src:
+        fail("the runtime shutdown registration does not register "
+             "shutdownReceiver; the object the filter is attached to is what "
+             "decides whether the broadcast arrives")
+    # The registered receiver must BE this class, not a second one carrying its
+    # own copy of the once-per-shutdown guard and the policy call (3.2).
+    if "private val shutdownReceiver = DfrBootReceiver()" not in boot_recv_src:
+        fail("the runtime shutdown receiver is not an instance of "
+             "DfrBootReceiver; a separate receiver class is a second place the "
+             "re-arm guard and EarlyRootPolicy.evaluateRearm have to be "
+             "remembered")
+    # Two deliveries, one re-arm. The guard is what keeps a reboot that sends
+    # both from spending the ten-second window twice.
+    if "rearmAttempted.compareAndSet(false, true)" not in boot_recv_src:
+        fail("the once-per-shutdown guard is gone while two deliveries route to "
+             "the same handler; a reboot that sends both would re-arm twice in "
+             "a window that has time for neither")
+    for action in ("Intent.ACTION_SHUTDOWN", "ACTION_REBOOT"):
+        if "addAction(%s)" % action not in boot_recv_src:
+            fail("the runtime shutdown filter does not carry %s" % action)
     # Withdrawal has to remove BOTH halves, and the standing record first: the
     # reverse order fails to "disarmed, still standing-enabled", which re-arms
     # itself at the next shutdown and never stops.

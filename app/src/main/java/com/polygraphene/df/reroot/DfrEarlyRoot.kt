@@ -554,8 +554,15 @@ object DfrEarlyRoot {
      *
      * ## What happens when this does not run
      *
-     * A kernel panic, a battery pull or a shutdown broadcast that never arrives
-     * all end the boot without a re-arm. The next boot then finds the arm record
+     * A kernel panic, or any other power loss that runs no orderly shutdown,
+     * ends the boot without a re-arm. A DISCHARGE is not one of those: at the
+     * battery cutoff the platform runs its ordinary shutdown sequence and
+     * `ACTION_SHUTDOWN` is broadcast, which
+     * `DfrBootReceiver.ensureShutdownReceiverRegistered` is registered to
+     * receive - and on a device whose owner does not reboot, that is the only
+     * unattended shutdown there is, so it had better work.
+     *
+     * When nothing does arrive, the next boot finds the arm record
      * of the PREVIOUS re-arm, whose cycle that boot already claimed, and every
      * trigger refuses with `EARLY_ROOT_ARM_ALREADY_CLAIMED`. So the standing
      * enablement degrades to "no early run", not to "an early run nobody
