@@ -731,9 +731,18 @@ What must stay separate:
   every trigger refuses with `EARLY_ROOT_ARM_ALREADY_CLAIMED`. The degradation is
   "no early run", never "an early run nobody authorised", and it is stated
   because it is the one property of this mechanism a reader is likely to assume
-  the other way round. Whether this firmware delivers `ACTION_SHUTDOWN` to a
-  manifest receiver is **unmeasured**; the handler logs which action reached it
-  so the next physical shutdown answers that instead of it being reasoned about.
+  the other way round. And the undelivered broadcast is the likely case, not the
+  exotic one: the `Intent` reference states that **as of `Build.VERSION_CODES.P`
+  `ACTION_SHUTDOWN` is sent only to receivers registered through
+  `Context.registerReceiver`**, so the manifest filter for it is expected not to
+  fire on this API 36 firmware. `ACTION_REBOOT` carries no such restriction
+  there, so it is the entry that may arrive, on a reboot and not a power-off;
+  whether this platform broadcasts it at all is what remains unverified. The
+  handler logs which action reached it so the next physical shutdown measures
+  that. A runtime registration would cover the documented case and needs a
+  process alive at shutdown — the permanent component the owner excluded — so
+  whether to add one is an owner decision, not an agent's; it was raised by an
+  automated review of PR #108 and is recorded in `docs/EARLY_ROOT.md` §6a.
 - **And that evidence came back negative, so the window is suspended by an
   ALLOWLIST, not a denylist.** The first physical early load panicked the kernel
   inside `kernelsu.ko`'s manager discovery, so

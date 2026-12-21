@@ -516,7 +516,23 @@ object DfrEarlyRoot {
      * arming still live", which spends one more boot and then stops. The reverse
      * order fails to "disarmed, still standing-enabled", which re-arms itself at
      * the next shutdown and never stops.
+     *
+     * ## Why this holds the same monitor as [enablePersistent]
+     *
+     * `MainActivity` runs every one of these on its own background thread, so
+     * Arm and Disarm can be in flight at the same time. Without the monitor the
+     * interleaving is: Disarm deletes the standing record, reports WITHDRAWN,
+     * and the enable that was already past its own arming then writes the record
+     * back. The owner is told the device stopped re-arming itself while the file
+     * that drives the re-arm is present - the one report this pair must never
+     * produce, because a withdrawal the device ignores is worse than one that
+     * fails loudly. Serialising them makes the LAST of the two win and makes the
+     * line it prints true of the state on disk.
+     *
+     * [disarm] is not itself synchronised and does not need to be: its callers
+     * here hold this monitor already, and Java monitors are reentrant.
      */
+    @Synchronized
     fun disablePersistent(context: Context): String {
         val recordFailure = EarlyRootStore.deleteEnable()
         val recordOutcome =

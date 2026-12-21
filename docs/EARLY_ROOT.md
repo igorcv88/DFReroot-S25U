@@ -447,12 +447,40 @@ re-arm. The next boot then finds an arm record whose cycle that boot already
 claimed, and every trigger refuses with `EARLY_ROOT_ARM_ALREADY_CLAIMED`. **The
 degradation is "no early run", never "an early run nobody authorised."**
 
-**Unmeasured:** whether this firmware delivers `ACTION_SHUTDOWN` to a manifest
-receiver at all. AOSP has sent it with `FLAG_RECEIVER_REGISTERED_ONLY` in some
-versions. `DfrBootReceiver` logs `REARM_TRIGGER action=…` so the next physical
-shutdown answers it; until then, treat a boot that was not re-armed as the
-expected outcome rather than a defect, and read
+#### Which shutdown broadcast actually arrives
+
+Corrected 2026-12-21, after an automated review of PR #108 raised it and the
+`Intent` API reference was read rather than recalled. The earlier text here said
+this was simply "unmeasured"; half of it is documented.
+
+| Action | What the `Intent` reference says | Expected here (API 36) |
+|---|---|---|
+| `ACTION_SHUTDOWN` | "As of `Build.VERSION_CODES.P` this broadcast is only sent to receivers registered through `Context.registerReceiver`" | **Does not reach the manifest receiver** |
+| `ACTION_REBOOT` | "Have the device reboot. This is only for use by system code." No registered-only restriction stated. | May arrive — on a reboot, not a power-off. Whether this platform broadcasts it at all is **unverified** |
+
+So as shipped, the standing enablement's re-arm is expected to work on a reboot
+*if* `ACTION_REBOOT` is broadcast, and not to work on a power-off at all.
+`DfrBootReceiver` logs `REARM_TRIGGER action=…`, so the next physical shutdown
+and the next physical reboot each answer their own half. Until then, treat a boot
+that was not re-armed as the expected outcome rather than a defect, and read
 `/data/system/dfreroot-early-root-arm` to see which boot last armed.
+
+**The fix that is NOT being applied unilaterally.** The documented case is
+covered by registering the receiver through `Context.registerReceiver`, which
+only helps while a process of this app is alive at shutdown. Guaranteeing that
+means a long-lived component, which the owner's handoff excluded ("não criar um
+serviço de monitoramento permanente"). The failure mode without it is
+fail-closed — the next boot is unarmed, never armed unauthorised — so this is a
+functionality gap, not a safety one, and the choice between
+
+1. leaving it as is and re-arming manually after a power-off,
+2. a runtime registration that works only when the process happens to be alive,
+3. a long-lived component,
+
+is the owner's. Option 2 is the one an agent would be tempted to call free; it is
+not, because it reports success on the reboots where it happens to work and
+silently does nothing on the others, which is the same shape as a gate whose
+evidence it cannot obtain.
 
 #### Where the previous cycle's evidence goes
 

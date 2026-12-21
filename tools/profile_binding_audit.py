@@ -4664,6 +4664,34 @@ def audit(json_mode=False):
         fail("disablePersistent does not withdraw the standing record before "
              "the live arming; interrupted in the other order it leaves a "
              "device that keeps re-arming with no record the owner can see")
+    # And all three entry points have to take the SAME monitor. MainActivity
+    # runs each of them on its own background thread, so Arm and Disarm can be
+    # in flight together; with the withdrawal unsynchronised the interleaving is
+    # "Disarm deletes the record, reports WITHDRAWN, the in-flight enable writes
+    # it back", and the owner is told the device stopped re-arming itself while
+    # the file that drives the re-arm is on disk. Reported by an automated
+    # review of PR #108 and confirmed - disablePersistent was the one of the
+    # three without the annotation. A withdrawal the device ignores is worse
+    # than one that fails loudly, which is why this is a guard and not a
+    # comment.
+    for fn in ("enablePersistent", "disablePersistent", "rearmForNextBoot"):
+        head = early_root_arm_src.split("fun %s(" % fn)
+        if len(head) != 2:
+            fail("DfrEarlyRoot.%s is gone or is declared more than once; the "
+                 "standing enablement's entry points are what this guard "
+                 "counts" % fn)
+        # The window is the line IMMEDIATELY before the declaration, not the
+        # whole prefix: `early_root_arm_src` has had its comments stripped, so
+        # anchoring on the KDoc's `*/` matched nothing and the "window" became
+        # every line above - which holds some other function's @Synchronized and
+        # made this assertion unfailable. Caught by removing the annotation and
+        # watching the audit still pass (AGENTS.md 5: a gate that cannot fail is
+        # not a gate).
+        elif head[0].rstrip().rsplit("\n", 1)[-1].strip() != "@Synchronized":
+            fail("DfrEarlyRoot.%s is not @Synchronized; Arm, Disarm and the "
+                 "shutdown re-arm run on independent threads, so one of them "
+                 "outside the monitor can report a standing state the file on "
+                 "disk contradicts" % fn)
     if "btnDisarmEarlyRoot" not in code_only(dfr_source("MainActivity.kt")):
         fail("there is no control that withdraws the standing enablement; an "
              "automatic capability the owner can only switch off by editing a "

@@ -169,13 +169,24 @@ class DfrBootReceiver : BroadcastReceiver() {
      * window. The flag is process-scoped, and this app's process IS
      * system_server, so it lives exactly as long as the boot it belongs to.
      *
-     * ## Which delivery actually works here is UNMEASURED
+     * ## Which delivery works here: one half is documented, the other is not
      *
-     * AOSP has sent ACTION_SHUTDOWN with FLAG_RECEIVER_REGISTERED_ONLY in some
-     * versions, and whether this firmware delivers it to a manifest receiver has
-     * not been observed on this device. The line below names the action that
-     * reached us so the next physical shutdown answers it, instead of this being
-     * reasoned about a fourth time (AGENTS.md 3.6.1's closing note).
+     * The Intent reference says of ACTION_SHUTDOWN: "As of Build.VERSION_CODES.P
+     * this broadcast is only sent to receivers registered through
+     * Context.registerReceiver". This app targets API 36, so the manifest filter
+     * for it is expected NOT to fire, and the earlier note here - that AOSP had
+     * done this "in some versions" - understated a contract that has held since
+     * Android 9. ACTION_REBOOT carries no equivalent restriction in that same
+     * reference, so it is the entry that may actually arrive, and only on a
+     * reboot rather than a power-off; whether this platform broadcasts it at all
+     * is what is still unverified.
+     *
+     * The line below names the action that reached us so the next physical
+     * shutdown MEASURES this, instead of it being reasoned about a fourth time
+     * (AGENTS.md 3.6.1's closing note). A runtime registration would cover the
+     * documented case, and it needs a process alive at shutdown - the permanent
+     * component the owner excluded - so it is their decision, recorded in
+     * docs/EARLY_ROOT.md section 6a.
      */
     private fun rearmForNextBoot(context: Context, action: String) {
         if (!rearmAttempted.compareAndSet(false, true)) {

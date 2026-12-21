@@ -98,11 +98,28 @@
                   late as possible is what the manual flow's "reboot within 10 s"
                   instruction was approximating.
 
-                  Whether this firmware delivers ACTION_SHUTDOWN to a MANIFEST
-                  receiver is unmeasured - AOSP has sent it registered-only in
-                  some versions. If it does not, the re-arm does not happen and
-                  the next boot is simply unarmed; see rearmForNextBoot's note on
-                  that degradation, which is a refusal and not a default-on.
+                  ACTION_SHUTDOWN is NOT expected to reach a manifest receiver
+                  here, and that is documented rather than guessed: the Intent
+                  reference states "As of Build.VERSION_CODES.P this broadcast is
+                  only sent to receivers registered through
+                  Context.registerReceiver". This is API 36. The filter stays
+                  because keeping it costs nothing and the handler logs the
+                  action that reached it, so the next physical shutdown MEASURES
+                  this instead of it being reasoned about a fourth time.
+
+                  ACTION_REBOOT carries no such restriction in the same
+                  reference - only "This is only for use by system code" - so it
+                  is the entry that may actually fire, and only on a reboot, not
+                  a power-off. Whether this platform broadcasts it at all is the
+                  part that remains unverified.
+
+                  If neither arrives the re-arm does not happen and the next boot
+                  is simply unarmed; see rearmForNextBoot's note on that
+                  degradation, which is a refusal and not a default-on. Raised by
+                  an automated review of PR #108, which proposed a runtime
+                  registration; that needs a process alive at shutdown, which is
+                  the permanent component the owner excluded, so it is the
+                  owner's decision and not an agent's.
                 -->
                 <action android:name="android.intent.action.ACTION_SHUTDOWN" />
                 <action android:name="android.intent.action.REBOOT" />
