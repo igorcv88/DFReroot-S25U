@@ -891,12 +891,25 @@ def audit(json_mode=False):
         # It receives a protected system broadcast, so it is exported on purpose -
         # but it must carry nothing else, and nothing may be launched from it
         # except the non-exported service.
+        #
+        # The two shutdown actions joined the list on 2026-12-19 with the
+        # standing enablement, and they are enumerated here rather than allowed
+        # by pattern for the reason the list exists: every action on it is one
+        # more way into a receiver that runs inside system_server, and the only
+        # defence against a fourth being added quietly is that adding one fails
+        # this audit. Both are protected broadcasts only the system may send,
+        # both are compared again in onReceive, and neither authorises anything:
+        # the handler refuses unless a standing record on disk names this exact
+        # build, firmware and artefact, and then performs the ORDINARY arming.
         extra = [a for a in re.findall(r'<action android:name="([^"]+)"', rcv.group(0))
                  if a not in ("android.intent.action.BOOT_COMPLETED",
-                              "android.intent.action.LOCKED_BOOT_COMPLETED")]
+                              "android.intent.action.LOCKED_BOOT_COMPLETED",
+                              "android.intent.action.ACTION_SHUTDOWN",
+                              "android.intent.action.REBOOT")]
         if extra:
-            fail("DfrBootReceiver listens to %s beyond the boot broadcasts" % extra)
-        autoroot["boot_receiver_actions"] = "boot only"
+            fail("DfrBootReceiver listens to %s beyond the boot and shutdown "
+                 "broadcasts" % extra)
+        autoroot["boot_receiver_actions"] = "boot + shutdown (re-arm)"
     if "android.permission.RECEIVE_BOOT_COMPLETED" not in manifest_code:
         fail("RECEIVE_BOOT_COMPLETED is not requested, so the boot receiver would "
              "never fire")
@@ -3081,10 +3094,18 @@ def audit(json_mode=False):
         branch_end = early_root_src.find("\n        }", thermal_refusal_at)
         branch = early_root_src[thermal_refusal_at:
                                 branch_end if branch_end > 0 else len(early_root_src)]
-        if "armState(" not in branch:
+        #
+        # The CYCLE line specifically. armState() became a composite on
+        # 2026-12-19 - the standing-enablement line, then the cycle line - and
+        # the branch below tests its result with startsWith(ARM_NO_RECORD). Read
+        # the composite here and that test can never match, so the message would
+        # report "PREVIOUS ARMING IS STILL ACTIVE" on a device with no arm
+        # record at all: the same inversion, from the opposite direction.
+        if "armCycleState(" not in branch:
             fail("the arming thermal refusal does not report the prior arming "
-                 "state; it would say NOT ARMED over a device that is still "
-                 "armed and will consume the next reboot")
+                 "state from the cycle line; it would say NOT ARMED over a "
+                 "device that is still armed, or claim a surviving arming on "
+                 "one that has none")
         if "ARM_NO_RECORD" not in branch:
             fail("the arming thermal refusal does not distinguish 'no previous "
                  "arming' from one that survived; collapsing those is what "
@@ -4544,6 +4565,109 @@ def audit(json_mode=False):
     if arm_suspension is None or arm_suspension != sorted(arm_suspension):
         fail("arming schedules the job before checking the early-load "
              "allowlist; a suspended artefact would leave a pending job behind")
+
+    # --- the standing enablement (2026-12-19 owner decision) ----------------
+    #
+    # Four properties, guarded here because the Kotlin that carries them needs
+    # an Android runtime and cannot be unit-tested (AGENTS.md 5). Each is one
+    # edit away from turning "the device re-arms itself" into "the device arms
+    # itself", which is a different and much larger claim.
+    #
+    #  1. a re-arm goes through the ORDINARY arming. A second arming path would
+    #     be a second place every gate has to be remembered (3.2);
+    #  2. the identity verdict is taken BEFORE the arming, not after;
+    #  3. the enablement is read on the way to an arming and by NOTHING on the
+    #     way to a run - so a device holding one and no valid arm record is not
+    #     armed, exactly as before;
+    #  4. the re-arm point is shutdown, not boot. JobScheduler persists a
+    #     minimum latency as an RTC bound, so an arming refreshed early in the
+    #     boot has its latency consumed by the uptime that follows and the next
+    #     boot's callback lands outside the early window - the 2026-10-13
+    #     failure, reproduced on purpose.
+    if "fun rearmForNextBoot(" not in early_root_arm_src:
+        fail("DfrEarlyRoot.rearmForNextBoot is gone; the standing enablement "
+             "then has no action, and the row would report ON over a feature "
+             "that never re-arms")
+    rearm_order = order(early_root_arm_src,
+                        "EarlyRootPolicy.evaluateRearm(",
+                        "if (!verdict.allow)",
+                        # The re-arm's own call, named by the argument only it
+                        # passes: `val armLine = arm(context,` also appears in
+                        # enablePersistent, EARLIER in the file, so the plain
+                        # spelling made this ordering assertion compare the
+                        # wrong call and fail on correct code.
+                        "EarlyRootPolicy.parsePersistent(enableRecord)?.softReboot")
+    if rearm_order is None or rearm_order != sorted(rearm_order):
+        fail("the re-arm does not evaluate the standing enablement before "
+             "arming; the identity comparison that binds build, firmware and "
+             "artefact would then run after the job was scheduled, or not at "
+             "all")
+    if "EarlyRootPolicy.evaluateRearm(" not in early_root_arm_src:
+        fail("the re-arm no longer consults EarlyRootPolicy.evaluateRearm; the "
+             "three suspensions the owner chose are enforced nowhere else")
+    # The enablement must not be consulted by the ARMING ITSELF either: arm()
+    # is reached from the button too, and a standing record that could satisfy
+    # one of arm()'s own gates would make the button weaker than it is now.
+    arm_body = early_root_arm_src.split("fun enablePersistent(")[0]
+    if "readEnable()" in arm_body:
+        fail("arm() reads the standing-enablement record; the enablement may "
+             "only decide WHETHER a re-arm happens, never satisfy any gate the "
+             "arming or the button already enforces")
+    # And no dispatch source may read it at all (property 3).
+    for name in ("DfrEarlyRootDispatch.kt", "DfrEarlyRootJobService.kt",
+                 "DfrEarlyRootService.kt", "DfrRootCoordinator.kt",
+                 "DfrAutoRootService.kt", "DfrSoftRebootReceiver.kt"):
+        body = code_only(dfr_source(name))
+        for token in ("readEnable(", "ENABLE_PATH", "parsePersistent(",
+                      "evaluateRearm("):
+            if token in body:
+                fail("%s references the standing enablement (%s); a standing "
+                     "authorisation that can reach the RUN is the persistent "
+                     "override 3.6 forbids, under another name"
+                     % (name, token))
+    boot_receiver_src = code_only(dfr_source("DfrBootReceiver.kt"))
+    if "rearmForNextBoot(" not in boot_receiver_src:
+        fail("no shipped source re-arms the early window; the standing "
+             "enablement would be recorded and never acted on")
+    # Shutdown, and not BOOT_COMPLETED (property 4). The test is on the ACTION
+    # that reaches the re-arm, because that is the thing a well-meaning change
+    # ("just re-arm as soon as we boot") would move.
+    if "Intent.ACTION_SHUTDOWN" not in boot_receiver_src:
+        fail("the re-arm is not triggered by ACTION_SHUTDOWN; an arming "
+             "refreshed early in the boot has its persisted minimum latency "
+             "consumed by the uptime that follows, and the next boot's callback "
+             "lands outside the early window (the 2026-10-13 failure)")
+    rearm_guard = order(
+        boot_receiver_src,
+        "if (action == Intent.ACTION_SHUTDOWN || action == ACTION_REBOOT)",
+        "if (action != Intent.ACTION_BOOT_COMPLETED &&")
+    if rearm_guard is None or rearm_guard != sorted(rearm_guard):
+        fail("the shutdown branch is not handled before the boot-action filter; "
+             "ACTION_SHUTDOWN would be rejected as an unexpected action and the "
+             "device would silently stop re-arming")
+    rearm_fn = boot_receiver_src.split("private fun rearmForNextBoot(")
+    if len(rearm_fn) < 2:
+        fail("DfrBootReceiver.rearmForNextBoot is gone; the shutdown branch "
+             "then names a handler that does not exist")
+    elif "ACTION_BOOT_COMPLETED" in rearm_fn[1].split("private fun ")[0]:
+        fail("the re-arm handler references BOOT_COMPLETED; re-arming at boot "
+             "spends the job's persisted latency on the uptime that follows "
+             "(the 2026-10-13 failure)")
+    # Withdrawal has to remove BOTH halves, and the standing record first: the
+    # reverse order fails to "disarmed, still standing-enabled", which re-arms
+    # itself at the next shutdown and never stops.
+    disable_order = order(early_root_arm_src,
+                          "fun disablePersistent(",
+                          "EarlyRootStore.deleteEnable()",
+                          "val disarmLine = disarm(context)")
+    if disable_order is None or disable_order != sorted(disable_order):
+        fail("disablePersistent does not withdraw the standing record before "
+             "the live arming; interrupted in the other order it leaves a "
+             "device that keeps re-arming with no record the owner can see")
+    if "btnDisarmEarlyRoot" not in code_only(dfr_source("MainActivity.kt")):
+        fail("there is no control that withdraws the standing enablement; an "
+             "automatic capability the owner can only switch off by editing a "
+             "file in /data/system is not one they control")
 
     # --- the native transport's load is re-attemptable, success is not -------
     # `by lazy` cached the FIRST answer for the life of system_server, so one

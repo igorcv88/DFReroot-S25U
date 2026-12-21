@@ -889,6 +889,26 @@ public final class EarlyRootPolicy {
             "boot_id", "phase", "attempts", "native_started");
 
     /*
+     * The standing-enablement record (2026-12-19, owner decision).
+     *
+     * Read {@link #evaluateRearm} for what this is and, more importantly, for
+     * what it is NOT. Nothing here relaxes a gate: the record answers one
+     * question - "may this device re-arm itself for the next boot without the
+     * owner pressing Arm again" - and every boundary the arming and the callback
+     * already enforce runs unchanged afterwards.
+     *
+     * Its own key set, strict like every other, because it is the ONE record
+     * that must outlive an arming. The arm record is rewritten by each re-arm
+     * and the cycle record is consumed by each boot; putting the standing
+     * decision in either of them would mean the decision is spent by the
+     * mechanism it is supposed to drive.
+     */
+    private static final Set<String> PERSISTENT_KEYS = Set.of(
+            "state", "enabled_boot_id", "version_code", "version_name",
+            "ksud_sha256", "device_fingerprint", "soft_reboot",
+            "enabled_wallclock_ms");
+
+    /*
      * The incident record. Written only by this build, so the parse is as
      * strict as every other one here: an exact key set, no optional fields.
      *
@@ -1889,6 +1909,298 @@ public final class EarlyRootPolicy {
         } catch (NumberFormatException e) {
             return null;
         }
+    }
+
+    /*
+     * ==================================================================
+     * Standing enablement (2026-12-19, owner decision)
+     * ==================================================================
+     *
+     * What changed, and what did not.
+     *
+     * Until now an arming authorised exactly one boot, and AGENTS.md 3.11 said a
+     * persistent form was "a decision, not a convenience" - a thing the owner
+     * makes in the open rather than a thing an agent adds because arming each
+     * boot is tedious. On 2026-12-19, after the first functional early run with
+     * the chained soft reboot, the owner made that decision: the device may
+     * re-arm itself for the next boot, and the manual press is replaced by an
+     * explicit enable/disable.
+     *
+     * The decision moves WHO arms. It moves nothing about WHAT an arming must
+     * satisfy. Concretely, and this is the whole safety argument:
+     *
+     *   - a re-arm is {@code DfrEarlyRoot.arm()}, the same function the button
+     *     calls, with every refusal it already had - qualification, the
+     *     early-load allowlist, the thermal gate, the unresolved-incident latch,
+     *     the archive-before-write ordering. There is no second arming path
+     *     (3.2 would make a second one a gate that the first one does not have);
+     *   - one run per boot is still the cycle record's job, not this record's.
+     *     A standing enablement that also meant "run again" would collapse two
+     *     facts (3.7); it means only "an arm record may be written again";
+     *   - the early-window dispatch itself is untouched. The persisted job, the
+     *     readiness sweep, the per-boot journal, the allowlist of authorised
+     *     (fingerprint, ksud) pairs all behave exactly as they did in the boot
+     *     that was measured.
+     *
+     * The three things that SUSPEND it are the owner's, chosen with the
+     * decision, and §2 governs what is not on the list: nothing else suspends,
+     * and nothing absent from the record grants. A boot-health verdict that did
+     * not converge deliberately does NOT suspend - the owner removed boot health
+     * as a dispatch precondition in the same decision, and reintroducing it here
+     * would be that refusal returning under another name.
+     *
+     * The identity comparison is the load-bearing half. An enablement is a
+     * standing authorisation for ONE (build, firmware, artefact) triple, and the
+     * moment any element of it moves, the thing the owner authorised is not the
+     * thing that would run. So the mismatch is terminal: the record is removed
+     * and a deliberate re-enable is required. Keeping it and merely refusing
+     * this one re-arm would leave a standing authorisation on disk for a triple
+     * nobody authorised, waiting for the artefact to change back.
+     */
+
+    /** The state line of the standing-enablement record. */
+    public static final String STATE_PERSISTENT_ENABLED =
+            "EARLY_ROOT_PERSISTENT_ENABLED";
+
+    /** The re-arm may proceed: hand it to the ordinary arming. */
+    public static final String REARM_ALLOW = "EARLY_ROOT_REARM_ALLOW";
+    /** No standing enablement. The default, and never a failure. */
+    public static final String REARM_NOT_ENABLED = "EARLY_ROOT_REARM_NOT_ENABLED";
+    /** The record exists and could not be read. Never a pass, never terminal. */
+    public static final String REARM_UNREADABLE = "EARLY_ROOT_REARM_UNREADABLE";
+    /** The record does not parse as an enablement this build can account for. */
+    public static final String REARM_MALFORMED = "EARLY_ROOT_REARM_MALFORMED";
+    /** The app was updated under a standing enablement. Terminal. */
+    public static final String REARM_BUILD_CHANGED = "EARLY_ROOT_REARM_BUILD_CHANGED";
+    /** The pinned daemon/module bytes changed. Terminal. */
+    public static final String REARM_ARTEFACT_CHANGED =
+            "EARLY_ROOT_REARM_ARTEFACT_CHANGED";
+    /** The firmware changed. Terminal. */
+    public static final String REARM_FIRMWARE_CHANGED =
+            "EARLY_ROOT_REARM_FIRMWARE_CHANGED";
+    /** An unresolved fatal incident is on record. Terminal. */
+    public static final String REARM_INCIDENT_SUSPENDED =
+            "EARLY_ROOT_REARM_INCIDENT_SUSPENDED";
+    /** The incident log exists and could not be read, or does not parse. */
+    public static final String REARM_INCIDENT_UNREADABLE =
+            "EARLY_ROOT_REARM_INCIDENT_UNREADABLE";
+    public static final String REARM_INCIDENT_MALFORMED =
+            "EARLY_ROOT_REARM_INCIDENT_MALFORMED";
+
+    /** The standing decision: this triple may re-arm itself, with this option. */
+    public static final class Persistent {
+        public final String enabledBootId;
+        public final int versionCode;
+        public final String versionName;
+        public final String ksudSha256;
+        public final String deviceFingerprint;
+        /**
+         * The chained soft reboot, carried by the ENABLEMENT rather than by each
+         * arming.
+         *
+         * The owner asked for the option to persist "conforme a configuração
+         * escolhida", and that is the only place it can live once the arming is
+         * written by the device: an arm record minted at shutdown has no owner
+         * present to tick a box. Each re-arm copies it into the arm record it
+         * writes, so {@link #chainSoftReboot} keeps reading exactly the field it
+         * read before and nothing downstream learns that a second writer exists.
+         */
+        public final boolean softReboot;
+
+        private Persistent(String enabledBootId, int versionCode, String versionName,
+                           String ksudSha256, String deviceFingerprint,
+                           boolean softReboot) {
+            this.enabledBootId = enabledBootId;
+            this.versionCode = versionCode;
+            this.versionName = versionName;
+            this.ksudSha256 = ksudSha256;
+            this.deviceFingerprint = deviceFingerprint;
+            this.softReboot = softReboot;
+        }
+    }
+
+    public static String formatPersistent(String bootId, int versionCode,
+                                          String versionName, String ksudSha256,
+                                          String deviceFingerprint,
+                                          boolean softReboot, long wallclockMs) {
+        return "state=" + STATE_PERSISTENT_ENABLED + "\n"
+                + "enabled_boot_id=" + bootId + "\n"
+                + "version_code=" + versionCode + "\n"
+                + "version_name=" + versionName + "\n"
+                + "ksud_sha256=" + ksudSha256 + "\n"
+                + "device_fingerprint=" + deviceFingerprint + "\n"
+                + "soft_reboot=" + (softReboot ? 1 : 0) + "\n"
+                + "enabled_wallclock_ms=" + wallclockMs + "\n";
+    }
+
+    /**
+     * null means malformed, unreadable or incomplete.
+     *
+     * No optional keys at all, unlike the arm record. There is no build that
+     * predates this record, so an unexpected key is a record written by a
+     * NEWER build - and reading a newer build's standing authorisation as a
+     * subset of itself is how an element the owner meant to bind gets dropped.
+     */
+    public static Persistent parsePersistent(String record) {
+        if (AutoRootPolicy.RECORD_UNREADABLE.equals(record)) return null;
+        Map<String, String> values = parse(record, PERSISTENT_KEYS);
+        if (values == null) return null;
+        if (!STATE_PERSISTENT_ENABLED.equals(values.get("state"))) return null;
+        if (blank(values.get("enabled_boot_id")) || blank(values.get("version_name"))
+                || blank(values.get("ksud_sha256"))
+                || blank(values.get("device_fingerprint"))) {
+            return null;
+        }
+        String soft = values.get("soft_reboot").trim();
+        if (!"0".equals(soft) && !"1".equals(soft)) return null;
+        try {
+            int versionCode = Integer.parseInt(values.get("version_code"));
+            long wallclock = Long.parseLong(values.get("enabled_wallclock_ms"));
+            if (wallclock < 0) return null;
+            return new Persistent(values.get("enabled_boot_id"), versionCode,
+                    values.get("version_name"), values.get("ksud_sha256"),
+                    values.get("device_fingerprint"), "1".equals(soft));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** A re-arm verdict, plus whether the enablement itself is now void. */
+    public static final class Rearm {
+        public final boolean allow;
+        public final String code;
+        public final String reason;
+        /**
+         * The standing authorisation must be REMOVED, not merely declined.
+         *
+         * Named {@code withdraw} and not {@code suspend} for a dull interop
+         * reason worth stating once: {@code suspend} is a Kotlin modifier
+         * keyword, and the only consumers of this field are Kotlin. A field
+         * whose name is a keyword in the language that reads it is a build
+         * failure waiting for the next refactor.
+         *
+         * Separate from {@code allow} because "do not re-arm now" and "this
+         * enablement no longer describes anything the owner authorised" are
+         * different facts with different next steps (3.7): the first is a
+         * transient refusal that a later boot may pass, the second requires the
+         * owner to look at what changed and enable again. Collapsing them would
+         * either leave a void authorisation on disk or throw away a good one
+         * because a file could not be read once.
+         */
+        public final boolean withdraw;
+
+        private Rearm(boolean allow, String code, String reason, boolean withdraw) {
+            this.allow = allow;
+            this.code = code;
+            this.reason = reason;
+            this.withdraw = withdraw;
+        }
+    }
+
+    /**
+     * May this device arm itself for the next boot?
+     *
+     * Pure, so every refusal below is reachable from the host suite - including
+     * the three the owner chose as suspensions, which on a device would each
+     * need a firmware flash, an app update or a kernel panic to reach.
+     *
+     * @param persistentRecord the enablement record as read, or null, or
+     *   {@link AutoRootPolicy#RECORD_UNREADABLE}
+     * @param incidentRecord the early-root incident log, same convention. It is
+     *   read HERE as well as inside the arming, and that is not duplication: the
+     *   arming refuses one attempt, while an unresolved incident has to void the
+     *   standing authorisation outright. A device that re-arms itself every
+     *   shutdown would otherwise re-present the same refusal for ever, and the
+     *   owner would see a row that says ENABLED on a feature that can never run.
+     */
+    public static Rearm evaluateRearm(String persistentRecord, String incidentRecord,
+                                      int versionCode, String versionName,
+                                      String ksudSha256, String deviceFingerprint) {
+        if (AutoRootPolicy.RECORD_UNREADABLE.equals(persistentRecord)) {
+            return new Rearm(false, REARM_UNREADABLE,
+                    "the standing-enablement record exists and could not be read;"
+                            + " refusing this re-arm and keeping the record, because"
+                            + " an unreadable file is not evidence that the owner"
+                            + " withdrew the decision", false);
+        }
+        if (blank(persistentRecord)) {
+            return new Rearm(false, REARM_NOT_ENABLED,
+                    "Early Integrated Root is not standing-enabled on this device;"
+                            + " an arming authorises one boot, as before", false);
+        }
+        Persistent p = parsePersistent(persistentRecord);
+        if (p == null) {
+            return new Rearm(false, REARM_MALFORMED,
+                    "the standing-enablement record does not parse as an enablement"
+                            + " this build can account for; it is removed rather than"
+                            + " read as a subset of itself", true);
+        }
+        /*
+         * Identity before anything else, and each element its own refusal.
+         *
+         * "The app was updated", "the daemon bytes changed" and "this is another
+         * firmware" send the owner to three different places, and the second is
+         * the one the 2026-10-12 panic was about: a corrected module is a new
+         * ksud digest (3.5), so an artefact change is precisely the event after
+         * which nobody has authorised an early load.
+         */
+        if (p.versionCode != versionCode || !p.versionName.equals(versionName)) {
+            return new Rearm(false, REARM_BUILD_CHANGED,
+                    "standing-enabled for " + p.versionName + " (" + p.versionCode
+                            + "), this build is " + versionName + " (" + versionCode
+                            + "). An app update is a different early-window"
+                            + " implementation; enable it again deliberately", true);
+        }
+        if (!p.ksudSha256.equals(ksudSha256)) {
+            return new Rearm(false, REARM_ARTEFACT_CHANGED,
+                    "standing-enabled against daemon/module digest " + p.ksudSha256
+                            + ", this build pins " + ksudSha256 + ". A corrected"
+                            + " module is a NEW pair, and the early load of a new"
+                            + " pair is an owner decision; see docs/EARLY_ROOT.md"
+                            + " section 11", true);
+        }
+        if (!p.deviceFingerprint.equals(deviceFingerprint)) {
+            return new Rearm(false, REARM_FIRMWARE_CHANGED,
+                    "standing-enabled on " + p.deviceFingerprint + ", this device"
+                            + " reports " + deviceFingerprint + ". Every pinned"
+                            + " artefact in the profile belongs to the firmware it"
+                            + " was captured under", true);
+        }
+        /*
+         * And the incident latch, which is the only one of the three that can
+         * appear without anything on the device changing.
+         *
+         * Unreadable and malformed are NOT suspensions. They are missing
+         * evidence about whether an incident exists, and §2's direction for
+         * missing evidence is to refuse the action - not to destroy the owner's
+         * standing decision on the strength of a read that failed.
+         */
+        if (AutoRootPolicy.RECORD_UNREADABLE.equals(incidentRecord)) {
+            return new Rearm(false, REARM_INCIDENT_UNREADABLE,
+                    "the early-root incident log exists and could not be read;"
+                            + " refusing this re-arm rather than arming over it",
+                    false);
+        }
+        if (!blank(incidentRecord)) {
+            List<Incident> recorded = parseIncidents(incidentRecord);
+            if (recorded == null) {
+                return new Rearm(false, REARM_INCIDENT_MALFORMED,
+                        "the early-root incident log holds an entry this build"
+                                + " cannot account for; refusing rather than skipping"
+                                + " the entry that may be the blocking one", false);
+            }
+            Incident blocking = blockingIncident(recorded, ksudSha256);
+            if (blocking != null) {
+                return new Rearm(false, REARM_INCIDENT_SUSPENDED,
+                        "boot " + blocking.bootId + " reached transaction 5 and never"
+                                + " reported a result; automatic arming is suspended"
+                                + " until the owner accounts for it. See"
+                                + " docs/EARLY_ROOT.md section 12", true);
+            }
+        }
+        return new Rearm(true, REARM_ALLOW,
+                "standing-enabled for this exact build, firmware and artefact"
+                        + " (soft_reboot=" + (p.softReboot ? 1 : 0) + ")", false);
     }
 
     /*

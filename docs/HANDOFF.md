@@ -1,5 +1,37 @@
 # DFReroot S25U / ZZIC — handoff
 
+> **Where to pick up, 2026-12-21: two more Early Root boots, no build change.**
+>
+> Early Integrated Root with the chained pre-unlock soft reboot reached a
+> **functional pass on its first physical boot** on 2026-12-19
+> (`2.0.46-dzif-preview`, boot `099b44dd`): one native attempt, post-root at
+> 23.289 s with `user_unlocked=0`, SELinux Enforcing, the teardown dispatched
+> 2 ms later over `BOOT_HEALTH_PENDING`, the framework restarted under the same
+> `boot_id`, `BOOT_HEALTH_CONVERGED`, no `_KP` and no new rollback through 860 s.
+> The owner saw one continuous animation and a system already rooted with Zygisk
+> Next and LSPosed live. Full capture:
+> `docs/S25U_DZIF_OWO_COMPATIBILITY.md`; what is still owed:
+> `docs/S25U_DZIF_OWO_PHYSICAL_QUALIFICATION.md`.
+>
+> **The next thing is two more boots of the same build**, and the collection in
+> the boot after the third. `REPRODUCIBILITY=PENDING` is the only thing between
+> `FUNCTIONAL_PASS` and `PHYSICAL_PASS`.
+>
+> **Three facts not to misread.**
+> `EARLY_ROOT_POST_ROOT_BEFORE_FIRST_BOOTANIM_EXIT` is **NOT MET** (18.994 s vs
+> 23.289 s) and is recorded as such — the product goal was met and the temporal
+> one was not, and §11 of `docs/EARLY_ROOT.md` shows no trigger change reaches it.
+> The converged handshake is **evidence against** the `bootchecker` rollback
+> hypothesis and not a refutation: the two rollback runs have no post-restart
+> property record. And the APK has **not** been bound to a CI commit, so the
+> result names the version pair only.
+>
+> **Owner decision, 2026-12-19: Early Root arming is now persistent.** The
+> device re-arms itself at shutdown until disarmed; a changed build, daemon
+> digest or firmware, or an unresolved incident, removes the standing
+> authorisation. `AGENTS.md` §3.11 and `docs/EARLY_ROOT.md` §6a carry the rule
+> and the measured reason the re-arm is at shutdown rather than at boot.
+
 > **Owner decision, 2026-11-12: the acquisition route refuses on evidence
 > AGAINST it, not on the absence of evidence for it.**
 >

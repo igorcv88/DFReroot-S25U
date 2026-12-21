@@ -82,6 +82,30 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <!--
+                  The standing enablement's re-arm point (2026-12-19 owner
+                  decision). Both are protected broadcasts only the system may
+                  send, and neither authorises anything: onReceive hands them to
+                  DfrEarlyRoot.rearmForNextBoot, which refuses unless a standing
+                  record on disk names this exact build, firmware and artefact,
+                  and then performs the ORDINARY arming with all of its gates.
+
+                  Why shutdown and not BOOT_COMPLETED: JobScheduler persists a
+                  minimum latency as an RTC bound, so an arming refreshed early
+                  in the boot has its latency consumed by however long the device
+                  then stays up, and the next boot's callback lands outside the
+                  early window. That is the 2026-10-13 failure, and arming as
+                  late as possible is what the manual flow's "reboot within 10 s"
+                  instruction was approximating.
+
+                  Whether this firmware delivers ACTION_SHUTDOWN to a MANIFEST
+                  receiver is unmeasured - AOSP has sent it registered-only in
+                  some versions. If it does not, the re-arm does not happen and
+                  the next boot is simply unarmed; see rearmForNextBoot's note on
+                  that degradation, which is a refusal and not a default-on.
+                -->
+                <action android:name="android.intent.action.ACTION_SHUTDOWN" />
+                <action android:name="android.intent.action.REBOOT" />
             </intent-filter>
         </receiver>
         <!--

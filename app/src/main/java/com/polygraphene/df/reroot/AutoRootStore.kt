@@ -305,10 +305,30 @@ object AutoRootStore {
      *
      * Returns null on success, or why it could not persist.
      */
+    /**
+     * @param phase the step about to be taken, never the one just finished.
+     *
+     * `elapsed_ms` joined the line on 2026-12-19. The record is still ONE phase
+     * - each call replaces the previous - and that is deliberate here, unlike
+     * the early-root trace: a failed write to this file is a refusal of the step
+     * it precedes (AGENTS.md 3.6.1), so turning it into a bounded append log
+     * means changing when a privileged teardown refuses, in the one path that
+     * has taken this device down. That change is worth proposing on its own
+     * evidence; a timestamp is not, and without one the record said how far the
+     * transport got and never when.
+     *
+     * Unreadable clock reads as -1 rather than 0. A missing measurement must not
+     * read as "at the very start of the boot", which is what a zero would claim.
+     */
     fun traceSoftReboot(bootId: String, phase: String): String? {
+        val elapsed = try {
+            android.os.SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            -1L
+        }
         val failure = write(
             SOFT_REBOOT_TRACE_PATH,
-            "boot_id=$bootId\nphase=$phase\n"
+            "boot_id=$bootId\nphase=$phase\nelapsed_ms=$elapsed\n"
         )
         if (failure != null) {
             Log.e(TAG, "[DFR][SOFT_REBOOT] could not record phase=$phase: $failure")

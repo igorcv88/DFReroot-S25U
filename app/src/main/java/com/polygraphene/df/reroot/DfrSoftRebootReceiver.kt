@@ -87,6 +87,22 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         }
         try {
         val bootId = DfrRootCoordinator.readBootId()
+        /*
+         * The receiver reached its worker, timestamped.
+         *
+         * Not a refusing trace, unlike PROBE_ENTER: nothing privileged has
+         * happened yet, so a failed write here costs a measurement and not a
+         * guarantee, and refusing on it would add a way for the chained soft
+         * reboot to decline before it has done anything.
+         *
+         * What it buys, given that each phase REPLACES the previous one: if the
+         * device dies between here and the next mark, the record names this
+         * stretch instead of reading as "no dispatch ever started". That is the
+         * reasoning-from-an-absence failure AGENTS.md 3.6.1 is about, and the
+         * early chain's handoff made this stretch reachable pre-unlock, where
+         * nothing has ever run before.
+         */
+        AutoRootStore.traceSoftReboot(bootId, "DISPATCH_ENTERED")
         val inputs = SoftRebootPolicy.Inputs()
         inputs.currentBootId = bootId
         inputs.requestBootId = requestBootId
@@ -169,6 +185,15 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
             )
             return
         }
+        /*
+         * The helper is staged and verified, and nothing privileged has run.
+         *
+         * Separates two stretches the record used to merge: staging and hashing
+         * a 6.5 MB helper, and the first privileged call. They have different
+         * costs and different failure modes, and on the early chain's pre-unlock
+         * handoff neither has been timed even once.
+         */
+        AutoRootStore.traceSoftReboot(bootId, "TRANSPORT_READY")
         /*
          * The first privileged thing this build does. A teardown between this
          * line and the next trace is a teardown caused by the transport itself,

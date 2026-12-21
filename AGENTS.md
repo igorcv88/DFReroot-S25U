@@ -685,12 +685,55 @@ What must stay separate:
   race at 15 seconds must not cost the whole boot on a device whose owner is not
   watching, so Auto Root's own trigger may still run later in that boot. Every
   other shape refuses.
-- **Arming the early path is one-shot, and a persistent form is a decision, not
-  a convenience.** Its writes land while the firmware's boot watchdog is still
-  deciding whether this boot completed. 3.6.1 governs: an operation whose worst
-  outcome is not a refusal needs an operation's evidence. Making it a standing
-  switch because arming each boot is tedious is the same move as restoring an
-  at-own-risk override.
+- **Arming the early path was one-shot, and the persistent form is the owner's
+  decision — taken on 2026-12-19, after the evidence arrived.** This rule used to
+  end "making it a standing switch because arming each boot is tedious is the
+  same move as restoring an at-own-risk override", and the reason was that the
+  writes land while the firmware's boot watchdog is still deciding whether this
+  boot completed and nothing had been observed. Boot `099b44dd` observed it: one
+  native attempt, post-root at 23.289 s with `user_unlocked=0`, SELinux
+  Enforcing, the chained soft reboot dispatched 2 ms later, the framework
+  restarted under the same `boot_id`, boot health converged, no panic and no new
+  rollback through 860 s of uptime. The owner then decided what 3.6.1 reserved
+  for them: the device re-arms itself until told to stop.
+
+  **What the decision moved is WHO arms, and nothing else.** A re-arm is
+  `DfrEarlyRoot.arm()` — the same function the button calls, with every refusal
+  it already had. There is no second arming path, because a second one is a
+  second place each gate has to be remembered (3.2). One run per boot is still
+  the cycle record's job; the standing record means only "an arm record may be
+  written again", never "run again".
+
+  Three things suspend it, they are the owner's, and §2 governs what is absent
+  from that list: a changed `versionCode`/`versionName`, a changed pinned
+  daemon/module digest, a changed firmware fingerprint, plus the
+  unresolved-incident latch that already existed. Each is **terminal** — the
+  standing record is removed, not merely declined, because a standing
+  authorisation for a triple nobody authorised must not sit on disk waiting for
+  the artefact to change back. A boot-health verdict that did not converge
+  deliberately does **not** suspend it: the owner removed boot health as a
+  dispatch precondition in the same decision, and reintroducing it here would be
+  that refusal returning under another name.
+
+  **The re-arm happens at shutdown, and that is a measured constraint rather
+  than a preference.** JobScheduler persists a minimum latency as an RTC bound
+  and restores it as `nowElapsed + max(storedRtc - nowWallclock, 0)`, so the time
+  between arming and reboot is consumed from it — which is what the manual flow's
+  "reboot within 10 s" instruction was approximating. An arming refreshed at
+  `BOOT_COMPLETED` would have its latency spent by however long the device then
+  stays up, and the next boot's callback would land outside the early window:
+  the 2026-10-13 failure, reproduced on purpose.
+  `tools/profile_binding_audit.py` fails if the re-arm moves to a boot action.
+
+  **And a shutdown that does not run leaves the next boot UNARMED.** A panic, a
+  battery pull or an undelivered broadcast all end the boot without a re-arm; the
+  next boot then finds an arm record whose cycle that boot already claimed and
+  every trigger refuses with `EARLY_ROOT_ARM_ALREADY_CLAIMED`. The degradation is
+  "no early run", never "an early run nobody authorised", and it is stated
+  because it is the one property of this mechanism a reader is likely to assume
+  the other way round. Whether this firmware delivers `ACTION_SHUTDOWN` to a
+  manifest receiver is **unmeasured**; the handler logs which action reached it
+  so the next physical shutdown answers that instead of it being reasoned about.
 - **And that evidence came back negative, so the window is suspended by an
   ALLOWLIST, not a denylist.** The first physical early load panicked the kernel
   inside `kernelsu.ko`'s manager discovery, so

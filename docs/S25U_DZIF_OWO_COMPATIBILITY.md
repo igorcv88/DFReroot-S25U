@@ -136,6 +136,7 @@ Observed live: pid 4310, `Uid 1073`, `context=u:r:network_stack:s0`,
 | V — vendor provenance | **PASS** | eleven anchors pinned; digest reproduced offline; live dm table compared |
 | ksud / daemon | **PASS (host)** | pinned to the audited DFR managerless build; digest, size and asset bytes agree — see below |
 | Physical | **FAIL** | one run, 2026-11-12, refused at the closeout; see below |
+| Early Root + chained soft reboot | **FUNCTIONAL PASS (1 boot)** | 2026-12-19, boot `099b44dd`: one native attempt, post-root pre-unlock, Enforcing, framework restarted under the same `boot_id`, boot health converged, no `_KP`. **Not** a physical qualification — three boots and the following boot's record are owed |
 
 ## The physical run — 2026-11-12, FAIL
 
@@ -495,3 +496,165 @@ records the preceding daemon and is not the currently distributed identity.
 This authorization does not confer physical PASS. After verified root, Apply
 Modules can dispatch without waiting for BootChecker; OEM state is still
 recorded before and after restart. The prior rollback incident remains open.
+
+## Early Integrated Root with chained soft reboot — 2026-12-19, FUNCTIONAL PASS
+
+The first physical early run of the authorized OWO pair, and the first chained
+pre-unlock soft reboot on this device. **One boot. This is a functional pass,
+not a physical qualification:** that needs three consecutive boots and the
+following boot's record, and neither exists yet.
+
+### Identity of the run
+
+| Field | Value |
+|---|---|
+| Build | `2.0.46-dzif-preview`, versionCode 20046 |
+| Fingerprint | `samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys` |
+| `boot_id` | `099b44dd-ba69-4407-99b4-92af00abd6d8` |
+| Kernel | `6.6.127-android15-8-p33f4ffe-abogkiS938BXXUCDZIF-4k`, aarch64 |
+| KernelSU | ksud 3.3.0, uapi 2, `ksu_version=32601`, `runtime_mode=late-load` |
+| Transport fix | `transport_fix=kdp-cred-1` |
+| ksud digest **authorized at arming** | `be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591` |
+| Trigger | persisted job, `job_id=1145459282`, namespace `dfr-early-root` |
+| Arming | `armed_soft_reboot=1`, `armed_thermal_status=0`, `armed_thermal_headroom=0.7533333` |
+| SELinux | Enforcing, read independently after the run |
+
+The APK's build commit is **not** established by this capture. Binding the
+physical result to a commit requires the CI run that produced the installed
+APK; until that is recorded, the result names the version pair and nothing more.
+
+### Timeline, from the durable trace
+
+| Step | `elapsed_ms` |
+|---|---|
+| `EARLY_ROOT_JOB_ENTERED` | 15 893 |
+| first `NETWORKSTACK_READY` observation | 15 931 |
+| readiness confirmed / `EARLY_ROOT_READINESS_PASS` | 16 048 / 16 051 |
+| `EARLY_ROOT_CLAIMED` / `EARLY_ROOT_DISPATCHED` | 16 094 / 16 097 |
+| `EARLY_ROOT_SERVICE_ENTERED` | 16 124 |
+| `EARLY_ROOT_PREFLIGHT_PASS` | 16 250 |
+| `EARLY_ROOT_COORDINATOR_ENTERED` | 16 255 |
+| `EARLY_ROOT_REMOTE_PREFLIGHT_PASS` | 16 450 |
+| `EARLY_ROOT_BEFORE_NATIVE` (transaction 5) | 16 453 |
+| first logical animation exit (Samsung marker) | 17 489 |
+| `EARLY_ROOT_LOCKED_BOOT_OBSERVED` | 18 994 |
+| `EARLY_ROOT_NATIVE_RETURNED` | 22 753 |
+| `EARLY_ROOT_POST_ROOT_COMPLETE`, `SELINUX_ENFORCING` | 23 289 |
+| `EARLY_ROOT_CHAIN_SOFT_REBOOT` | 23 291 |
+| boot-health pre-dispatch snapshot | 23 294 |
+| second logical animation exit | 39 981 |
+| `EARLY_ROOT_BOOT_COMPLETED_OBSERVED` | 60 078 |
+| boot-health observation window opened | 60 093 |
+| `BOOT_HEALTH_CONVERGED` observed | 75 136 |
+| window closed | 360 201 |
+| last physical collection | 860 060 |
+
+`EARLY_ROOT_NATIVE_PROFILE` recorded `native_ms=6299 reported=147 kept=147
+settle_ms=31`. Readiness waited 117 ms over one sweep with all four hop
+prerequisites resolved.
+
+### Early Root
+
+`phase=COMPLETE`, `attempts=1`, `native_started=1`. One native attempt; no
+repetition. Post-root was verified at 23.289 s with `user_unlocked=0`, so the
+run completed **before the first unlock**. `runtime_mode=late-load` describes
+how the KernelSU module is loaded and does not contradict that.
+
+### The chained soft reboot
+
+Dispatched 2 ms after the post-root result, with the handshake explicitly
+pending — the state that refused under the previous contract:
+
+```text
+pre_verdict=BOOT_HEALTH_PENDING
+pre_sys_boot_completed=1  pre_dev_bootcomplete=1  pre_dev_platform_bootcomplete=1
+pre_init_svc_zygote=running
+pre_init_svc_bootchecker=running  pre_init_svc_bootchecker_bootc=stopped
+```
+
+**The framework restart is evidenced independently of the exit code.**
+`system_server` moved from `pid=2576 starttime=752` to `pid=9117
+starttime=2689` while `boot_id` stayed `099b44dd`: userspace was rebuilt and the
+kernel was not. `exec_outcome=RETURNED` and `EXEC_RETURNED rc=0` alone would not
+have established that.
+
+Final record: `schema_version=3`, `phase=POST_EXEC`, `post_observations=3`,
+`post_settled=1`, `post_converged_seen=1`, `post_crash_recovery_seen=0`,
+`post_platform_bootcomplete_seen=1`, `post_dev_bootcomplete_seen=1`,
+`post_verdict=BOOT_HEALTH_CONVERGED`. The pre half was written by pid 2576 and
+the post half by pid 9117 — the two-writer property AGENTS.md 3.6.2 requires.
+
+This is the first record of what `dev.platform_bootcomplete` does during a boot
+whose teardown was dispatched **pre-unlock**. It converged. One sample.
+
+### Absence of incidents — bounded by the collection horizon
+
+- `extra_info` and `extrc_info` read successfully and **empty** — a successful
+  read of nothing, which is what this firmware writes when there is no panic
+  record;
+- `/proc/reset_summary` and `/proc/reset_history` were **ENOENT as uid 0**,
+  consistent with the unconfirmed mechanism in AGENTS.md 3.6.1; an absent node
+  is not proof of a clean boot;
+- the DropBox listing was obtained and holds **five `_RP` entries and no `_KP`**,
+  all predating the tested run;
+- `ro.boot.bootreason` and `sys.boot.reason` both read
+  `reboot,dfreroot-early-root`;
+- the rollback timeline was unchanged between collections and its entries
+  predate this run;
+- no early-root incident was recorded (`dfreroot-early-root-incident` absent).
+
+RescueParty's counter read **2**, with no corresponding new rollback or
+boot-health failure in the observation window. Kept as telemetry; it is not by
+itself evidence of a regression, and it is not evidence of its absence either.
+
+```text
+POST_SOFT_REBOOT_STABILITY=PASS_THIS_BOOT
+BOOT_HEALTH_SETTLED=PASS
+```
+
+Bounded by the collection horizon of 860 s. **The following boot's record is
+still owed** to exclude a late incident attributable to this run.
+
+### Module lifecycle after the restart
+
+An independent functional capture confirmed `uid=0(root)`,
+`context=u:r:ksu:s0`, Enforcing, `ksud 3.3.0 (uapi: 2)`, and `kernelsu` loaded.
+Zygisk Next 1.5.2 (864, `a4a72ce-release`) reported zygote injected with
+KernelSU recognised; LSPosed v2.2.3 (7982) was present with `lspd`,
+`zn-companion64`, `zn-nsdaemon-zygote` and `zn-zygisk-companion64` running.
+
+Not established: the owner's individual LSPosed hooks were not tested. The
+absence of overlay entries in `/proc/1/mountinfo` is **not** evidence of
+failure — the installed modules are injection-type and need no visible mount in
+that namespace.
+
+### Auto Root did not run a second chain
+
+```text
+[DFR][AUTOROOT] REFUSED Early Integrated Root already reached phase COMPLETE
+in this boot; a hard reboot is the recovery boundary
+```
+
+This is the §3.11 cross-journal rule working: Auto Root read the early path's
+journal and declined. The conventional journal still names an earlier boot.
+`REFUSED` here is the correct outcome and not a functional failure. The wording
+is unchanged deliberately — it already names the specific reason rather than
+collapsing it into a generic refusal, and renaming a working protection to read
+more pleasantly is not a change this record justifies.
+
+### The resident daemon is not the daemon that was authorized
+
+| Reading | SHA-256 |
+|---|---|
+| authorized at arming (pinned asset) | `be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591` |
+| found later at `/data/adb/ksud` | `95b2cc363f420b075c1b1301cb959d29d2cd5845372eb3e89b849d020981d8a5` |
+
+Both report operational compatibility with KernelSU 3.3.0/uapi 2 in the
+observed context, and they are **not the same bytes**. The behaviour is
+consistent with the KernelSU Manager replacing the resident daemon, which this
+project has recorded before; the capture does **not** establish who replaced it
+or when. Three identities must be kept apart in any later record — the daemon
+**distributed**, the daemon **selected for an operation**, and the daemon
+**resident afterwards** — and a later replacement of the daemon is not a change
+to the module already loaded. The digest comparison is not relaxed to
+accommodate this.

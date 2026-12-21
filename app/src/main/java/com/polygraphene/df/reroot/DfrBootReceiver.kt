@@ -34,6 +34,22 @@ class DfrBootReceiver : BroadcastReceiver() {
             -1L
         }
         val action = intent?.action
+        /*
+         * Shutdown is the standing enablement's one action, and it is handled
+         * before anything else because the budget here is the firmware's, not
+         * ours: ACTION_SHUTDOWN gives every receiver on the device about ten
+         * seconds between them.
+         *
+         * Synchronously, on this looper, unlike every other dispatch in this
+         * file. The usual argument for a thread is that this looper is
+         * system_server's and delaying it delays the boot - at shutdown there is
+         * no boot left to delay, and a worker thread the process is about to
+         * lose is how a re-arm silently does not happen.
+         */
+        if (action == Intent.ACTION_SHUTDOWN || action == ACTION_REBOOT) {
+            rearmForNextBoot(context, action)
+            return
+        }
         if (action != Intent.ACTION_BOOT_COMPLETED &&
             action != Intent.ACTION_LOCKED_BOOT_COMPLETED) {
             Log.i(TAG, "[DFR][AUTOROOT] ignoring unexpected action=$action")
@@ -134,6 +150,50 @@ class DfrBootReceiver : BroadcastReceiver() {
         SystemClock.elapsedRealtime()
     } catch (_: Throwable) {
         -1L
+    }
+
+    /**
+     * Re-arm the early window for the NEXT kernel boot, if standing-enabled.
+     *
+     * A no-op on every device the owner has not enabled, which is the default
+     * and stays the default: [DfrEarlyRoot.rearmForNextBoot] answers
+     * `EARLY_ROOT_REARM_NOT_ENABLED` without touching a thing.
+     *
+     * ## Once per shutdown, and why that guard is here rather than in the policy
+     *
+     * This receiver can be reached twice for one shutdown - the manifest filter
+     * and, on a firmware that delivers ACTION_SHUTDOWN only to registered
+     * receivers, nothing; or both, if a future runtime registration is added.
+     * A second re-arm is not dangerous (it mints a new generation and replaces
+     * the job), it is just the one thing there is no time for in a ten-second
+     * window. The flag is process-scoped, and this app's process IS
+     * system_server, so it lives exactly as long as the boot it belongs to.
+     *
+     * ## Which delivery actually works here is UNMEASURED
+     *
+     * AOSP has sent ACTION_SHUTDOWN with FLAG_RECEIVER_REGISTERED_ONLY in some
+     * versions, and whether this firmware delivers it to a manifest receiver has
+     * not been observed on this device. The line below names the action that
+     * reached us so the next physical shutdown answers it, instead of this being
+     * reasoned about a fourth time (AGENTS.md 3.6.1's closing note).
+     */
+    private fun rearmForNextBoot(context: Context, action: String) {
+        if (!rearmAttempted.compareAndSet(false, true)) {
+            Log.i(TAG, "[DFR][EARLY_ROOT] REARM already attempted in this boot;" +
+                " ignoring action=$action")
+            return
+        }
+        Log.i(TAG, "[DFR][EARLY_ROOT] REARM_TRIGGER action=$action" +
+            " elapsed_ms=${monotonicNow()}")
+        try {
+            val line = DfrEarlyRoot.rearmForNextBoot(context.applicationContext ?: context)
+            Log.i(TAG, "[DFR][EARLY_ROOT] REARM_RESULT $line")
+        } catch (t: Throwable) {
+            // Never silent, for the reason the Auto Root failure path gives: a
+            // device the owner believes re-arms itself and does not is worse
+            // than one that says it could not.
+            Log.e(TAG, "[DFR][EARLY_ROOT] REARM FAILED: $t", t)
+        }
     }
 
     /**
@@ -573,6 +633,26 @@ class DfrBootReceiver : BroadcastReceiver() {
     companion object {
         const val TAG = "DFReroot"
         const val EXTRA_RECEIVER_UPTIME_MS = "dfr_receiver_uptime_ms"
+
+        /**
+         * `Intent.ACTION_REBOOT`, spelled out.
+         *
+         * The constant is `@SystemApi`-adjacent in some SDK surfaces and this
+         * module compiles against the public one, so naming the string keeps the
+         * filter and the comparison from drifting apart - which is the only way
+         * a manifest filter and an `onReceive` test ever disagree.
+         */
+        const val ACTION_REBOOT = "android.intent.action.REBOOT"
+
+        /**
+         * Has a re-arm already been attempted in this boot?
+         *
+         * Process-scoped, and this app's process is system_server: it is created
+         * with the boot and dies with it, which is exactly the scope "once per
+         * shutdown" needs. A durable flag would have to be cleared by something,
+         * and the thing that clears it would be a new way to get two re-arms.
+         */
+        private val rearmAttempted = java.util.concurrent.atomic.AtomicBoolean(false)
 
         /*
          * Single daemon thread: the marker is a read-modify-write, and two

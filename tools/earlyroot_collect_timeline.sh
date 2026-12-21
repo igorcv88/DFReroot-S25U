@@ -102,7 +102,14 @@ grab 20_jobscheduler.txt dumpsys jobscheduler
 grab 30_thermalservice.txt dumpsys thermalservice
 
 # The app's own records. Root-owned, so this script needs su.
-for p in trace arm cycle journal incident; do
+#
+# `enable` and the three `.prev` names joined the list on 2026-12-19 with the
+# standing enablement: a re-arm archives the cycle it replaces, so after a
+# shutdown re-arm the journal and trace of the boot that just ran are one suffix
+# away, and reading only the live names would report an absence that is a
+# rename.
+for p in trace arm cycle journal incident enable \
+         trace.prev cycle.prev journal.prev; do
     cat "/data/system/dfreroot-early-root-$p" > "$DIR/40_$p.txt" 2>> "$DIR/_stderr.txt"
     echo "[40_$p.txt exit_status=$?]" >> "$OUT"
 done
@@ -328,7 +335,37 @@ function dayidx(ds) { split(ds, q, "-")
   if ($0 ~ /EARLY_ROOT\] DISPATCHED/) disp = NR
   if ($0 ~ /EARLY_ROOT_RESULT/) res = NR }
 END {
-    if (ndf == 0) { print "  (no DirtyFrag marks in this buffer - the native chain never reported)"; exit }
+    if (ndf == 0) {
+        # ABSENT FROM THIS BUFFER is not "never reported", and saying so was a
+        # real error in the 2026-12-19 packet: 00_answer.txt concluded "the
+        # native chain never reported" for boot 099b44dd while the durable
+        # EARLY_ROOT_NATIVE_PROFILE record of that same boot held
+        # native_ms=6299 reported=147 kept=147. The chain reported 147 marks;
+        # what was missing was their survival in a 128 KiB ring buffer that
+        # system_server saturates in seconds.
+        #
+        # Four different facts, and only the fourth is the one this used to
+        # print (AGENTS.md 3.7). The verdict belongs to whoever reads the
+        # persistent record, which the pass collector captures - so this says
+        # what it can see and names where the answer is.
+        print "  NO DirtyFrag MARKS IN THIS BUFFER. That is a statement about"
+        print "  this logcat capture and NOT about the run. Distinguish:"
+        print "    (a) the marks expired from the ring buffer (128 KiB per"
+        print "        buffer on this firmware; system_server saturates it in"
+        print "        seconds, and a boot run is minutes old by capture time);"
+        print "    (b) the capture missed the buffer or the filter;"
+        print "    (c) the chain ran and reported, which the DURABLE record"
+        print "        answers: the EARLY_ROOT_NATIVE_PROFILE line of 40_trace.txt"
+        print "        in this archive (and 40_trace.prev.txt, if a re-arm"
+        print "        archived the cycle) carries native_ms, reported= and"
+        print "        kept= for the run. Read it before concluding anything"
+        print "        here;"
+        print "    (d) the chain never reported at all."
+        print "  This section cannot tell them apart and does not try. Per-step"
+        print "  durations for marks that did not survive are NOT reconstructable"
+        print "  and must not be inferred from the totals in (c)."
+        exit
+    }
     runs = 0
     for (i = 1; i <= NR; i++)
         if (isdf[i] && M[i] ~ /PREFLIGHT\] NETLINK_XFRM/) { runs++; rstart[runs] = i }

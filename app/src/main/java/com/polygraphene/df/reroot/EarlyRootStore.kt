@@ -46,6 +46,21 @@ object EarlyRootStore {
     /** One-shot arming for the NEXT full boot, bound to the build that armed it. */
     const val ARM_PATH = "/data/system/dfreroot-early-root-arm"
 
+    /**
+     * The owner's standing decision that this device may arm itself.
+     *
+     * A file of its own, beside the arm record rather than inside it, because it
+     * is the one record that must survive the thing it drives: every re-arm
+     * rewrites [ARM_PATH] and every boot consumes [CYCLE_PATH], so a standing
+     * authorisation kept in either would be spent by its own mechanism.
+     *
+     * It is read on the way to an arming and never on the way to a run. Nothing
+     * in the dispatch, the readiness sweep or the native chain looks at it: a
+     * device with this file and no valid arm record is not armed, exactly as
+     * before.
+     */
+    const val ENABLE_PATH = "/data/system/dfreroot-early-root-enable"
+
     /** Per-boot journal: what the early path already did in the boot it names. */
     const val JOURNAL_PATH = "/data/system/dfreroot-early-root-journal"
 
@@ -272,9 +287,36 @@ object EarlyRootStore {
      * rollback is immediately followed by the owner rebooting manually, and a
      * removal that has not reached the disk did not happen.
      */
-    fun deleteArm(): String? = synchronized(lock) {
-        val target = File(ARM_PATH)
-        try {
+    fun deleteArm(): String? = synchronized(lock) { deleteLocked(ARM_PATH) }
+
+    /** The standing enablement as read, or RECORD_UNREADABLE, or null. */
+    fun readEnable(): String? = synchronized(lock) { read(ENABLE_PATH) }
+
+    fun writeEnable(record: String): String? =
+        synchronized(lock) { atomicWrite(ENABLE_PATH, record) }
+
+    /**
+     * Withdraw the standing enablement.
+     *
+     * Two callers, and they are different decisions: the owner disabling it, and
+     * a re-arm whose identity comparison found that the enablement no longer
+     * describes this build, this firmware or this artefact. Both want the same
+     * postcondition - no standing authorisation on disk - and a failure here is
+     * a refusal, because an authorisation that survives its own invalidation is
+     * the one state this record must never be in.
+     */
+    fun deleteEnable(): String? = synchronized(lock) { deleteLocked(ENABLE_PATH) }
+
+    /**
+     * Remove one record, fail-closed. ENOENT is the postcondition, not an error.
+     *
+     * One implementation for both records on purpose: the errno handling below
+     * is the whole correctness argument (absent and unreadable must stay apart),
+     * and a second copy of it is a second place for that distinction to be lost.
+     */
+    private fun deleteLocked(path: String): String? {
+        val target = File(path)
+        return try {
             /*
              * Os.remove (public Android API), and ENOENT is success - never File.exists().
              *
@@ -286,17 +328,17 @@ object EarlyRootStore {
              * errno keeps absent and unreadable apart (same rule as read()).
              */
             try {
-                Os.remove(ARM_PATH)
+                Os.remove(path)
             } catch (e: ErrnoException) {
                 if (e.errno == OsConstants.ENOENT) {
-                    // Already not armed, which is the postcondition asked for.
-                    return@synchronized null
+                    // Already absent, which is the postcondition asked for.
+                    return null
                 }
                 throw e
             }
             fsyncParent(target)
         } catch (t: Throwable) {
-            Log.e(TAG, "[DFR][EARLY_ROOT] cannot remove $ARM_PATH", t)
+            Log.e(TAG, "[DFR][EARLY_ROOT] cannot remove $path", t)
             "${t.javaClass.simpleName}: ${t.message}"
         }
     }
