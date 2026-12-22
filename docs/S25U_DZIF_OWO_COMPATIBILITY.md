@@ -658,3 +658,87 @@ or when. Three identities must be kept apart in any later record — the daemon
 **resident afterwards** — and a later replacement of the daemon is not a change
 to the module already loaded. The digest comparison is not relaxed to
 accommodate this.
+
+---
+
+## 2026-12-22 — boot `42e3bebb`, standing enablement, discharge-triggered
+
+The second physical Early Root run with the chained soft reboot, and the first
+on a build with the standing enablement. **Not a repetition of 2026-12-19**: the
+version pair differs (`2.0.46-dzif-ci.89`, code 20046), so this does not advance
+the same-configuration reproducibility criterion. It does establish the standing
+enablement physically.
+
+### The re-arm happened at shutdown, in the previous boot
+
+| Field | Value |
+|---|---|
+| `armed_boot_id` | `b3cfca2c-7aa3-401b-9dd1-3147155bfd15` |
+| `run_boot_id` | `42e3bebb-71dd-4eb5-9915-cb21ab09a71e` |
+| `armed_elapsed_ms` | 124 559 385 (34.6 h of uptime) |
+| `armed_soft_reboot` | 1 |
+| `minimum_latency_ms` | 10 000 |
+
+Armed at the end of a 34.6-hour boot and consumed in the next one, with the
+device powered off by reaching the battery cutoff. That is the runtime
+`ACTION_SHUTDOWN` registration doing what it was added for, and the discharge
+path specifically — the case the review finding was declined over before the
+premise was corrected. `phase=COMPLETE`, `attempts=1`, `native_started=1`,
+`POST_ROOT_COMPLETE`, `ksu_version=32601`, `uapi_version=2`,
+`runtime_mode=late-load`, `selinux=1`, `transport_fix=kdp-cred-1`.
+
+### Timing, against 2026-12-19
+
+Every milestone is earlier. There is no regression in this build.
+
+| Marker | 2026-12-19 | 2026-12-22 | Δ |
+|---|---|---|---|
+| `boot_progress_ams_ready` | 14 336 | 12 675 | −1 661 |
+| `wm_boot_animation_done` | 17 489 | 16 046 | −1 443 |
+| `EARLY_ROOT_JOB_ENTERED` | 15 893 | 14 941 | −952 |
+| `EARLY_ROOT_BEFORE_NATIVE` | 16 453 | 15 386 | −1 067 |
+| `native_ms` | 6 299 | 5 670 | −629 |
+| `EARLY_ROOT_POST_ROOT_COMPLETE` | 23 289 | 21 091 | −2 198 |
+| `EARLY_ROOT_CHAIN_SOFT_REBOOT` | 23 291 | 21 094 | −2 197 |
+
+Readiness: `first_at_ms=14982 ready_at_ms=15061 waited_ms=79 sweeps=1`, all four
+hop prerequisites PASS. The job entered 41 ms **before** `NETWORKSTACK_READY`
+first flipped, so the trigger is not what the start is waiting on — readiness is.
+
+### Where the native chain's time goes
+
+`native_ms=5670`, which is 92% of the 6 150 ms from job entry to verified root
+(app-side orchestration is 479 ms in total). From the kept marks:
+
+| Span | ms |
+|---|---|
+| gates A/B identity | 0 → 14 |
+| `[DFR][USERSPACE]_VENDOR_PROV` → `EXACT_VENDO` | **14 → 4 241 (4 227)** |
+| exact vendor / libc / libc++ checks, gates PASS | 4 241 → 4 523 |
+| patches #3–#6 (844 + 4 + 348 + 4 bytes) | 4 523 → 4 647 |
+| `* trying to trigger (0)..` | 4 647 → 5 148 (501) |
+| `[DFR][MARKER]` + `[DFR][BOOTSTRAP] PASS` | 5 148 → 5 670 (522) |
+
+**The 4 227 ms span is 69% of the native chain and its interior is unknown**: the
+24/56 emit window dropped the 67 marks inside it. By mark position it is the
+`patch_ko()` route that writes the vendor ELF through the `crash_dump64` helper
+(§3.3), but that is inference from position, not measurement. The window was
+widened to 160/96 on 2026-12-22 so the next boot reports the interior; nothing
+about the chain itself was changed.
+
+### Second framework
+
+The restart pays a full package re-scan: `Finished scanning system apps
+(1289 ms)`, `non-system apps (819 ms)`, `StartPackageManagerService 3070 ms`,
+`startOtherServices 3383 ms`, and the second `wm_boot_animation_done` at roughly
+38 s. `SETTLE POST_EXEC=PASS`.
+
+### Open, and deliberately not resolved here
+
+- `sys.rescue_boot_count=2` and `crashrecovery.rescue_boot_count=2`, with
+  `persist.sys.rescue_level=0`, so nothing escalated. **No baseline exists**: the
+  2026-12-19 capture did not record these counters, so this is not established
+  as new. Read them in the next boots.
+- The instant the lock screen becomes visible is **unmeasured**. See
+  `docs/EARLY_ROOT.md` §8 for the owner's visual reading and why the capture
+  cannot time it.

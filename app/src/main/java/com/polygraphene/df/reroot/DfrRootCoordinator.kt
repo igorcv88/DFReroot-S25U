@@ -84,9 +84,31 @@ object DfrRootCoordinator {
      * tail carries the trigger loop, which is the question. A gap that is
      * stated is evidence; a gap that is silent is the 3.7 failure this whole
      * file is built against.
+     *
+     * ## Widened on 2026-12-22, because the gap landed on the answer
+     *
+     * Boot `42e3bebb` reported 147 marks and the 24/56 window dropped 67 of
+     * them. The dropped span was `[DFR][USERSPACE]_VENDOR_PROV` at 14 ms to
+     * `EXACT_VENDO` at 4 241 ms - **4 227 ms, 69% of a 5 670 ms native chain**,
+     * and the single largest cost in the whole early path. The stated gap did
+     * its job: it said out loud that it was hiding something, and what it was
+     * hiding turned out to be the measurement the owner needed.
+     *
+     * 160/96 holds 256 marks, against 147 observed and a theoretical 153 from
+     * `gate_target`'s 51 REPORT sites over three stages, so a successful run no
+     * longer drops anything. The accumulator was never the limit - it is an
+     * uncapped queue and already held all 147 - so this changes only what is
+     * EMITTED, and the emit happens after the post-root wait, off the critical
+     * path. Worst case is roughly 7.7 KB on one trace line, in a file that is
+     * appended once per step.
+     *
+     * The two ends stay rather than becoming one cap, for the reason above:
+     * PR #69's defect was a leading cap spent inside the third gate, and a
+     * single cap large enough today is a single cap small enough after the next
+     * REPORT site is added.
      */
-    const val NATIVE_PROFILE_HEAD_MARKS = 24
-    const val NATIVE_PROFILE_TAIL_MARKS = 56
+    const val NATIVE_PROFILE_HEAD_MARKS = 160
+    const val NATIVE_PROFILE_TAIL_MARKS = 96
 
     /**
      * How long the profile may wait for the reporter to go quiet, and how long

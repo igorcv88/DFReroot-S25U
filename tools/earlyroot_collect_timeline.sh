@@ -257,7 +257,7 @@ awk -v tracedisp="${TRACE_DISPATCH:-}" '
     if (/PHASE_SYSTEM_SERVICES_READY/)               m["phase SYSTEM_SERVICES_READY"] = k
     if (/boot_progress_ams_ready/)                 { m["AMS ready  <-- no app process starts before this"] = k; ams = k }
     if (/PHASE_THIRD_PARTY_APPS_CAN_START/)          m["phase THIRD_PARTY_APPS_CAN_START"] = k
-    if (/wm_boot_animation_done/)                  { m["ANIMATION ENDED  <-- the deadline that matters"] = k; anim = k }
+    if (/wm_boot_animation_done/)                  { m["SAMSUNG ANIMATION ENDED  <-- NOT the visible deadline"] = k; anim = k }
     if (/bootcomplete/)                            { m["firmware bootcomplete (bootchecker)"] = k; bc = k }
 }
 END {
@@ -277,7 +277,14 @@ END {
     # the absolute instants moved by 2.6 s. So the budget is stated RELATIVE to
     # AMS ready; stating it in absolute ms made a stable structure look noisy.
     if (ams > 0 && anim > 0) {
-        printf "\n  animation window (ANIMATION ENDED - AMS ready) = %d ms\n", anim - ams
+        printf "\n  animation window (SAMSUNG ANIMATION ENDED - AMS ready) = %d ms\n", anim - ams
+        printf "  NOTE wm_boot_animation_done is WindowManager\47s marker, NOT the\n"
+        printf "  instant the user sees the lock screen. On this firmware the owner\n"
+        printf "  observes a further Android/Google sequence of about 3-4 s after it,\n"
+        printf "  and the lock screen visible for only 1-2 s before the teardown.\n"
+        printf "  Visual observation, 2026-12-22, UNMEASURED here: the main logcat\n"
+        printf "  buffer had aged out. Collect within ~2 min of boot to capture the\n"
+        printf "  keyguard lines that would time it.\n"
         print  "  reference: 4433 / 4474 / 4474 ms over three boots (41 ms spread)."
     }
     if (bc > 0 && anim > 0)

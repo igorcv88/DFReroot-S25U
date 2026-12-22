@@ -699,6 +699,44 @@ to verified root — so even a dispatch starting at AMS ready would finish at
 21.732 s, still after it. Closing it would take a faster native chain, not an
 earlier trigger.
 
+#### `wm_boot_animation_done` is not the visible deadline (owner, 2026-12-22)
+
+Stated here because the criterion above, and `tools/earlyroot_collect_timeline.sh`,
+both treated that marker as the deadline — the collector literally printed "the
+deadline that matters" next to it. The owner's physical observation says it is
+not:
+
+> There are several sequences, not one. The Samsung name, a short one, "Samsung
+> powered by Knox", and then the Android/Google animation. `wm_boot_animation_done`
+> and the firmware's `bootcomplete` land when the **Samsung** part ends; the
+> Android sequence runs for roughly a further 3–4 s, and the lock screen is then
+> visible for only **1–2 s** before the teardown.
+
+On boot `42e3bebb` that reconciles exactly: `wm_boot_animation_done` 16.046 s,
+`bootcomplete` 16.268 s, post-root 21.091 s, teardown 21.094 s. A lock screen
+appearing at ~19–20 s leaves the 1–2 s the owner reports, and the ~4.8 s between
+`bootcomplete` and the teardown is mostly the Android sequence, not visible
+lock screen.
+
+**What this changes:** the deficit against the *visible* goal is **1–2 s**, not
+the ~5 s the Samsung marker implies. That is the difference between "needs a
+structural rewrite of the native chain" and "needs about a second and a half",
+and the earlier framing in this file overstated it by anchoring on the wrong
+marker.
+
+**What it does not change:** nothing here is measured. The instant the lock
+screen becomes visible has never been captured — on `42e3bebb` the `main`
+logcat buffer, where the keyguard and SystemUI lines live, began 3.5 minutes
+after the window (`radio` 19:14:07, `system` 19:14:24, `events` 19:14:47,
+`main` 19:17:15, against a teardown at 19:14:11.8). The 19/12 boot cannot
+supply it either: `tools/earlyroot_collect_pass.sh` captures neither
+`/proc/enhanced_boot_stat` nor logcat, and both are per-boot. So the 3–4 s and
+the 1–2 s are a visual reading, recorded as one, and the criterion stays
+**NOT MET** rather than being re-scored against an estimate.
+
+To measure it, collect within ~2 minutes of the boot and read the keyguard
+transition from the `main` buffer.
+
 **Visual continuity and temporal ordering are different observations and are
 recorded separately.** Two logical animation exits occurred (17.489 s and
 39.981 s) in a boot the owner saw as one continuous animation. Do not state that
