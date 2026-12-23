@@ -3688,6 +3688,30 @@ def audit(json_mode=False):
         ROOT, "tools", "tests", "run_tests.sh")).read()
     exp_loop = exp_src_holder[0]
 
+    # --- the one-time handoff attempt is not folded into the per-write cost -
+    #
+    # These were one field. Loop mode made the sum unreadable: the open stayed
+    # constant while the per-write cost fell by an order of magnitude, so
+    # h_us/n read as a per-write figure that was mostly a fixed charge. Every
+    # microseconds-per-round-trip number derived from it was inflated.
+    if 'REPORTLN("WC o_us=%llu", cost.open_ns / 1000);' not in exp_loop:
+        fail("WC o_us is gone. The one-time descriptor-handoff attempt is then "
+             "invisible, and nothing else measures what that refusal costs.")
+    if "cost.helper_ns = helper_open_ns" in exp_loop:
+        fail("the one-time handoff cost is being seeded into helper_ns again. "
+             "helper_ns is added to per write, so the sum reads as a per-write "
+             "cost that is mostly a fixed charge (AGENTS.md 3.7).")
+    if "cost.open_ns = helper_open_ns" not in exp_loop:
+        fail("helper_open_target's cost is no longer recorded at all, so the "
+             "~124 ms it took on boot 617c3718 would read as unaccounted "
+             "native time rather than as a measured step.")
+    # `rest` is what nothing measured. If it stops subtracting open_ns it
+    # double-counts, and the unaccounted residual reads smaller than it is -
+    # which is the direction that hides work.
+    if "cost.setup_ns + cost.helper_ns + cost.open_ns" not in exp_loop:
+        fail("the WRITECOST residual no longer subtracts every measured span, "
+             "so `rest` understates what is unmeasured.")
+
     # --- the gate cost is decomposed, and never consulted -------------------
     #
     # The residual between native_ms and (patching + trigger) measured 213 ms

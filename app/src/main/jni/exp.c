@@ -322,6 +322,24 @@ static int add_xfrm_sa(uint32_t spi, uint32_t patch_seqhi) {
 struct WriteCost {
     unsigned long long setup_ns;   /* sockets + pipe: what hoisting would remove */
     unsigned long long helper_ns;  /* clone + execl(crash_dump64) + waitpid     */
+    /*
+     * The ONE-TIME descriptor-handoff attempt, kept apart from helper_ns.
+     *
+     * These were one field until 2026-12-23, seeded with the open and then
+     * added to per write, on the reasoning that "the one exec is still helper
+     * time, so WC h_us stays comparable with the boots that paid it 1 648
+     * times". That was right while both quantities scaled with the write
+     * count. Loop mode broke it: the open stayed constant while the per-write
+     * cost fell by an order of magnitude, so the sum read as a per-write cost
+     * that is mostly a fixed charge - and every "microseconds per round trip"
+     * figure derived from it, including the ones in this repo's own records,
+     * was inflated by it.
+     *
+     * Two facts, two values (AGENTS.md 3.7). The handoff is refused on this
+     * firmware every boot (`HF fd=0`), so this number is what that refusal
+     * costs, and nothing else measures it.
+     */
+    unsigned long long open_ns;
     unsigned long long total_ns;   /* the whole call, teardown included          */
     unsigned int n;                /* writes measured, so the mean is derivable  */
 };
@@ -896,10 +914,8 @@ static int patch_file(const char *path, char *addr, size_t len, size_t foff, int
     LOGD("patch at offset %zu", foff);
     //REPORTLN("patch at offset %zu", foff);
 
-    struct WriteCost cost = {0, 0, 0, 0};
-    /* The one exec is still helper time, so WC h_us stays comparable with the
-     * boots that paid it 1 648 times. */
-    cost.helper_ns = helper_open_ns;
+    struct WriteCost cost = {0, 0, 0, 0, 0};
+    cost.open_ns = helper_open_ns;
     /*
      * Opened once, here, and still counted as setup so the WRITECOST report
      * stays comparable with the boots that paid it per write: `s_us` is the
@@ -986,12 +1002,14 @@ static int patch_file(const char *path, char *addr, size_t len, size_t foff, int
      * a fraction of one; nanoseconds for the mean for the same reason.
      */
     if (cost.n > 0) {
-        unsigned long long rest = cost.total_ns > cost.setup_ns + cost.helper_ns
-                ? cost.total_ns - cost.setup_ns - cost.helper_ns : 0;
+        unsigned long long accounted = cost.setup_ns + cost.helper_ns + cost.open_ns;
+        unsigned long long rest = cost.total_ns > accounted
+                ? cost.total_ns - accounted : 0;
         REPORTLN("WC n=%u h=%u", cost.n, (unsigned) !!loop_helper);
         REPORTLN("WC t_us=%llu", cost.total_ns / 1000);
         REPORTLN("WC s_us=%llu", cost.setup_ns / 1000);
         REPORTLN("WC h_us=%llu", cost.helper_ns / 1000);
+    REPORTLN("WC o_us=%llu", cost.open_ns / 1000);
         REPORTLN("WC r_us=%llu", rest / 1000);
         REPORTLN("WC m_ns=%llu", cost.total_ns / cost.n);
     }

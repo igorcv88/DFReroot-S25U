@@ -1276,3 +1276,61 @@ written before `arm()` is called and refusing the re-arm if it cannot be
 written, then ARMED, REFUSED (with the arm line as `detail`) or THREW after,
 plus which delivery reached the receiver. Surfaced on the status page as
 `EARLY_ROOT_LAST_REARM`. The next unarmed boot says which of the two it was.
+
+## Gate cost, decomposed — boot `617c3718` (ci.103, 2026-12-23)
+
+The first boot on the build that reports it. The measurement refuted the
+hypothesis it was built to test, which is the whole reason it exists.
+
+| stage | `gt_us` | `pr_us` | `gh_us` (SHA-256) | `gp_us` (AVB) | `gm_us` |
+|---|---|---|---|---|---|
+| `GK` `patch_ko` | 39 683 | 19 | 37 633 | 1 044 | 17 |
+| `GL` `patch_libc` | 29 630 | 15 | 29 054 | 0 | 33 |
+| `GX` `patch_cxx` | 15 881 | 15 | 15 477 | 0 | 27 |
+
+**The gates cost 85 ms, not the 356 ms attributed to them.** 82 of the 85 are
+the three artefact hashes, which are the pristine-identity evidence AGENTS.md
+3.3/3.4 require, so the removable part of the gate cost is approximately nothing.
+The property reads are 15–19 µs and the module policy 17–33 µs: both were
+candidates and neither is a cost.
+
+### What the residual actually is
+
+```
+native=997 ms | patching=210 | trigger=420 | gates=85 | UNACCOUNTED=282
+```
+
+Two components nobody had measured:
+
+- **The trigger took 420 ms over three attempts** (`TRIG_ok_i=2`) against 60 ms
+  over one in every previous boot. 360 ms of variance in a step previously
+  recorded as being at its floor.
+- **282 ms inside the native chain that no span covers.** The mark timestamps
+  put ~124 ms of it between `HF fd=0` (mark 80) and `HL on=1` (mark 204), with
+  `helper_loop_start` itself costing 1.9 ms — i.e. in `helper_open_target()`,
+  the descriptor-handoff attempt that this firmware refuses on every boot.
+
+### A measurement defect found by the same reading
+
+`cost.helper_ns` was seeded with `helper_open_target()`'s one-time cost and then
+added to per write. That was deliberate and correct while both quantities scaled
+with the write count ("the one exec is still helper time, so WC h_us stays
+comparable with the boots that paid it 1 648 times"). Loop mode broke it: the
+open stayed constant while the per-write cost fell by an order of magnitude.
+
+**So every microseconds-per-round-trip figure in this repository's records was
+inflated by a fixed charge**, including 60 µs for `d0c8fe93`, 111 µs for
+`e237cff1` and 85/94 µs for `46d970cc`/`af3419ab`. The split into `WC o_us` and
+`WC h_us` is what makes the next boot's figure mean what it says. The earlier
+numbers are not recomputed here, because the split that would separate them did
+not exist when they were taken — they are superseded, not corrected.
+
+### Chain and exposure
+
+`JOB_ENTERED` 16 409, `BEFORE_NATIVE` 17 086, `NATIVE_RETURNED` 18 085,
+`POST_ROOT_COMPLETE` 19 459 (`wait_ms=1334`, a new maximum),
+`CHAIN_SOFT_REBOOT` 19 475. `wm_boot_animation_done` 18 083.
+
+Chain 3 066 ms, **exposure 1 392 ms** — the worst of the loop-mode boots, with
+the trigger and the post-root wait each at their recorded maximum in the same
+run.
