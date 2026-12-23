@@ -912,3 +912,87 @@ button that writes a boot property serves nothing further. Holding boot
 completion still feeds the watchdog that rebooted this device twice with
 `bootchecker_timeout` and no established cause (AGENTS.md 3.6.2), so using the
 gate remains an operation needing an operation's evidence.
+
+## 2026-12-23 — boot `d401cfd1`: the reductions measured, and two corrections
+
+`ci.95`, armed at thermal status 0 / headroom 0.6767, one native attempt,
+`phase=COMPLETE`, SELinux Enforcing, soft reboot chained, no incident.
+
+| | `ci.94` (1574619d) | `ci.95` (d401cfd1) |
+|---|---|---|
+| patching total | 4 035 ms | **856 ms** |
+| — setup | 1 541 ms | **3.0 ms** |
+| — helper | 1 579 ms | **827 ms** |
+| — primitive | 916 ms | **26 ms** |
+| `native_ms` | 5 290 | **2 140** |
+| post-root wait | 1 036 ms | **398 ms** |
+| dispatch → soft reboot | 6 859 ms | **2 885 ms** |
+
+### Correction 1: the attribution was wrong, in the conservative direction
+
+The hoist was projected to save ~1 541 ms - the setup's own measured share. It
+saved 3 179 ms of patching. Setup fell to 3.0 ms as designed, but the
+"primitive, which is not ours" fell from 916 ms to 26 ms and the helper from
+1 579 ms to 827 ms, and neither was touched.
+
+So cost measured inside `r_us` and `h_us` was CAUSED by the per-write socket
+churn rather than intrinsic to them. A plausible mechanism is that a freshly
+connected socket forces a route and xfrm-state lookup on every send while a
+persistent one keeps the `dst` cached - **recorded as a hypothesis, not a
+finding.** The measured fact is the drop.
+
+The helper's remainder is intrinsic: 827 ms over 1 648 invocations is 502 µs per
+`clone`+`execl`+`waitpid`, which is the ordinary price of a fork and exec. An
+exec cannot be hoisted, only done fewer times, which is why batching it needs
+the injected `splicehelper` shellcode to accept more than one offset.
+
+### Correction 2: the visible deadline, for the third time
+
+`mKeyguardDelegate.onDrawn` at 15 019 ms, `sf_stop_bootanim` at 16 075 ms -
+1 063 ms apart, against the 103 ms measured in `ddf044b1` and written into
+`docs/EARLY_ROOT.md` as the deadline. The keyguard draws BEHIND the boot
+animation, so `onDrawn` is readiness, not visibility. The visible deadline is
+the animation's end, which was the original anchor. Retracted in that file.
+
+**Visible exposure in this boot: 17 390 − 16 075 = 1 315 ms**, from a measured
+~5.4 s before these changes.
+
+### What the budget actually is
+
+Dispatch and the animation's end track each other, so the quantity that matters
+is the gap between them, not two independent distributions:
+
+| boot | dispatch | animation end | budget |
+|---|---|---|---|
+| `ddf044b1` | 15 558 | 16 502 | 944 |
+| `42e3bebb` | 14 941 | 16 046 | 1 105 |
+| `1574619d` | 15 688 | 17 235 | 1 547 |
+| `d401cfd1` | 14 505 | 16 075 | 1 570 |
+| `f8c1bb89` | 14 066 | 15 863 | 1 797 |
+
+944 to 1 797 ms. Against that, the chain's structural cost is 968 ms - 338 ms
+from dispatch to the native call, ~224 ms of gates, 406 ms waiting for the
+post-root record - and that is required evidence, not overhead.
+
+JobScheduler's own latency is NOT a candidate and was settled earlier: boot
+`cea5208c` put `boot_progress_ams_ready` at 13 312 ms with AMS starting no app
+process before it, and `OVERRIDE_DEADLINE_MS` already makes the job
+deadline-expired the instant the JobStore reads it, which is the earliest the
+platform can run it. `setExpedited` is not an alternative because it cannot be
+combined with `setPersisted`.
+
+So one question decides whether the goal is reachable, and the trigger backoff
+exists to answer it rather than to be a reduction:
+
+| | native | chain | fits the budget? |
+|---|---|---|---|
+| today | 2 140 | 2 884 | no, by 1 315 ms |
+| backoff, second-trigger case | 1 140 | 1 884 | no |
+| that case + helper batched | 363 | **1 107** | yes, in 4 of the 5 boots |
+| backoff, needed-time case + helper batched | 1 223 | 1 967 | no, in none |
+
+The backoff reports the iteration that succeeded and the cumulative settle it
+took (`TRIG ok i=`, `TRIG ok t_ms=`). Succeeding at i=1 after 180 ms says the
+second TRIGGER mattered; succeeding only past ~500 ms cumulative says the WAIT
+did. The first makes the shellcode work worth its risk; the second means it
+cannot close the gap and ~1.3 s of exposure is where this stops.

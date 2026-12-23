@@ -3615,7 +3615,36 @@ def audit(json_mode=False):
     # The CALL, not the name: the block comment above these lines documents
     # every one of them, so a presence check on the bare name passes happily
     # with the emit deleted. Found by deleting it.
-    for field in ("WC n=%u h=%d", "WC s_us=", "WC h_us=", "WC r_us=", "WC t_us="):
+    # The backoff's two numbers are the only thing that distinguishes "the
+    # kernel needed a second trigger" from "the kernel needed more time", and
+    # those readings send the next change to opposite places (AGENTS.md 3.7).
+    # The table is checked for its 500 ms tail because that tail is the timing
+    # this device has always worked with: shortening it turns a fallback into a
+    # shorter wait tried eight times.
+    settle = re.search(r"static const useconds_t kSettleUs\[8\]\s*=\s*\{([^}]*)\}",
+                       writecost_src)
+    if not settle:
+        fail("exp.c no longer declares kSettleUs[8]; the trigger backoff is what "
+             "measures the settle time instead of guessing it.")
+    else:
+        vals = [v.strip() for v in settle.group(1).split(",") if v.strip()]
+        if len(vals) != 8:
+            fail("kSettleUs declares %d entries for a loop bounded at 8; the "
+                 "mismatch reads past the table." % (len(vals),))
+        elif vals[-4:] != ["500000"] * 4:
+            fail("kSettleUs no longer ends in four 500000 entries (%r). That tail "
+                 "is the timing this device has always worked with, and it is "
+                 "the fallback the backoff is allowed to be fast in front of."
+                 % (vals[-4:],))
+        elif [int(v) for v in vals] != sorted(int(v) for v in vals):
+            fail("kSettleUs is not non-decreasing (%r); a backoff that shrinks "
+                 "cannot bound the settle time it is meant to measure." % (vals,))
+    if "for (int i = 0; i < 8; i++)" not in writecost_src:
+        fail("the trigger loop is no longer bounded at 8; kSettleUs[8] is sized "
+             "for exactly that bound.")
+
+    for field in ("WC n=%u h=%u", "WC s_us=", "WC h_us=", "WC r_us=", "WC t_us=",
+                  "TRIG ok i=%u", "TRIG ok t_ms=%u"):
         if ('REPORTLN("%s' % field) not in writecost_src:
             fail("exp.c no longer emits %r; the write-cost split is how the "
                  "early-window deficit gets attributed to setup, helper or the "
@@ -3625,12 +3654,15 @@ def audit(json_mode=False):
     # gets its own REPORTLN, and a line that could exceed the limit is the same
     # defect returning.
     for line in writecost_src.splitlines():
-        if 'REPORTLN("WC ' not in line:
+        if 'REPORTLN("WC ' not in line and 'REPORTLN("TRIG ' not in line:
             continue
         body = line.split('REPORTLN("', 1)[1].split('"', 1)[0]
         # Widest a %llu/%u can render, plus the literal text around it.
+        # Worst case the FORMAT can render, not the value we expect: %d is
+        # "-2147483648", eleven characters. Sizing this to predicted values is
+        # how boot f8c1bb89's numbers were lost in the first place.
         widest = len(body.replace("%llu", "9" * 20).replace("%u", "9" * 10)
-                     .replace("%d", "9"))
+                     .replace("%d", "-" + "9" * 10))
         if widest > 28:
             fail("exp.c emits a WRITECOST line that can reach %d characters "
                  "(%r). DfrRootCoordinator.profileLabel truncates each mark at "

@@ -701,6 +701,26 @@ earlier trigger.
 
 #### The visible deadline, MEASURED (boot `ddf044b1`, 2026-12-22)
 
+**RETRACTED on 2026-12-23, and this is the THIRD deadline this section has
+named.** The reading below put `mKeyguardDelegate.onDrawn` 103 ms before
+`sf_stop_bootanim` and concluded that onDrawn was the visible instant. Boot
+`d401cfd1` measured the same pair at 15 019 ms and 16 075 ms - **1 063 ms
+apart** - which refutes the conclusion rather than the measurement.
+
+The error was reading "the keyguard finished drawing" as "the keyguard became
+visible". It did not: the boot animation is on top of it until SurfaceFlinger
+stops the animation. `onDrawn` is the keyguard being READY, and its distance
+from the animation's end varies by a second.
+
+So the visible deadline is `sf_stop_bootanim` / `wm_boot_animation_done` - which
+was the ORIGINAL anchor, retracted here in favour of a worse one. What was
+genuinely wrong in the first reading was the owner-model premise, not the marker.
+
+The durable lesson, since this is three for three: a marker named for a visual
+event is not evidence of that event being visible. Check what is composited on
+top before treating a draw callback as a deadline.
+
+
 This section twice stated a deadline ahead of its evidence, and both statements
 are retracted here rather than edited away.
 

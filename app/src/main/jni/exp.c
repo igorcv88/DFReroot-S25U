@@ -653,7 +653,7 @@ static int patch_file(const char *path, char *addr, size_t len, size_t foff, int
      * sizing a diagnostic to the numbers it is predicted to print is how the
      * prediction gets to decide whether the measurement survives.
      *
-     *   WC n=N h=H   N writes measured, H is use_helper
+     *   WC n=N h=H   N writes measured, H is use_helper as 0 or 1
      *   WC t_us=     total, the whole call including teardown
      *   WC s_us=     setup: two sockets, bind, setsockopt x2, connect, pipe,
      *                and their teardown - the hoisting candidate
@@ -667,7 +667,7 @@ static int patch_file(const char *path, char *addr, size_t len, size_t foff, int
     if (cost.n > 0) {
         unsigned long long rest = cost.total_ns > cost.setup_ns + cost.helper_ns
                 ? cost.total_ns - cost.setup_ns - cost.helper_ns : 0;
-        REPORTLN("WC n=%u h=%d", cost.n, use_helper);
+        REPORTLN("WC n=%u h=%u", cost.n, (unsigned) !!use_helper);
         REPORTLN("WC t_us=%llu", cost.total_ns / 1000);
         REPORTLN("WC s_us=%llu", cost.setup_ns / 1000);
         REPORTLN("WC h_us=%llu", cost.helper_ns / 1000);
@@ -1853,30 +1853,43 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
      */
     int mark = -1, mark1 = -1, mark2 = -1, mark3 = -1, mark4 = -1;
     /*
-     * The settle time is a GUESS about how long the kernel needs, and the first
-     * iteration paid a full second of it on every run that then succeeded.
+     * A backoff that MEASURES the settle time instead of guessing it twice.
      *
-     * Four early boots were measured: three triggered on iteration 0 and one on
-     * iteration 1. So the two 500 ms sleeps are not the amount of time the
-     * kernel needs - they are an interval nobody has ever sampled inside, the
-     * same defect as the post-root poll in DfrRootCoordinator. One second of a
-     * window of roughly 1.4 s, spent waiting on something that was most likely
-     * already done.
+     * The loop both waits and re-triggers - `createOrphanProcess()` runs every
+     * iteration - so "it worked on the second try" has two possible causes with
+     * two opposite fixes: the kernel needed more TIME, or it needed a SECOND
+     * TRIGGER. A flat 500 ms answers neither, and a flat 30 ms would fix one
+     * case and break the other.
      *
-     * The first iteration therefore settles for 30 ms and every later one keeps
-     * the original 500 ms. That is deliberately not a flat reduction: the fast
-     * path is fast, and the fallback is byte-for-byte the timing that has
-     * always worked, so a kernel that genuinely needs longer loses 60 ms before
-     * reaching the behaviour it had before. Shortening ALL of them would make
-     * the retry loop test a shorter wait eight times instead of being a
-     * fallback, which is how a timing fix turns into a timing gamble.
+     * Boot d401cfd1 made this the question that matters. After the write path
+     * was hoisted, patching fell from 4 035 ms to 856 ms and these sleeps became
+     * 1 060 of 2 140 ms of native time - half the chain, and about the whole
+     * remaining deficit against the boot animation.
+     *
+     * So the intervals grow, and whichever iteration succeeds reports the
+     * cumulative settle it took. Succeeding at i=1 after 180 ms says the second
+     * TRIGGER was what mattered; succeeding only once the cumulative time passes
+     * ~500 ms, at whatever iteration, says it was the WAIT. The two readings
+     * send the next change to different places, so they are kept apart
+     * (AGENTS.md 3.7) rather than collapsed into "it took two tries".
+     *
+     * The tail is still 500 ms, four times over, so the fallback remains
+     * byte-for-byte the timing that has always worked on this device. The worst
+     * case is therefore slower to reach that timing by 460 ms, not a shorter
+     * wait tried eight times - which is how a timing fix becomes a timing
+     * gamble.
      */
+    static const useconds_t kSettleUs[8] = {
+        30000, 60000, 120000, 250000, 500000, 500000, 500000, 500000
+    };
+    unsigned settled_us = 0;
     for (int i = 0; i < 8; i++) {
-        const useconds_t settle_us = (i == 0) ? 30000 : 500000;
+        const useconds_t settle_us = kSettleUs[i];
         usleep(settle_us);
         REPORTLN("* trying to trigger (%d)..", i);
         createOrphanProcess();
         usleep(settle_us);
+        settled_us += 2u * (unsigned) settle_us;
         mark = has_mutex();
         mark1 = has_mark(1);
         mark2 = has_mark(2);
@@ -1897,6 +1910,12 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
             return 1;
         }
         if (mark1 == 1 && mark2 == 1 && mark3 == 1) {
+            /* Which iteration and how much settle it cost, on their own short
+             * lines so profileLabel's 28-character truncation cannot eat the
+             * numbers - see the WRITECOST comment in patch_file for how that
+             * was learned. These two are the whole point of the backoff. */
+            REPORTLN("TRIG ok i=%u", (unsigned) i);
+            REPORTLN("TRIG ok t_ms=%u", settled_us / 1000u);
             REPORTLN("[DFR][BOOTSTRAP] PASS helper=-E2BIG namespace=private bind=complete;"
                      " waiting for same-boot POST_ROOT_COMPLETE\n");
             return 0;
