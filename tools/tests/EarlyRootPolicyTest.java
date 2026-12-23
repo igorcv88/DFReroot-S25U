@@ -1635,6 +1635,52 @@ public class EarlyRootPolicyTest {
                         "prefixed [*] EARLY_ROOT_ARMED job_id=1")),
                 "a success marker that is not at the start is not accepted");
 
+        // --- the boot-animation gate probe ----------------------------------
+        // The probe answers whether system_server MAY set service.bootanim.exit.
+        // Its native half writes back the bytes it just read, so the write is a
+        // no-op by construction; this decides only when it may be attempted,
+        // and every state where the animation could still be live refuses.
+        check(EarlyRootPolicy.evaluateBootAnimProbe("1", "stopped", "1").allow,
+                "boot completed, service stopped, a value to write back: allowed");
+        check(EarlyRootPolicy.BOOTANIM_PROBE_OK.equals(
+                        EarlyRootPolicy.evaluateBootAnimProbe("1", "stopped", "1").code),
+                "and says so with its own code");
+        check(EarlyRootPolicy.evaluateBootAnimProbe("1", "stopped", "0").allow,
+                "the value it writes back is whatever is there, 0 included: the "
+                        + "probe tests permission, not a particular setting");
+        // One negative per element.
+        check(!EarlyRootPolicy.evaluateBootAnimProbe("0", "stopped", "1").allow,
+                "a boot that has not completed refuses: it may still be inside "
+                        + "the animation window");
+        check(EarlyRootPolicy.BOOTANIM_PROBE_BOOTING.equals(
+                        EarlyRootPolicy.evaluateBootAnimProbe("0", "stopped", "1").code),
+                "and refuses as STILL_BOOTING, not as one of the other two");
+        check(!EarlyRootPolicy.evaluateBootAnimProbe(null, "stopped", "1").allow,
+                "an unreadable sys.boot_completed refuses: absent is not 1");
+        check(!EarlyRootPolicy.evaluateBootAnimProbe("", "stopped", "1").allow,
+                "and neither is empty");
+        check(!EarlyRootPolicy.evaluateBootAnimProbe("1", "running", "1").allow,
+                "a live animation service refuses: it is reading the property "
+                        + "this would write");
+        check(EarlyRootPolicy.BOOTANIM_PROBE_SERVICE_LIVE.equals(
+                        EarlyRootPolicy.evaluateBootAnimProbe("1", "running", "1").code),
+                "and refuses as SERVICE_LIVE");
+        check(!EarlyRootPolicy.evaluateBootAnimProbe("1", "restarting", "1").allow,
+                "restarting is not stopped either");
+        check(!EarlyRootPolicy.evaluateBootAnimProbe("1", null, "1").allow,
+                "an unreadable init.svc.bootanim refuses");
+        check(!EarlyRootPolicy.evaluateBootAnimProbe("1", "stopped", null).allow,
+                "no value to write back refuses");
+        check(EarlyRootPolicy.BOOTANIM_PROBE_NO_VALUE.equals(
+                        EarlyRootPolicy.evaluateBootAnimProbe("1", "stopped", null).code),
+                "and refuses as NO_VALUE");
+        check(!EarlyRootPolicy.evaluateBootAnimProbe("1", "stopped", "").allow,
+                "an empty value refuses rather than being written back as \"\": "
+                        + "\"\" is a value and absence is not (AGENTS.md 3.7)");
+        check("service.bootanim.exit".equals(EarlyRootPolicy.BOOTANIM_EXIT_PROP),
+                "the property name is the one the firmware's own binaries "
+                        + "consult, read out of their bytes, not recalled");
+
         // --- the arming-time thermal gate -----------------------------------
         // The owner's point: the restriction is what holds the job, a reboot
         // raises the temperature, so refusing the ARMING costs a sentence where

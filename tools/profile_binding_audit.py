@@ -3611,6 +3611,65 @@ def audit(json_mode=False):
     # the report has to still be emitted, and no accumulator may appear on a
     # line that leaves the function. A timing number that can abort a patch is
     # a probe whose worst outcome is a half-written file.
+    # ---- the boot-animation permission probe stays a probe ----------------
+    #
+    # It answers whether u:r:system_server:s0 may set service.bootanim.exit, and
+    # the property that makes asking harmless is that the native half has NO
+    # parameter for a value: it re-reads the property and writes those bytes
+    # back. Give it a value parameter and the probe becomes a lever, in one
+    # edit, on the input to the watchdog that rebooted this device twice
+    # (AGENTS.md 3.6.2). Kotlin is not host-testable here, so these are the only
+    # checks standing between the two.
+    with open(os.path.join(ROOT, "app", "src", "main", "jni", "dfr_su_jni.c"),
+              encoding="utf-8", errors="replace") as _f:
+        probe_c = _f.read()
+    probe_kt = code_only(dfr_source("DfrBootAnimProbe.kt"))
+    main_kt = code_only(dfr_source("MainActivity.kt"))
+
+    if "Java_com_polygraphene_df_reroot_DfrBootAnimProbe_nativeSetSelf" not in probe_c:
+        fail("the boot-animation permission probe's native half is gone; without "
+             "it the only remaining way to answer whether this domain may set "
+             "service.bootanim.exit is to guess from a type name.")
+    else:
+        sig = probe_c.split(
+            "Java_com_polygraphene_df_reroot_DfrBootAnimProbe_nativeSetSelf", 1)[1]
+        sig = sig.split(")", 1)[0]
+        if sig.count("jstring") != 1 or "value" in sig.lower():
+            fail("nativeSetSelf takes more than the property's name (%r). It must "
+                 "re-read the value itself and write those bytes back, so that "
+                 "writing a DIFFERENT value is not something a caller can do. A "
+                 "value parameter turns the probe into a lever on boot "
+                 "completion." % (sig.strip(),))
+
+    if "nativeSetSelf(name: String): Int" not in probe_kt:
+        fail("DfrBootAnimProbe.nativeSetSelf no longer declares (name) -> Int; "
+             "the Kotlin side must not be able to pass a value either.")
+    if "evaluateBootAnimProbe(" not in probe_kt:
+        fail("DfrBootAnimProbe no longer consults "
+             "EarlyRootPolicy.evaluateBootAnimProbe; the refusals for an "
+             "incomplete boot and a live animation service are what keep the "
+             "write a no-op, and they are the host-tested half.")
+
+    # Reachable from the app's UI and from nothing else. A boot receiver, a job
+    # service or the coordinator reaching it would put a property write on an
+    # unattended path during the exact window the policy refuses.
+    for name in ("DfrBootReceiver.kt", "DfrEarlyRootJobService.kt",
+                 "DfrEarlyRootDispatch.kt", "DfrEarlyRootService.kt",
+                 "DfrRootCoordinator.kt", "DfrSoftRebootReceiver.kt",
+                 "DfrEarlyBootJobService.kt", "DfrEarlyRoot.kt"):
+        try:
+            body = code_only(dfr_source(name))
+        except Exception:
+            continue
+        if "DfrBootAnimProbe" in body:
+            fail("%s references DfrBootAnimProbe. The probe is reachable from "
+                 "the app's UI only: an unattended path that writes a boot "
+                 "property is not a probe, whatever the value written."
+                 % (name,))
+    if "DfrBootAnimProbe" not in main_kt:
+        fail("nothing invokes DfrBootAnimProbe; a probe wired to no caller "
+             "answers nothing and reads as an answered question.")
+
     writecost_src = exp_src_holder[0]
     if "[DFR][WRITECOST]" not in writecost_src:
         fail("exp.c no longer emits [DFR][WRITECOST]; the write-cost split is "

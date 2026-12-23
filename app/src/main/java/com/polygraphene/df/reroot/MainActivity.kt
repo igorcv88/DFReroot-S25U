@@ -108,6 +108,27 @@ class MainActivity : Activity() {
          * - and it is idempotent: pressing it on a device that is not armed is
          * the postcondition, not an error.
          */
+        /*
+         * One question, asked from the one domain whose answer transfers: may
+         * this process set `service.bootanim.exit`?
+         *
+         * It is here, on a button, and not on any boot or dispatch path, so
+         * nothing that runs unattended can reach it. The write is the value the
+         * property already holds, so pressing it changes nothing; the return
+         * code is the finding. It authorises nothing - DfrBootAnimProbe says
+         * why a permitted write is still not a safe operation.
+         *
+         * runBg because this is a property round trip from system_server's main
+         * thread otherwise, and the app's own rule is that nothing of the sort
+         * runs there.
+         */
+        findViewById<Button>(R.id.btnBootAnimProbe).setOnClickListener {
+            runBg {
+                val line = DfrBootAnimProbe.run()
+                append(line + "\n")
+            }
+        }
+
         findViewById<Button>(R.id.btnDisarmEarlyRoot).setOnClickListener {
             runBg {
                 val line = DfrEarlyRoot.disablePersistent(applicationContext)
