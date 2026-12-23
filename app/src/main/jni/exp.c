@@ -654,7 +654,7 @@ static int helper_open_target(struct Reporter *reporter) {
          */
         REPORTLN("HF rm=%ld", r);
         REPORTLN("HF st=%u", (unsigned) status);
-        REPORTLN("HF cl=%lu", (unsigned long) msg.msg_controllen)
+        REPORTLN("HF cl=%lu", (unsigned long) msg.msg_controllen);
     }
     close(sv[0]);
     return fd;
