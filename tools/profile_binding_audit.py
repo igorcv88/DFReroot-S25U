@@ -3688,6 +3688,49 @@ def audit(json_mode=False):
         ROOT, "tools", "tests", "run_tests.sh")).read()
     exp_loop = exp_src_holder[0]
 
+    # --- the gate cost is decomposed, and never consulted -------------------
+    #
+    # The residual between native_ms and (patching + trigger) measured 213 ms
+    # on boot d0c8fe93 and 356/367 ms on 46d970cc/af3419ab - the largest item
+    # the chain still controls. The decomposition exists to say which of the
+    # four parts it is. Each part is guarded separately because a missing one
+    # reads as "that part costs nothing" rather than as "that part was not
+    # measured" (AGENTS.md 3.7).
+    for field in ("gt_us", "pr_us", "gh_us", "gp_us", "gm_us"):
+        if ('REPORTLN("%s ' + field) % "%s" not in exp_loop:
+            fail("the gate cost no longer reports %s, so its share of the "
+                 "gate residual reads as zero rather than as unmeasured "
+                 "(AGENTS.md 3.7)." % field)
+    # Every stage reports its own, because the stages do different work:
+    # patch_ko hashes crash_dump64 and evaluates the vendor provenance,
+    # patch_libc and patch_cxx each hash one ~1 MB artefact. One combined
+    # number could not tell a slow provenance from a slow hash.
+    for tag in ('"GK"', '"GL"', '"GX"'):
+        if 'GATE_TAG = ' + tag not in exp_loop:
+            fail("stage tag %s is gone from the gate cost, so one of the three "
+                 "stages no longer reports where its gate time went "
+                 "(AGENTS.md 3.2 applies to the measurement too)." % tag)
+    if exp_loop.count("report_gate_cost(reporter, GATE_TAG") != 3:
+        fail("the gate cost is not reported by all three page-cache stages. "
+             "A stage that does not report is a stage whose gates are "
+             "unmeasured, and patch_ko is the one that does the most work.")
+    # The wrappers are what make the refusal paths count too: gate_hash has
+    # five exits and gate_vendor_provenance three, so a span per return would
+    # stop counting the moment someone adds a sixth.
+    for fn in ("gate_hash_inner", "gate_vendor_provenance_inner"):
+        if "static int %s(" % fn not in exp_loop:
+            fail("%s is gone, so its cost is timed per return path instead of "
+                 "around the whole call - and a new refusal path would "
+                 "silently stop being counted." % fn)
+    # The one thing this measurement must never become.
+    gate_region = exp_loop.split("struct GateCost", 1)[-1]
+    for banned in ("g_gate.hash_ns >", "g_gate.prov_ns >", "g_gate.prop_ns >",
+                   "g_gate.hash_ns <", "g_gate.prov_ns <", "g_gate.prop_ns <"):
+        if banned in gate_region:
+            fail("a gate compares its own cost (%s). A verdict that depends on "
+                 "how fast the device is, is not a verdict (AGENTS.md 2)."
+             % banned)
+
     if 'execl(kCrashDump, "crashdump64", "loop"' not in exp_loop:
         fail("the loop-mode exec is gone; patch_file would be back to one "
              "clone+execl+waitpid per four bytes.")

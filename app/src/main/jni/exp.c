@@ -119,6 +119,9 @@ static int gate_target(struct Reporter *reporter, dfr_target_class *out_cls,
  * the whole chain pointless risk. Returns 0 to proceed, -1 to refuse.
  */
 static int gate_module_policy(struct Reporter *reporter, dfr_target_class cls);
+static void report_gate_cost(struct Reporter *reporter, const char *tag,
+                             unsigned long long target_ns,
+                             unsigned long long policy_ns);
 
 static void put_attr(struct nlmsghdr *nlh, int type, const void *data, size_t len) {
     struct rtattr *rta = (struct rtattr *) ((char *) nlh + NLMSG_ALIGN(nlh->nlmsg_len));
@@ -1015,16 +1018,28 @@ extern char stage2_first_inst_copy[];
 int find_hook_target(const char *libcxx, const char* symname, uint64_t *hook_target, uint64_t *payload_target, uint32_t* first_instruction);
 
 int patch_libc(struct Reporter *reporter) {
+    /* Which stage these gate numbers belong to. */
+    static const char *const GATE_TAG = "GL";
+
     /* Independent JNI entry point (StageReceiver transaction 2): re-run BOTH
      * fail-closed gates so patchLibc() cannot corrupt libc on a mismatched
      * device, nor on the ZZIC target while Gate G is unproven, without
      * patch_ko() having run first. */
     dfr_target_class cls = DFR_TARGET_UPSTREAM_GENERIC;
-    if (gate_target(reporter, &cls, DFR_ART_LIBC) != 0) {
+    const unsigned long long t_gt = dfr_now_ns();
+    int gt_rc = gate_target(reporter, &cls, DFR_ART_LIBC);
+    unsigned long long gt_ns = 0;
+    dfr_add_span(&gt_ns, t_gt, dfr_now_ns());
+    if (gt_rc != 0) {
         REPORTLN("[DFR][TARGET] aborting patch_libc: target gate refused");
         return 1;
     }
-    if (gate_module_policy(reporter, cls) != 0) {
+    const unsigned long long t_gm = dfr_now_ns();
+    int gm_rc = gate_module_policy(reporter, cls);
+    unsigned long long gm_ns = 0;
+    dfr_add_span(&gm_ns, t_gm, dfr_now_ns());
+    report_gate_cost(reporter, GATE_TAG, gt_ns, gm_ns);
+    if (gm_rc != 0) {
         REPORTLN("[DFR][TARGET] aborting patch_libc: module policy refused");
         return 1;
     }
@@ -1092,16 +1107,28 @@ int patch_libc(struct Reporter *reporter) {
 }
 
 int patch_cxx(int run_index, struct Reporter *reporter) {
+    /* Which stage these gate numbers belong to. */
+    static const char *const GATE_TAG = "GX";
+
     /* Independent JNI entry point (StageReceiver transaction 3): re-run BOTH
      * fail-closed gates so patchCxx() cannot corrupt libc++ on a mismatched
      * device, nor on the ZZIC target while Gate G is unproven, without
      * patch_ko() first. */
     dfr_target_class cls = DFR_TARGET_UPSTREAM_GENERIC;
-    if (gate_target(reporter, &cls, DFR_ART_LIBCXX) != 0) {
+    const unsigned long long t_gt = dfr_now_ns();
+    int gt_rc = gate_target(reporter, &cls, DFR_ART_LIBCXX);
+    unsigned long long gt_ns = 0;
+    dfr_add_span(&gt_ns, t_gt, dfr_now_ns());
+    if (gt_rc != 0) {
         REPORTLN("[DFR][TARGET] aborting patch_cxx: target gate refused");
         return 1;
     }
-    if (gate_module_policy(reporter, cls) != 0) {
+    const unsigned long long t_gm = dfr_now_ns();
+    int gm_rc = gate_module_policy(reporter, cls);
+    unsigned long long gm_ns = 0;
+    dfr_add_span(&gm_ns, t_gm, dfr_now_ns());
+    report_gate_cost(reporter, GATE_TAG, gt_ns, gm_ns);
+    if (gm_rc != 0) {
         REPORTLN("[DFR][TARGET] aborting patch_cxx: module policy refused");
         return 1;
     }
@@ -1349,7 +1376,35 @@ static void prop_get(const char *key, char *out, size_t outlen, const char *dflt
 }
 
 /* Compare one userspace artefact's SHA-256 against the profile; log the gate. */
-static int gate_hash(struct Reporter *reporter, const char *tag,
+/*
+ * What one stage's gates spent, decomposed. DIAGNOSTIC ONLY.
+ *
+ * The residual between native_ms and (patching + trigger) measured 213 ms on
+ * boot d0c8fe93, 356 ms on 46d970cc and 367 ms on af3419ab - the largest item
+ * the chain still controls now that the helper is 99-154 ms and the trigger is
+ * 60 ms, and the only one never decomposed. 356 ms for identity comparisons is
+ * a lot, so the question is which of the four parts of a gate it is: the
+ * property reads, the SHA-256 of a whole artefact, the AVB provenance, or the
+ * module policy.
+ *
+ * A file-scope static rather than a pointer threaded through gate_hash() and
+ * gate_vendor_provenance(): those two are only ever called from inside
+ * gate_target(), which resets this at entry, and the stages run strictly one
+ * after another. A parameter would change three signatures to carry a number
+ * that no gate reads.
+ *
+ * NOTHING here feeds a decision. A gate that consulted its own cost would be a
+ * gate whose verdict depends on how fast the device is (AGENTS.md 2).
+ */
+struct GateCost {
+    unsigned long long prop_ns;
+    unsigned long long hash_ns;
+    unsigned long long prov_ns;
+    unsigned long long hashed_bytes;
+};
+static struct GateCost g_gate;
+
+static int gate_hash_inner(struct Reporter *reporter, const char *tag,
                      const char *path, const char *expected, int required) {
     if (expected == NULL || expected[0] == 0) {
         if (required) {
@@ -1377,6 +1432,26 @@ static int gate_hash(struct Reporter *reporter, const char *tag,
     }
     REPORTLN("[DFR][USERSPACE] %s PASS %s", tag, path);
     return 0;
+}
+
+/*
+ * Times the whole call, including every refusal path.
+ *
+ * A wrapper rather than a span per return, for the reason do_one_write() gives:
+ * there are five exits here and an edit that adds a sixth would silently stop
+ * counting, which is the measurement-shaped version of a gate enforced in one
+ * entry point (AGENTS.md 3.2).
+ *
+ * The refusal paths are timed too, on purpose. A gate that refuses still spent
+ * the time, and a stage that refuses after 300 ms is a different reading from
+ * one that refuses immediately.
+ */
+static int gate_hash(struct Reporter *reporter, const char *tag,
+                     const char *path, const char *expected, int required) {
+    const unsigned long long t0 = dfr_now_ns();
+    int rc = gate_hash_inner(reporter, tag, path, expected, required);
+    dfr_add_span(&g_gate.hash_ns, t0, dfr_now_ns());
+    return rc;
 }
 
 /*
@@ -1478,7 +1553,7 @@ static void collect_vendor_observation(const char *path,
  * file (EACCES), which is exactly why patch_ko() writes it through the
  * crash_dump64 helper instead of opening it. See target_profile.h.
  */
-static int gate_vendor_provenance(struct Reporter *reporter,
+static int gate_vendor_provenance_inner(struct Reporter *reporter,
                                   dfr_target_class cls,
                                   const struct TargetProfile *p) {
     struct VendorObsBuf buf;
@@ -1544,6 +1619,16 @@ static int gate_vendor_provenance(struct Reporter *reporter,
     return -1;
 }
 
+/* Same shape and same reason as gate_hash's wrapper above. */
+static int gate_vendor_provenance(struct Reporter *reporter,
+                                  dfr_target_class cls,
+                                  const struct TargetProfile *p) {
+    const unsigned long long t0 = dfr_now_ns();
+    int rc = gate_vendor_provenance_inner(reporter, cls, p);
+    dfr_add_span(&g_gate.prov_ns, t0, dfr_now_ns());
+    return rc;
+}
+
 /*
  * Gate A (target detection) + Gate B (kernel/userspace validation).
  * Returns:
@@ -1557,6 +1642,10 @@ static int gate_target(struct Reporter *reporter, dfr_target_class *out_cls,
     char manufacturer[128], model[128], device[128], display[192], fingerprint[256];
     char abi[64], sdkstr[32], relstr[32];
     if (out_cls) *out_cls = DFR_TARGET_UPSTREAM_GENERIC;
+    /* Reset here, not at the call site: this is the only entry point, and a
+     * reset the caller owns is a reset a new caller forgets. */
+    memset(&g_gate, 0, sizeof(g_gate));
+    const unsigned long long t_prop = dfr_now_ns();
     prop_get("ro.product.manufacturer", manufacturer, sizeof(manufacturer), "");
     prop_get("ro.product.model", model, sizeof(model), "");
     prop_get("ro.product.device", device, sizeof(device), "");
@@ -1565,6 +1654,8 @@ static int gate_target(struct Reporter *reporter, dfr_target_class *out_cls,
     prop_get("ro.product.cpu.abi", abi, sizeof(abi), "");
     prop_get("ro.build.version.sdk", sdkstr, sizeof(sdkstr), "0");
     prop_get("ro.build.version.release", relstr, sizeof(relstr), "0");
+
+    dfr_add_span(&g_gate.prop_ns, t_prop, dfr_now_ns());
 
     struct utsname u;
     memset(&u, 0, sizeof(u));
@@ -1703,6 +1794,29 @@ static int gate_target(struct Reporter *reporter, dfr_target_class *out_cls,
  * The decision itself lives in target_profile.c so the host tests exercise the
  * same logic the device runs; this wrapper only logs the boundary.
  */
+/*
+ * One stage's gate cost, one number per line.
+ *
+ * Short tags and one value per line because DfrRootCoordinator.profileLabel
+ * truncates each mark at 28 characters: a single rich line lost every
+ * WRITECOST number once already, and boot f8c1bb89 came back with
+ * `[DFR][WRITECOST]_n=208_helpe` and nothing else.
+ *
+ * `gt` is the whole gate_target call, so gt - (pr + gh + gp) is what the
+ * comparisons themselves cost once the reads are accounted for. `gm` is the
+ * module policy, which runs in all three stages (AGENTS.md 3.2) and reads
+ * nothing from disk, so a large value there would be a surprise worth having.
+ */
+static void report_gate_cost(struct Reporter *reporter, const char *tag,
+                             unsigned long long target_ns,
+                             unsigned long long policy_ns) {
+    REPORTLN("%s gt_us=%llu", tag, target_ns / 1000);
+    REPORTLN("%s pr_us=%llu", tag, g_gate.prop_ns / 1000);
+    REPORTLN("%s gh_us=%llu", tag, g_gate.hash_ns / 1000);
+    REPORTLN("%s gp_us=%llu", tag, g_gate.prov_ns / 1000);
+    REPORTLN("%s gm_us=%llu", tag, policy_ns / 1000);
+}
+
 static int gate_module_policy(struct Reporter *reporter, dfr_target_class cls) {
     const struct TargetProfile *p = dfr_profile_for_class(cls);
     dfr_module_policy v = dfr_module_policy_eval(cls, p);
@@ -1734,6 +1848,9 @@ static int gate_module_policy(struct Reporter *reporter, dfr_target_class cls) {
 }
 
 int patch_ko(struct Reporter *reporter) {
+    /* Which stage these gate numbers belong to. */
+    static const char *const GATE_TAG = "GK";
+
     /*
      * Fail-closed Gate A/B chokepoint: no page-cache corruption runs until the
      * exact ZZIC target is validated (or the device is proven unrelated and
@@ -1742,7 +1859,11 @@ int patch_ko(struct Reporter *reporter) {
     dfr_target_class cls = DFR_TARGET_UPSTREAM_GENERIC;
     /* patch_ko() writes BOTH crash_dump64 (patch #1) and the vendor file
      * (patch #2), so it owns both artefact boundaries. */
-    if (gate_target(reporter, &cls, DFR_ART_CRASHDUMP | DFR_ART_VENDOR) != 0) {
+    const unsigned long long t_gt = dfr_now_ns();
+    int gt_rc = gate_target(reporter, &cls, DFR_ART_CRASHDUMP | DFR_ART_VENDOR);
+    unsigned long long gt_ns = 0;
+    dfr_add_span(&gt_ns, t_gt, dfr_now_ns());
+    if (gt_rc != 0) {
         REPORTLN("[DFR][TARGET] aborting: target gate refused");
         return 1;
     }
@@ -1774,7 +1895,12 @@ int patch_ko(struct Reporter *reporter) {
      * target the generic android15-6.6 image remains UNVERIFIED, and missing
      * evidence is never an execution override.
      */
-    if (gate_module_policy(reporter, cls) != 0)
+    const unsigned long long t_gm = dfr_now_ns();
+    int gm_rc = gate_module_policy(reporter, cls);
+    unsigned long long gm_ns = 0;
+    dfr_add_span(&gm_ns, t_gm, dfr_now_ns());
+    report_gate_cost(reporter, GATE_TAG, gt_ns, gm_ns);
+    if (gm_rc != 0)
         return 1;
 
     if (dfr_target_is_exact(cls)) {

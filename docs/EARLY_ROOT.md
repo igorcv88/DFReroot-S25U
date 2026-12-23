@@ -691,86 +691,102 @@ the criterion is split. Each row is its own value, recorded separately
 | `PRE_UNLOCK_SOFT_REBOOT` | the chained teardown was dispatched before the first unlock | PASS (23.291 s, `user_unlocked=0`) |
 | `POST_SOFT_REBOOT_BOOT_HEALTH` | the firmware's handshake converged after the restart | PASS (`BOOT_HEALTH_CONVERGED`) |
 
-**The temporal criterion is not promoted to PASS and is not retired.** It is
-recorded NOT MET, and §11's arithmetic says why no scheduling change reaches it:
-AMS ready was 14.336 s, the first animation exit 17.489 s (Samsung marker;
-`wm_boot_animation_done` at 17.484 s), and the chain needs 7.396 s from job entry
-to verified root — so even a dispatch starting at AMS ready would finish at
-21.732 s, still after it. Closing it would take a faster native chain, not an
-earlier trigger.
+**The temporal criterion is not promoted to PASS and is not retired.** On boot
+`099b44dd` it was recorded NOT MET, and §11's arithmetic said why no scheduling
+change reached it: AMS ready at 14.336 s, the first animation exit at 17.489 s
+(Samsung marker; `wm_boot_animation_done` at 17.484 s), and a chain needing
+7.396 s from job entry to verified root — so even a dispatch starting at AMS
+ready would have finished at 21.732 s. Closing it would take a faster native
+chain, not an earlier trigger.
 
-#### The visible deadline, MEASURED (boot `ddf044b1`, 2026-12-22)
+#### It was then met once and missed twice, which is its real status
 
-**RETRACTED on 2026-12-23, and this is the THIRD deadline this section has
-named.** The reading below put `mKeyguardDelegate.onDrawn` 103 ms before
-`sf_stop_bootanim` and concluded that onDrawn was the visible instant. Boot
-`d401cfd1` measured the same pair at 15 019 ms and 16 075 ms - **1 063 ms
-apart** - which refutes the conclusion rather than the measurement.
+The native chain *was* made faster, by 6.2 s: the page-cache helper went from
+one `execve` per 4-byte write to one per patch serving writes over a pipe
+(1 579 ms → 99 ms over 1 648 writes), and the chain from job entry to the
+chained teardown went 7.396 s → 1.188 s.
 
-The error was reading "the keyguard finished drawing" as "the keyguard became
-visible". It did not: the boot animation is on top of it until SurfaceFlinger
-stops the animation. `onDrawn` is the keyguard being READY, and its distance
-from the animation's end varies by a second.
+| boot | date | chain | first animation exit | criterion |
+|---|---|---|---|---|
+| `099b44dd` | 2026-12-19 | 7 396 ms | 18 994 ms | NOT MET by 5 800 ms |
+| `e237cff1` | 2026-12-23 | 2 465 ms | — | NOT MET by 883 ms |
+| `d0c8fe93` | 2026-12-23 | **1 188 ms** | not reached | **MET** |
+| `46d970cc` | 2026-12-23 | 2 353 ms | 18 016 ms | NOT MET by 941 ms |
+| `af3419ab` | 2026-12-23 | 2 174 ms | 18 485 ms | NOT MET by 594 ms |
 
-So the visible deadline is `sf_stop_bootanim` / `wm_boot_animation_done` - which
-was the ORIGINAL anchor, retracted here in favour of a worse one. What was
-genuinely wrong in the first reading was the owner-model premise, not the marker.
+`d0c8fe93` is a real PASS and it is **one sample with two coincident minima**,
+which is why it promotes nothing. It had the earliest dispatch ever recorded
+(15 659 ms, `ams_ready` 14 521 ms) and the shortest post-root wait ever recorded
+(481 ms, against a measured range of 398–1 235 ms). The two runs three hours
+later, on the same build and the same artefacts, had every component inside its
+normal range and missed.
 
-The durable lesson, since this is three for three: a marker named for a visual
-event is not evidence of that event being visible. Check what is composited on
-top before treating a draw callback as a deadline.
+So the criterion's status is **MET ON ONE BOOT, NOT REPRODUCED** — not PASS, not
+NOT MET. Recorded that way because collapsing it either direction loses the one
+fact that matters for planning: it is reachable and it is not reliable.
 
+**And it cannot be made reliable by widening the budget** — see §11's
+source-level finding on `SurfaceFlinger::bootFinished()`. What is left is
+~250–400 ms of chain cost the chain still controls, against a deficit of
+594–941 ms on an ordinary boot. The gap does not close.
 
-This section twice stated a deadline ahead of its evidence, and both statements
-are retracted here rather than edited away.
+#### The visible deadline, SETTLED (source, 2026-12-23)
 
-**First it anchored on `wm_boot_animation_done`**, which the collector labelled
-"the deadline that matters". **Then it accepted the owner's correction** that
-the marker ends the Samsung sequence, that an Android/Google sequence runs a
-further 3-4 s, and that the lock screen is visible for only 1-2 s - and
-rewrote the arithmetic around that reading.
+Three successive readings named a deadline here and two were retracted. It is
+settled now, from `SurfaceFlinger.cpp` rather than from a marker's name:
 
-A capture taken 102 s into boot `ddf044b1`, early enough that the `main` buffer
-still covered the window, settles it. Boot at 21:15:35.75:
+```cpp
+void SurfaceFlinger::bootFinished() {
+    if (mBootFinished == true) {
+        ALOGE("Extra call to bootFinished");
+        return;
+    }
+    ...
+    mWindowManager = defaultServiceManager()->waitForService(name);
+    ...
+    property_set("service.bootanim.exit", "1");   // line 767
+```
 
-| elapsed | line |
-|---|---|
-| 14 380 | AMS ready; `KeyguardServiceDelegate: onScreenTurningOn(): no keyguard service!` |
-| 15 250 | `boot_progress_ams_state: [...] finishBooting, mBootAnimationComplete is not ready` |
-| 15 940 | `SystemUIBootTiming: ... KeyguardViewMediator took to complete: 14ms`; `start keyguard appearing transition` |
-| **16 351** | **`PhoneWindowManager: mKeyguardDelegate.onDrawn.`** |
-| 16 454 | `sf_stop_bootanim: 16494`; `boot_progress_ams_state: [...] bootAnimationComplete` |
-| 19 684 | `EARLY_ROOT_RESULT=SUCCESS` |
-| 21 111 | `BootAnimation: !@BootAnimation : Bootanim service is started` |
+So the deadline is `sf_stop_bootanim` / `wm_boot_animation_done`, which was the
+ORIGINAL anchor. `bootFinished()` is reached by binder through
+`SurfaceComposerAIDL::bootFinished()`, i.e. the decision belongs to
+WindowManagerService; the property is the consequence, not the cause.
 
-**The keyguard is drawn 103 ms BEFORE the animation stops**, which is the
-ordinary Android order - the animation is held until the first window is drawn.
-There is no sequence between the animation ending and the lock screen. The
-animation that follows, at 21 111 ms, is the **soft reboot's own**, after root.
+**The durable lesson, which is why the retraction is kept and the two readings
+are not:** a marker named for a visual event is not evidence of that event
+being visible. `mKeyguardDelegate.onDrawn` was read as "the keyguard became
+visible" and measured 103 ms before `sf_stop_bootanim` on boot `ddf044b1` and
+**1 063 ms** before it on `d401cfd1`. It is the keyguard being READY, with the
+animation composited on top of it until SF stops it. Check what is composited
+above a surface before treating its draw callback as a deadline.
 
-So the visible deadline is `mKeyguardDelegate.onDrawn` at **16 351 ms**, within
-103 ms of `wm_boot_animation_done` after all, and the owner's 3-4 s gap does not
-exist. The lock-screen exposure in this boot was 19 720 - 16 351 = **3 369 ms**,
-against the 1-2 s reported visually; that discrepancy is unexplained and is left
-unexplained.
+#### The deadline cannot be extended, and that is a source-level fact
 
-**What this does to the deficit.** Not the ~5 s the first version claimed, and
-not the 1-2 s the second version claimed. Chain entry is 15 558 ms with a
-structural floor of 15 585 (readiness), so **793 ms are available and the chain
-takes 4 162 ms: a deficit of 3 366 ms**. The criterion stays NOT MET, now
-against a measured marker instead of two successive estimates.
+Asked on 2026-12-23 whether the budget could be widened instead of the chain
+shortened. It cannot, for three reasons in the code above:
 
-**The durable lesson is the one this file keeps relearning.** Both wrong
-deadlines were stated confidently, one from a collector's own label and one from
-a visual reading accepted without measurement, and each survived until someone
-read a log. A marker's NAME is not evidence about what a person sees, and a
-person's report of 1-2 s is not a measurement either. Collect within ~2 minutes
-of the boot and read `mKeyguardDelegate.onDrawn` from the `main` buffer.
+- `bootFinished()` is **one-shot per surfaceflinger process**. A second call
+  logs `Extra call to bootFinished` and returns.
+- Writing `service.bootanim.exit=0` afterwards does not bring the animation
+  back: `bootanimation` has already exited. The only `exit=0` in AOSP is in
+  `initBootProperties()`, which runs at SF startup and is paired with
+  `ctl.start bootanim`.
+- `ctl.start` carries the `ctl_bootanim_prop` label, and this domain's write
+  permission for it has never been established. The 2026-12-22 probe answered
+  for `service.bootanim.exit` alone.
 
-**Visual continuity and temporal ordering are different observations and are
-recorded separately.** Two logical animation exits occurred (17.489 s and
-39.981 s) in a boot the owner saw as one continuous animation. Do not state that
-root was obtained before the first `bootanim_exit=1`.
+What remains possible is *restarting* the animation over the lock screen, which
+is not holding the animation - it is painting over the interface, which the
+owner's own constraint list forbids by motive and not by mechanism.
+
+**Consequence for the product goal.** "The whole chain inside the animation" is
+reachable only when the boot is fast and ksud's post-root record is early; it
+is not reachable by construction. Boot `d0c8fe93` met it with the earliest
+dispatch ever recorded (15 659 ms, `ams_ready` 14 521) and the shortest
+post-root wait ever recorded (481 ms against a measured range of 398-1 235 ms).
+Boots `46d970cc` and `af3419ab`, three hours later on the same build, missed it
+by 941 ms and 594 ms with every component inside its normal range. Shortening
+what the chain controls is worth doing and does not close that gap.
 
 #### What three consecutive boots must each satisfy
 
