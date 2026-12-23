@@ -827,3 +827,88 @@ and succeeded on the first.
 `[DFR][WRITECOST]` was added to split that 1.41 ms into setup, helper and
 transfer. It is diagnostic only and decides nothing; see `docs/EARLY_ROOT.md`
 for what each outcome would mean for the early window.
+
+## 2026-12-22 — where the native chain's time actually goes, and what was cut
+
+Boot `1574619d`, `ci.94`, armed at thermal status 0 / headroom 0.7433, one
+native attempt, `phase=COMPLETE`, SELinux Enforcing, soft reboot chained, no
+incident. The run that finally carried the write-cost split.
+
+`native_ms=5290`, decomposed from the six per-patch `WC` reports (2 156 writes):
+
+| part | ms | share of native |
+|---|---|---|
+| setup: two sockets, bind, setsockopt x2, connect, pipe, teardown | 1 541 | 29.1% |
+| helper: `clone` + `execl(crash_dump64)` + `waitpid`, 1 648 times | 1 579 | 29.8% |
+| the primitive itself: `vmsplice`/`splice` | 916 | 17.3% |
+| two `usleep(500000)` in the trigger loop | 1 000 | 18.9% |
+| gates and the rest | ~254 | 4.8% |
+
+The vendor patch alone (`n=1648`, `h=1`): total 3 527 ms, setup 1 221, helper
+1 579, primitive 727, mean 2.14 ms per four bytes. **Only 17.3% of the native
+chain is the exploit.** The rest is per-iteration fixed cost and two guesses
+about how long to wait.
+
+Three reductions follow from that measurement, and each is a measurement rather
+than a hope:
+
+- the setup is invariant in offset and SPI, so it is opened once per patch
+  instead of 2 156 times (`struct WriteChannel`). Worth ~1 541 ms. Safe only
+  because a non-zero write aborts the patch, which is what keeps a partially
+  drained pipe from reaching a second write - see the invariant on that struct;
+- the post-root wait's three observations - 33 ms, 535 ms, 1 036 ms - are zero,
+  one and two sleeps of 500 ms. They are the sampling interval of
+  `awaitPostRootComplete`, not three amounts of work. The first two seconds are
+  now sampled at 25 ms. Worth up to ~1 000 ms;
+- the trigger loop's first iteration settles for 30 ms instead of 500 ms twice
+  over, with every later iteration keeping the original timing as the fallback.
+  Three of four observed boots triggered on iteration 0. Worth ~940 ms.
+
+Together ~3 480 ms of a measured 5 290. **This does not reach the goal**: the
+keyguard draws roughly 103 ms before the animation ends, which left 1 444 ms
+from dispatch in this boot against a 6 859 ms chain. The projection after these
+three is ~2.8 s - the lock screen would still appear, for about a second rather
+than three.
+
+What remains, named rather than guessed: the helper's 1 579 ms, which needs the
+injected `splicehelper` shellcode to accept more than one offset per exec and is
+deliberately not in this change; and the primitive's 916 ms, which is not ours.
+
+### `service.bootanim.exit` — permission established, route not
+
+`strings` over this firmware's own `/system/bin/bootanimation` names
+`service.bootanim.exit`, `debug.sf.nobootanimation` and `persist.sys.sf.hs_mode`
+and nothing else of the kind; `surfaceflinger` carries the same name beside
+`service.bootanim.progress` and `!mBootCompleted`. That identifies the gate from
+the binaries' bytes.
+
+The device's `property_contexts` cannot establish permission - they give the
+type, and give two for this one name (`bootanim_system_prop` from the platform,
+`exported_system_prop` from system_ext) while the allow rule is in the compiled
+policy. `setprop` from a root shell answers for `u:r:su:s0`, a different domain.
+
+So it was asked from the domain the chain acts from. A probe that re-read the
+property and wrote the same bytes back, from this app's own process
+(`android:process="system"`), returned **`rc=0`**: `u:r:system_server:s0` MAY
+set `service.bootanim.exit`. `property_service` rejects a denied set, so the
+return code is positive evidence; the absence of an `avc` denial would not be,
+since the policy may `dontaudit`.
+
+**And the route is still closed, for a reason the probe could not see.** The
+animation was running when the chain dispatched in every boot measured, so
+`service.bootanim.exit` was still `0` at that moment - the value a hold would
+write. The lever is not writing `0`; it is preventing the transition to `1`,
+which one property write cannot do. Permission here was necessary and is not
+sufficient.
+
+Two things remain unread and are recorded as unread: which component sets the
+property to `1` on this firmware (`bootFinished` is a C++ symbol, so `strings`
+does not answer, and the AOSP call shape is recollection, not evidence), and why
+`boot.sfbootcomplete` reads `0` long after boot with `ctl_bootanim_prop` as its
+context.
+
+The probe was removed once this was recorded: its question is answered, and a
+button that writes a boot property serves nothing further. Holding boot
+completion still feeds the watchdog that rebooted this device twice with
+`bootchecker_timeout` and no established cause (AGENTS.md 3.6.2), so using the
+gate remains an operation needing an operation's evidence.

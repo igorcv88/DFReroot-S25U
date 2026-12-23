@@ -126,6 +126,17 @@ object DfrRootCoordinator {
      * SETTLE_TIMEOUT when the deadline won, because "quiet" and "gave up
      * waiting for quiet" are different facts.
      */
+    /**
+     * How often the post-root record is sampled, and for how long quickly.
+     *
+     * See the comment at the sleep itself: the 500 ms interval was adding up to
+     * a second of pure sampling latency to every early run, and the three boots
+     * that measured it landed on exact multiples of it.
+     */
+    const val POST_ROOT_FAST_POLL_MS = 25L
+    const val POST_ROOT_SLOW_POLL_MS = 500L
+    const val POST_ROOT_FAST_WINDOW_MS = 2_000L
+
     const val NATIVE_PROFILE_QUIET_MS = 30L
     const val NATIVE_PROFILE_SETTLE_MAX_MS = 250L
 
@@ -871,7 +882,8 @@ object DfrRootCoordinator {
     }
 
     private fun awaitPostRootComplete(timeoutMs: Long, bootId: String, host: Host): Boolean {
-        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        val started = SystemClock.uptimeMillis()
+        val deadline = started + timeoutMs
         var lastReason = ""
         while (SystemClock.uptimeMillis() < deadline) {
             val record = readPostRootRecord()
@@ -894,7 +906,31 @@ object DfrRootCoordinator {
                 host.log("[DFR][POST_ROOT] pending: $lastReason\n")
             }
             try {
-                Thread.sleep(500)
+                /*
+                 * The wait is a SAMPLING INTERVAL, not work, and it was costing
+                 * a second of the early window for nothing.
+                 *
+                 * Three boots measured NATIVE_RETURNED -> POST_ROOT_COMPLETE at
+                 * 33 ms, 535 ms and 1 036 ms. Those are not three different
+                 * amounts of work: they are zero, one and two sleeps of 500 ms,
+                 * the quantisation of this loop. The record was ready somewhere
+                 * inside the last interval each time and nobody looked.
+                 *
+                 * So the first two seconds are sampled at 25 ms, which is where
+                 * the record appears on every boot observed, and the remainder
+                 * falls back to 500 ms because a wait that is still pending
+                 * after two seconds is waiting on something slow and polling it
+                 * hard buys nothing. 80 extra reads of a small file and one
+                 * sysfs byte, against up to a second of the only window this
+                 * project is trying to fit inside.
+                 */
+                Thread.sleep(
+                    if (SystemClock.uptimeMillis() - started < POST_ROOT_FAST_WINDOW_MS) {
+                        POST_ROOT_FAST_POLL_MS
+                    } else {
+                        POST_ROOT_SLOW_POLL_MS
+                    }
+                )
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 host.log("[DFR][POST_ROOT] FAIL wait interrupted: $lastReason\n")

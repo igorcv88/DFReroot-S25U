@@ -336,50 +336,96 @@ static void dfr_add_span(unsigned long long *acc, unsigned long long a,
     if (a != 0 && b > a) *acc += b - a;
 }
 
-static int do_one_write_inner(int file_fd, off_t offset, uint32_t spi,
-                              int use_helper, struct WriteCost *cost) {
+/*
+ * The invariant half of a write, opened once per patch instead of once per four
+ * bytes.
+ *
+ * Boot 1574619d measured 2 156 writes costing 4 035 ms, of which 1 541 ms was
+ * two sockets, a bind, two setsockopt, a connect, a pipe and their teardown -
+ * 38% of the chain's native time spent rebuilding, 2 156 times, something that
+ * depends on neither the offset nor the SPI. On the 1 648-write vendor patch it
+ * was 1 221 ms by itself.
+ *
+ * ## Why reusing the pipe is safe, which is the only real question here
+ *
+ * The original code closed and recreated the pipe every write, and that is what
+ * made a partial drain harmless: residue died with the pipe. Reused, residue
+ * would be prepended to the NEXT write's ESP header and corrupt a page.
+ *
+ * It cannot happen, and the reason is an invariant rather than a hope: exactly
+ * 24 + 16 bytes are ever put into this pipe per write, and the function returns
+ * 0 only when the closing splice moved exactly 40. A return of 0 therefore
+ * proves the pipe is empty. Every other outcome returns non-zero, and
+ * `patch_file` closes the file and returns -1 on the first non-zero write - so
+ * there is no "next write" after a short drain. The channel is torn down by its
+ * owner on that path.
+ *
+ * That invariant is load-bearing. Anything that lets patch_file CONTINUE past a
+ * failed write - a retry, a skip, a "log and carry on" - reintroduces the
+ * corruption this comment says cannot happen, and it would do so silently,
+ * because a poisoned page is not an error the write path can see.
+ */
+struct WriteChannel {
+    int sk_recv;
+    int sk_send;
+    int pfd[2];
+};
 
-    int ret = -1;
-    const unsigned long long t_entry = cost ? dfr_now_ns() : 0;
-    int sk_recv = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sk_recv < 0) {
+static void channel_close(struct WriteChannel *ch) {
+    if (ch->pfd[0] >= 0) close(ch->pfd[0]);
+    if (ch->pfd[1] >= 0) close(ch->pfd[1]);
+    if (ch->sk_send >= 0) close(ch->sk_send);
+    if (ch->sk_recv >= 0) close(ch->sk_recv);
+    ch->sk_recv = ch->sk_send = ch->pfd[0] = ch->pfd[1] = -1;
+}
+
+static int channel_open(struct WriteChannel *ch) {
+    ch->sk_recv = ch->sk_send = ch->pfd[0] = ch->pfd[1] = -1;
+    ch->sk_recv = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ch->sk_recv < 0) {
         PLOGE("socket");
         return -1;
     }
     int one = 1;
-    setsockopt(sk_recv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(ch->sk_recv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in sa_d = {
         .sin_family = AF_INET,
         .sin_port   = htons(ENC_PORT),
         .sin_addr   = {inet_addr("127.0.0.1")},
     };
-    if (bind(sk_recv, (struct sockaddr *) &sa_d, sizeof(sa_d)) < 0) {
+    if (bind(ch->sk_recv, (struct sockaddr *) &sa_d, sizeof(sa_d)) < 0) {
         PLOGE("bind");
-        goto out_close_1;
+        goto fail;
     }
     int encap = UDP_ENCAP_ESPINUDP;
-    if (setsockopt(sk_recv, IPPROTO_UDP, UDP_ENCAP, &encap, sizeof(encap)) < 0) {
+    if (setsockopt(ch->sk_recv, IPPROTO_UDP, UDP_ENCAP, &encap, sizeof(encap)) < 0) {
         PLOGE("setsockopt");
-        goto out_close_1;
+        goto fail;
     }
-    int sk_send = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sk_send < 0) {
+    ch->sk_send = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ch->sk_send < 0) {
         PLOGE("socket2");
-        goto out_close_1;
+        goto fail;
     }
-    if (connect(sk_send, (struct sockaddr *) &sa_d, sizeof(sa_d)) < 0) {
+    if (connect(ch->sk_send, (struct sockaddr *) &sa_d, sizeof(sa_d)) < 0) {
         PLOGE("connect");
-        goto out_close_2;
+        goto fail;
     }
-
-    int pfd[2];
-    if (pipe(pfd) < 0) {
+    if (pipe(ch->pfd) < 0) {
+        ch->pfd[0] = ch->pfd[1] = -1;
         PLOGE("pipe");
-        goto out_close_2;
+        goto fail;
     }
-    /* Everything above this line is per-write setup that does not depend on
-     * spi or offset. It is the hoisting candidate, so it is the span. */
-    if (cost) dfr_add_span(&cost->setup_ns, t_entry, dfr_now_ns());
+    return 0;
+fail:
+    channel_close(ch);
+    return -1;
+}
+
+static int do_one_write_inner(const struct WriteChannel *ch, int file_fd,
+                              off_t offset, uint32_t spi, int use_helper,
+                              struct WriteCost *cost) {
+    int ret = -1;
 
     uint8_t hdr[24];
     *(uint32_t *) (hdr + 0) = htonl(spi);
@@ -387,9 +433,9 @@ static int do_one_write_inner(int file_fd, off_t offset, uint32_t spi,
     memset(hdr + 8, 0xCC, 16);
 
     struct iovec iov_h = {.iov_base = hdr, .iov_len = sizeof(hdr)};
-    if (vmsplice(pfd[1], &iov_h, 1, 0) != (ssize_t) sizeof(hdr)) {
+    if (vmsplice(ch->pfd[1], &iov_h, 1, 0) != (ssize_t) sizeof(hdr)) {
         PLOGE("vmsplice");
-        goto out_close_3;
+        goto out;
     }
     off_t off = offset;
     ssize_t s;
@@ -399,7 +445,7 @@ static int do_one_write_inner(int file_fd, off_t offset, uint32_t spi,
         int logpipe[2] = {-1,-1};
         if (pipe(logpipe) < 0) {
             PLOGE("make log pipe");
-            goto out_close_3;
+            goto out;
         }
 #endif
         char buf2[18];
@@ -418,7 +464,7 @@ static int do_one_write_inner(int file_fd, off_t offset, uint32_t spi,
             }
             close(logpipe[1]);
 #endif
-            if (pfd[1] != 1 && dup2(pfd[1], 1) < 0) {
+            if (ch->pfd[1] != 1 && dup2(ch->pfd[1], 1) < 0) {
                 PLOGE("setfd");
                 _exit(1);
             }
@@ -481,15 +527,15 @@ static int do_one_write_inner(int file_fd, off_t offset, uint32_t spi,
 #endif
         if (s != 16) {
             LOGE("splicehelper error");
-            goto out_close_3;
+            goto out;
         }
     } else {
-        s = splice(file_fd, &off, pfd[1], NULL, 16, SPLICE_F_MOVE);
+        s = splice(file_fd, &off, ch->pfd[1], NULL, 16, SPLICE_F_MOVE);
         if (s != 16) {
             PLOGE("splice %zu", s);
         }
     }
-    s = splice(pfd[0], NULL, sk_send, NULL, 24 + 16, SPLICE_F_MOVE);
+    s = splice(ch->pfd[0], NULL, ch->sk_send, NULL, 24 + 16, SPLICE_F_MOVE);
     /* still proceed regardless of splice rc — kernel may have already
      * decrypted the page in the time between splice and recv */
     // we may not need this.
@@ -497,13 +543,10 @@ static int do_one_write_inner(int file_fd, off_t offset, uint32_t spi,
 
     ret = s == 40 ? 0 : -1;
 
-out_close_3:
-    close(pfd[0]);
-    close(pfd[1]);
-out_close_2:
-    close(sk_send);
-out_close_1:
-    close(sk_recv);
+out:
+    /* Nothing to close: the channel outlives the write and its owner tears it
+     * down. See the invariant on struct WriteChannel for why a non-zero return
+     * must abort the patch rather than continue writing on this pipe. */
     return ret;
 }
 
@@ -515,10 +558,10 @@ out_close_1:
  * fifth label would silently stop counting, which is the measurement-shaped
  * version of a gate enforced in one entry point (AGENTS.md 3.2).
  */
-static int do_one_write(int file_fd, off_t offset, uint32_t spi, int use_helper,
-                        struct WriteCost *cost) {
+static int do_one_write(const struct WriteChannel *ch, int file_fd, off_t offset,
+                        uint32_t spi, int use_helper, struct WriteCost *cost) {
     const unsigned long long t0 = cost ? dfr_now_ns() : 0;
-    int ret = do_one_write_inner(file_fd, offset, spi, use_helper, cost);
+    int ret = do_one_write_inner(ch, file_fd, offset, spi, use_helper, cost);
     if (cost && ret == 0) {
         dfr_add_span(&cost->total_ns, t0, dfr_now_ns());
         cost->n++;
@@ -559,11 +602,28 @@ static int patch_file(const char *path, char *addr, size_t len, size_t foff, int
     //REPORTLN("patch at offset %zu", foff);
 
     struct WriteCost cost = {0, 0, 0, 0};
+    /*
+     * Opened once, here, and still counted as setup so the WRITECOST report
+     * stays comparable with the boots that paid it per write: `s_us` is the
+     * same quantity measured in the same place, and it should now read in the
+     * low hundreds of microseconds rather than 1 221 ms.
+     */
+    struct WriteChannel ch;
+    const unsigned long long t_chan = dfr_now_ns();
+    if (channel_open(&ch) < 0) {
+        LOGE("channel_open failed");
+        if (file_fd >= 0) close(file_fd);
+        return -1;
+    }
+    dfr_add_span(&cost.setup_ns, t_chan, dfr_now_ns());
     for (int i = 0; i < len / 4; i++) {
         uint32_t spi = beginspi + i;
         off_t off = foff + i * 4;
-        if (do_one_write(file_fd, off, spi, use_helper, &cost) < 0) {
+        if (do_one_write(&ch, file_fd, off, spi, use_helper, &cost) < 0) {
             LOGW("do_one_write #%d at off=0x%lx failed", i, (long) off);
+            /* The channel goes with the failure: its pipe may hold a partial
+             * drain, and nothing may write on it again (struct WriteChannel). */
+            channel_close(&ch);
             close(file_fd);
             return -1;
         }
@@ -614,6 +674,7 @@ static int patch_file(const char *path, char *addr, size_t len, size_t foff, int
         REPORTLN("WC r_us=%llu", rest / 1000);
         REPORTLN("WC m_ns=%llu", cost.total_ns / cost.n);
     }
+    channel_close(&ch);
     // not close, hold it
     // LOGD("leaked fd %d", file_fd);
     close(file_fd);
@@ -1791,11 +1852,31 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
      * which is a measurement nobody has taken yet (AGENTS.md 2).
      */
     int mark = -1, mark1 = -1, mark2 = -1, mark3 = -1, mark4 = -1;
+    /*
+     * The settle time is a GUESS about how long the kernel needs, and the first
+     * iteration paid a full second of it on every run that then succeeded.
+     *
+     * Four early boots were measured: three triggered on iteration 0 and one on
+     * iteration 1. So the two 500 ms sleeps are not the amount of time the
+     * kernel needs - they are an interval nobody has ever sampled inside, the
+     * same defect as the post-root poll in DfrRootCoordinator. One second of a
+     * window of roughly 1.4 s, spent waiting on something that was most likely
+     * already done.
+     *
+     * The first iteration therefore settles for 30 ms and every later one keeps
+     * the original 500 ms. That is deliberately not a flat reduction: the fast
+     * path is fast, and the fallback is byte-for-byte the timing that has
+     * always worked, so a kernel that genuinely needs longer loses 60 ms before
+     * reaching the behaviour it had before. Shortening ALL of them would make
+     * the retry loop test a shorter wait eight times instead of being a
+     * fallback, which is how a timing fix turns into a timing gamble.
+     */
     for (int i = 0; i < 8; i++) {
-        usleep(500000);
+        const useconds_t settle_us = (i == 0) ? 30000 : 500000;
+        usleep(settle_us);
         REPORTLN("* trying to trigger (%d)..", i);
         createOrphanProcess();
-        usleep(500000);
+        usleep(settle_us);
         mark = has_mutex();
         mark1 = has_mark(1);
         mark2 = has_mark(2);
