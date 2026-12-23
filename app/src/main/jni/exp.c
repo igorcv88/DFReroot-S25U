@@ -643,6 +643,18 @@ static int helper_open_target(struct Reporter *reporter) {
     if (fd < 0) {
         LOGW("fd mode got no descriptor: recvmsg=%ld status=%x controllen=%lu",
              r, status, (unsigned long) msg.msg_controllen);
+        /*
+         * The same three numbers through the reporter, not only logcat.
+         *
+         * `HF fd=0` says the fast path was not taken and cannot say why, and
+         * the logcat of a boot collected two minutes later has usually rotated
+         * these lines out - which is how the WRITECOST numbers were lost once
+         * already. A fallback whose cause is unreadable is a fallback nobody
+         * can tell from a denied `fd use`.
+         */
+        REPORTLN("HF rm=%ld", r);
+        REPORTLN("HF st=%u", (unsigned) status);
+        REPORTLN("HF cl=%lu", (unsigned long) msg.msg_controllen)
     }
     close(sv[0]);
     return fd;

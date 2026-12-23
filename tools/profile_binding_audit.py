@@ -3704,7 +3704,7 @@ def audit(json_mode=False):
     # gets its own REPORTLN, and a line that could exceed the limit is the same
     # defect returning.
     for line in writecost_src.splitlines():
-        if 'REPORTLN("WC ' not in line and 'REPORTLN("TRIG ' not in line:
+        if not any(('REPORTLN("%s ' % t) in line for t in ("WC", "TRIG", "HF")):
             continue
         body = line.split('REPORTLN("', 1)[1].split('"', 1)[0]
         # Widest a %llu/%u can render, plus the literal text around it.
@@ -3712,7 +3712,8 @@ def audit(json_mode=False):
         # "-2147483648", eleven characters. Sizing this to predicted values is
         # how boot f8c1bb89's numbers were lost in the first place.
         widest = len(body.replace("%llu", "9" * 20).replace("%u", "9" * 10)
-                     .replace("%d", "-" + "9" * 10))
+                     .replace("%d", "-" + "9" * 10)
+                     .replace("%ld", "-" + "9" * 19).replace("%lu", "9" * 20))
         if widest > 28:
             fail("exp.c emits a WRITECOST line that can reach %d characters "
                  "(%r). DfrRootCoordinator.profileLabel truncates each mark at "
