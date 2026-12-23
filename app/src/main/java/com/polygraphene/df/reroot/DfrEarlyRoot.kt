@@ -615,7 +615,7 @@ object DfrEarlyRoot {
                     else " (standing enablement COULD NOT BE WITHDRAWN: $removal;" +
                         " it refuses on every later re-arm for the same reason)"
             }
-            Log.i(TAG, "[DFR][EARLY_ROOT] REARM_REFUSED ${verdict.code}$suffix")
+            Log.i(TAG, "[DFR][EARLY_ROOT] ATTEMPT_REFUSED ${verdict.code}$suffix")
             return "[x] ${verdict.code}: ${verdict.reason}$suffix"
         }
         /*
@@ -797,7 +797,7 @@ object DfrEarlyRoot {
      * and cycle record together - before writing the new arm record.
      */
     fun armState(context: Context?): String =
-        persistentState() + "\n" + armCycleState(context)
+        persistentState() + "\n" + lastRearmState() + "\n" + armCycleState(context)
 
     /**
      * The standing decision, as its own line above the cycle's.
@@ -822,6 +822,40 @@ object DfrEarlyRoot {
             " enabled_boot_id=${p.enabledBootId}" +
             " (re-armed at shutdown; a shutdown that does not run leaves the next" +
             " boot unarmed, never armed-by-default)"
+    }
+
+    /**
+     * What the LAST re-arm attempt did. Its own line, for 3.7's reason.
+     *
+     * "the standing record is on" and "the last attempt to act on it ended
+     * like THIS" are different facts, and the pair that matters is exactly the
+     * one a merged verdict hides: enabled, and the last attempt refused. Until
+     * this record existed that second half went to logcat, and on 2026-12-23 a
+     * non-dispatch could not be attributed because of it.
+     */
+    private fun lastRearmState(): String {
+        val record = EarlyRootStore.readRearm()
+            ?: return "EARLY_ROOT_LAST_REARM=NONE_RECORDED (no shutdown has" +
+                " attempted a re-arm since this record was introduced)"
+        if (record == AutoRootPolicy.RECORD_UNREADABLE) {
+            return "EARLY_ROOT_LAST_REARM=UNKNOWN (the record exists and cannot" +
+                " be read; the next shutdown refuses the re-arm while that is true)"
+        }
+        val r = EarlyRootPolicy.parseRearmAttempt(record)
+            ?: return "EARLY_ROOT_LAST_REARM=MALFORMED"
+        val head = "EARLY_ROOT_LAST_REARM=${r.outcome} boot_id=${r.rearmBootId}" +
+            " action=${r.action} via=${r.delivery} elapsed_ms=${r.elapsedMs}"
+        return when {
+            /*
+             * PENDING is the shape worth naming rather than rendering as a
+             * state: the attempt began and nothing wrote its end, so the
+             * process did not survive the shutdown it was running in.
+             */
+            r.pending() -> "$head (the attempt began and its outcome was never" +
+                " written; the process did not survive that shutdown)"
+            r.armed() -> head
+            else -> "$head detail=${r.detail}"
+        }
     }
 
     private fun armCycleState(context: Context?): String {

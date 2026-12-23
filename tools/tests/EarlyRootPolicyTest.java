@@ -2316,5 +2316,117 @@ public class EarlyRootPolicyTest {
                                 EarlyRootPolicy.evaluate(in).code),
                 "no arm record is still EARLY_ROOT_NOT_ARMED: a standing"
                         + " enablement authorises arming, never running");
+
+        rearmRecord();
+    }
+
+    /*
+     * The re-arm attempt record.
+     *
+     * It exists because the re-arm reported its outcome through Log.i alone,
+     * and on 2026-12-23 that made a non-dispatch unattributable: nothing on
+     * disk could separate "arm() refused this attempt" from "this attempt never
+     * happened", and those two have opposite fixes. One negative case per
+     * element, because a parser that accepts a record missing the field the
+     * diagnosis rests on is worse than one that refuses.
+     */
+    private static void rearmRecord() {
+        String ok = EarlyRootPolicy.formatRearmAttempt(
+                "boot-1", "android.intent.action.SHUTDOWN", "registered",
+                EarlyRootPolicy.ATTEMPT_ARMED, 1234, "");
+        EarlyRootPolicy.RearmAttempt r = EarlyRootPolicy.parseRearmAttempt(ok);
+        check(r != null, "a well-formed re-arm record parses");
+        check(r != null && "boot-1".equals(r.rearmBootId), "it keeps the boot id");
+        check(r != null && "registered".equals(r.delivery),
+                "and the delivery, which is the measurement the runtime"
+                        + " registration owes");
+        check(r != null && r.armed() && !r.pending(),
+                "ARMED is armed and is not pending");
+        check(r != null && r.elapsedMs == 1234, "and the shutdown timestamp");
+
+        EarlyRootPolicy.RearmAttempt pending = EarlyRootPolicy.parseRearmAttempt(
+                EarlyRootPolicy.formatRearmAttempt("boot-1", "a", "manifest",
+                        EarlyRootPolicy.ATTEMPT_PENDING, 0, ""));
+        check(pending != null && pending.pending() && !pending.armed(),
+                "PENDING parses and is not armed: the attempt began and its"
+                        + " outcome was never written");
+
+        /*
+         * arm() returns a MULTI-LINE human report, and this record is parsed
+         * key-per-line. A newline inside the detail would make every line after
+         * it read as a key, so the record would not parse at all - losing the
+         * diagnosis at exactly the moment it is needed.
+         */
+        EarlyRootPolicy.RearmAttempt multi = EarlyRootPolicy.parseRearmAttempt(
+                EarlyRootPolicy.formatRearmAttempt("boot-1", "a", "registered",
+                        EarlyRootPolicy.ATTEMPT_REFUSED, 7,
+                        "[x] EARLY_ROOT_NOT_QUALIFIED\nversion mismatch"));
+        check(multi != null, "a multi-line detail still produces a record");
+        check(multi != null && multi.detail.indexOf('\n') < 0,
+                "with its newlines flattened");
+        check(multi != null
+                        && multi.detail.contains("EARLY_ROOT_NOT_QUALIFIED")
+                        && multi.detail.contains("version mismatch"),
+                "and both halves of the reason retained");
+
+        check(EarlyRootPolicy.parseRearmAttempt(null) == null, "absent refuses");
+        check(EarlyRootPolicy.parseRearmAttempt("") == null, "empty refuses");
+        check(EarlyRootPolicy.parseRearmAttempt(AutoRootPolicy.RECORD_UNREADABLE) == null,
+                "the unreadable sentinel is never parsed as a record");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=\naction=a\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=1\ndetail=\n") == null,
+                "a blank boot id refuses: a record that cannot say WHICH boot"
+                        + " attempted the re-arm answers nothing");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=1\ndetail=\n") == null,
+                "a blank action refuses");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=a\ndelivery=\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=1\ndetail=\n") == null,
+                "a blank delivery refuses: registered-versus-manifest is the"
+                        + " fact this record was added to settle");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=a\ndelivery=registered"
+                                + "\noutcome=SOMETHING_ELSE"
+                                + "\nelapsed_ms=1\ndetail=\n") == null,
+                "an outcome this build does not know refuses, rather than"
+                        + " reading as a state");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=a\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=-1\ndetail=\n") == null,
+                "a negative timestamp refuses: a reader that discards the line"
+                        + " would leave the writer believing it had a record");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=a\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=later\ndetail=\n") == null,
+                "a non-numeric timestamp refuses rather than throwing");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=a\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\ndetail=\n") == null,
+                "a missing key refuses");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\nrearm_boot_id=c\naction=a"
+                                + "\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=1\ndetail=\n") == null,
+                "a duplicate key refuses");
+        /*
+         * An EMPTY detail is accepted on purpose: an ARMED attempt has nothing
+         * to explain, and requiring it would refuse the record of a re-arm that
+         * worked - the same shape as PostRootStatus accepting a record with no
+         * transport_fix line (AGENTS.md 3.6.1).
+         */
+        check(EarlyRootPolicy.parseRearmAttempt(ok) != null
+                        && EarlyRootPolicy.parseRearmAttempt(ok).detail.isEmpty(),
+                "an empty detail is accepted: a successful attempt has nothing"
+                        + " to explain, and requiring one would refuse it");
     }
 }

@@ -3615,6 +3615,63 @@ def audit(json_mode=False):
     # The CALL, not the name: the block comment above these lines documents
     # every one of them, so a presence check on the bare name passes happily
     # with the emit deleted. Found by deleting it.
+    # The shutdown re-arm records its own attempt, durably, before it acts.
+    #
+    # On 2026-12-23 a boot came up unarmed with the standing record ON, the
+    # device cold, thermal status 0 and the job absent from dumpsys
+    # jobscheduler entirely - and nothing on disk could separate "arm() refused
+    # this attempt" from "this attempt never happened", because the outcome
+    # went to logcat alone and this firmware's buffer is gone hours before a
+    # collection runs. Those two readings have opposite fixes.
+    #
+    # Kotlin cannot be compiled here (AGENTS.md 5), so the shape is guarded.
+    recv = dfr_source("DfrBootReceiver.kt")
+    early = dfr_source("DfrEarlyRoot.kt")
+
+    rearm_fn = recv.split("private fun rearmForNextBoot", 1)
+    if len(rearm_fn) != 2:
+        fail("DfrBootReceiver no longer defines rearmForNextBoot.")
+    body = rearm_fn[1].split("\n    /**", 1)[0]
+    if "EarlyRootPolicy.ATTEMPT_PENDING" not in body:
+        fail("the re-arm no longer writes a PENDING record before calling "
+             "arm(). A record written only afterwards cannot tell a step that "
+             "was never taken from one that died mid-way (AGENTS.md 3.6.1).")
+    pre = body.split("EarlyRootPolicy.ATTEMPT_PENDING", 1)[1].split(
+        "try {", 1)[0]
+    if "return" not in pre:
+        fail("a failed PENDING pre-write no longer refuses the re-arm. "
+             "Re-arming with no record reproduces exactly the state that was "
+             "undiagnosable; the fail-closed degradation is 'no early run' "
+             "(AGENTS.md 3.11).")
+    post = body.split("try {", 1)[1]
+    if "ATTEMPT_ARMED" not in post or "ATTEMPT_REFUSED" not in post \
+            or "ATTEMPT_THREW" not in body:
+        fail("the re-arm no longer records all three outcomes. 'never "
+             "attempted', 'attempted and refused' and 'attempted and threw' "
+             "send the next physical boot to different places (3.7).")
+    # The outcome write must NOT be able to refuse: the re-arm has happened by
+    # then, so refusing would discard the one thing worth keeping.
+    tail = post.split("val postFailure", 1)
+    if len(tail) != 2:
+        fail("the re-arm no longer writes its outcome after the attempt.")
+    elif "return" in tail[1].split("\n    }", 1)[0]:
+        fail("the re-arm's OUTCOME write now refuses something. It runs after "
+             "the attempt, so there is nothing left to refuse and a failure "
+             "there must leave the PENDING record standing.")
+    if "delivery()" not in body:
+        fail("the re-arm no longer records WHICH delivery reached the "
+             "receiver, which is the measurement AGENTS.md 3.11 says the "
+             "shutdown path owes - ACTION_SHUTDOWN does not reach a manifest "
+             "receiver as of API 28.")
+
+    # A record nothing surfaces is a record nobody reads.
+    if "lastRearmState()" not in early:
+        fail("the status page no longer reports the last re-arm. The record "
+             "exists so the owner can see why a boot came up unarmed; writing "
+             "it and never showing it is the same as not writing it.")
+    if "EarlyRootStore.readRearm()" not in early:
+        fail("DfrEarlyRoot no longer reads the re-arm record.")
+
     # The loop helper: ONE exec per patch, serving one write per round trip.
     #
     # It replaces the 1 648 execs that are the chain's dominant cost and its

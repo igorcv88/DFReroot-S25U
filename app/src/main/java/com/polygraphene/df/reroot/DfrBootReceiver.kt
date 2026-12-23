@@ -49,16 +49,7 @@ class DfrBootReceiver : BroadcastReceiver() {
          * lose is how a re-arm silently does not happen.
          */
         if (action == Intent.ACTION_SHUTDOWN || action == ACTION_REBOOT) {
-            /*
-             * Which DELIVERY reached us is the measurement this path owes, and
-             * identity is how it is read: the runtime registration holds one
-             * specific instance of this class, so `this === shutdownReceiver`
-             * distinguishes it from an instance the manifest filter created.
-             * Collapsing the two into one word would lose exactly the fact the
-             * next physical shutdown is meant to settle (3.7).
-             */
-            val delivery = if (this === shutdownReceiver) "registered" else "manifest"
-            rearmForNextBoot(context, "$action via=$delivery")
+            rearmForNextBoot(context, action)
             return
         }
         if (action != Intent.ACTION_BOOT_COMPLETED &&
@@ -226,18 +217,80 @@ class DfrBootReceiver : BroadcastReceiver() {
                 " ignoring action=$action")
             return
         }
+        val appContext = context.applicationContext ?: context
+        val elapsed = monotonicNow()
         Log.i(TAG, "[DFR][EARLY_ROOT] REARM_TRIGGER action=$action" +
-            " elapsed_ms=${monotonicNow()}")
+            " elapsed_ms=$elapsed")
+        /*
+         * THE RECORD PRECEDES THE STEP, and a record that cannot be written
+         * refuses it (AGENTS.md 3.6.1).
+         *
+         * This used to report its outcome through Log.i alone, and on
+         * 2026-12-23 that cost a whole diagnosis: the early path did not
+         * dispatch, the job was absent from the scheduler, the device was cold
+         * so the thermal restriction behind three earlier failures was ruled
+         * out - and nothing on disk could separate "arm() refused this attempt"
+         * from "this attempt never happened". Those two have opposite fixes.
+         * The log buffer of the boot in question had rotated hours earlier,
+         * which is the normal case and not bad luck.
+         *
+         * Refusing on a failed pre-write is the fail-closed direction and the
+         * one 3.11 already documents: the degradation is "no early run", never
+         * "an early run nobody authorised". Re-arming with no record would
+         * reproduce exactly the state that was undiagnosable.
+         */
+        val bootId = DfrRootCoordinator.readBootId()
+        val preFailure = EarlyRootStore.writeRearm(
+            bootId, action, delivery(), EarlyRootPolicy.ATTEMPT_PENDING, elapsed, "")
+        if (preFailure != null) {
+            Log.e(TAG, "[DFR][EARLY_ROOT] ATTEMPT_REFUSED_NO_RECORD $preFailure")
+            return
+        }
+        var outcome = EarlyRootPolicy.ATTEMPT_THREW
+        var detail: String
         try {
-            val line = DfrEarlyRoot.rearmForNextBoot(context.applicationContext ?: context)
+            val line = DfrEarlyRoot.rearmForNextBoot(appContext)
+            outcome =
+                if (EarlyRootPolicy.armOutcome(line) == EarlyRootPolicy.ARM_OUTCOME_ARMED) {
+                    EarlyRootPolicy.ATTEMPT_ARMED
+                } else {
+                    EarlyRootPolicy.ATTEMPT_REFUSED
+                }
+            detail = line
             Log.i(TAG, "[DFR][EARLY_ROOT] REARM_RESULT $line")
         } catch (t: Throwable) {
             // Never silent, for the reason the Auto Root failure path gives: a
             // device the owner believes re-arms itself and does not is worse
             // than one that says it could not.
+            detail = "threw $t"
             Log.e(TAG, "[DFR][EARLY_ROOT] REARM FAILED: $t", t)
         }
+        /*
+         * The outcome write is NOT allowed to refuse anything - the re-arm has
+         * already happened by now, and refusing after the fact would only
+         * discard the one thing worth keeping. A failure here leaves the
+         * PENDING record, which reads as "the attempt began and its end was not
+         * recorded" rather than as a clean state.
+         */
+        val postFailure = EarlyRootStore.writeRearm(
+            bootId, action, delivery(), outcome, elapsed, detail)
+        if (postFailure != null) {
+            Log.e(TAG, "[DFR][EARLY_ROOT] REARM_OUTCOME_LOST $postFailure")
+        }
     }
+
+    /**
+     * Which DELIVERY reached us, read from identity.
+     *
+     * The runtime registration holds one specific instance of this class, so
+     * `this === shutdownReceiver` distinguishes it from an instance the
+     * manifest filter created. Collapsing the two into one word would lose
+     * exactly the fact the next physical shutdown is meant to settle
+     * (AGENTS.md 3.7), and it is now in a durable record rather than in a log
+     * line nobody will still have.
+     */
+    private fun delivery(): String =
+        if (this === shutdownReceiver) "registered" else "manifest"
 
     /**
      * Hand LOCKED_BOOT_COMPLETED to the one early-root dispatch sequence, on a

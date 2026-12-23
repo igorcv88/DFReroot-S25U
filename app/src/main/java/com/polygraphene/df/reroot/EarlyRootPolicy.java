@@ -1602,6 +1602,168 @@ public final class EarlyRootPolicy {
     /** The trigger field of a cycle that has not been claimed yet. */
     public static final String TRIGGER_NONE = "NONE";
 
+    /* ------------------------------------------------------------------ *
+     * The re-arm attempt record                                           *
+     * ------------------------------------------------------------------ */
+
+    /**
+     * What the LAST re-arm attempt did, and in which boot it happened.
+     *
+     * WHY THIS EXISTS. The standing enablement re-arms at shutdown, and until
+     * this record it reported that only through {@code Log.i}. On 2026-12-23
+     * the early path did not dispatch, the job was absent from
+     * {@code dumpsys jobscheduler}, the device was cold (thermal status 0, SKIN
+     * 37.7 C) so the restriction that caused three earlier failures was ruled
+     * out - and the state on disk could not distinguish two readings with
+     * opposite fixes:
+     *
+     *   A. the re-arm ran, {@code arm()} refused it (the qualification is bound
+     *      to versionName, and several builds had been installed that day), and
+     *      the next boot was correctly unarmed;
+     *   B. the re-arm never ran, because the runtime shutdown registration did
+     *      not receive the broadcast.
+     *
+     * Both leave EARLY_ROOT_UNCLAIMED_THIS_BOOT and no journal. The arm record
+     * carries {@code armed_boot_id}, but that names the boot whose shutdown last
+     * WROTE it, so a refused attempt is indistinguishable from an attempt that
+     * never happened. This record names the attempt itself.
+     *
+     * WHY NOT THE TRACE. The trace rotates per boot, which would have been
+     * enough, but it also has a step ceiling - and a boot in which the chain ran
+     * has spent most of it. A re-arm refused because the trace was full would be
+     * this mechanism breaking the feature it exists to diagnose.
+     *
+     * The record is overwritten each shutdown. One attempt per shutdown is all
+     * there is to report, and keeping a history would need a rotation policy
+     * for a file nothing else reads.
+     */
+    private static final Set<String> REARM_ATTEMPT_KEYS = Set.of(
+            "rearm_boot_id", "action", "delivery", "outcome", "elapsed_ms");
+    /**
+     * detail is OPTIONAL, and the writer omits the line entirely when it is
+     * empty, rather than emitting a bare "detail=".
+     *
+     * Not a stylistic choice. The shared {@link #parse} refuses any line whose
+     * value is empty - deliberately, because an empty `outcome` or `action`
+     * answers nothing - so a bare "detail=" refuses the WHOLE record. An ARMED
+     * attempt has nothing to explain, which made the one outcome worth
+     * recording the one outcome that could not be read back.
+     *
+     * Fixed here rather than by teaching parse() about empty values per key:
+     * that parser is shared by every record in this file and its strictness is
+     * the point. The optional half exists for exactly this.
+     */
+    private static final Set<String> REARM_ATTEMPT_OPTIONAL = Set.of("detail");
+
+    /**
+     * Written BEFORE {@code arm()} is called, for the reason
+     * {@code traceSoftReboot} is (AGENTS.md 3.6.1): a record written only
+     * afterwards cannot distinguish a step that was never taken from one that
+     * died in the middle. A PENDING record left behind says the attempt began
+     * and the process did not survive it.
+     */
+    public static final String ATTEMPT_PENDING = "PENDING";
+    /** {@code arm()} returned an armed outcome. */
+    public static final String ATTEMPT_ARMED = "ARMED";
+    /** {@code arm()} ran and declined; {@code detail} carries its own line. */
+    public static final String ATTEMPT_REFUSED = "REFUSED";
+    /** {@code arm()} threw. */
+    public static final String ATTEMPT_THREW = "THREW";
+
+    private static boolean isAttemptOutcome(String outcome) {
+        return ATTEMPT_PENDING.equals(outcome) || ATTEMPT_ARMED.equals(outcome)
+                || ATTEMPT_REFUSED.equals(outcome) || ATTEMPT_THREW.equals(outcome);
+    }
+
+    public static String formatRearmAttempt(String rearmBootId, String action,
+                                     String delivery, String outcome,
+                                     long elapsedMs, String detail) {
+        return "rearm_boot_id=" + rearmBootId + "\n"
+                + "action=" + action + "\n"
+                + "delivery=" + delivery + "\n"
+                + "outcome=" + outcome + "\n"
+                + "elapsed_ms=" + elapsedMs + "\n"
+                /* Omitted when empty; see REARM_ATTEMPT_OPTIONAL. */
+                + (oneLine(detail).isEmpty() ? "" : "detail=" + oneLine(detail) + "\n");
+    }
+
+    /**
+     * Flatten a detail to one line.
+     *
+     * {@code arm()} returns a multi-line human report, and this record is parsed
+     * key-per-line: a newline inside the value would make every line after it
+     * read as a key, so the record would not parse at all and the diagnosis it
+     * carries would be lost at exactly the moment it is needed.
+     */
+    private static String oneLine(String detail) {
+        if (detail == null) return "";
+        return detail.replace('\n', ' ').replace('\r', ' ').trim();
+    }
+
+    public static final class RearmAttempt {
+        public final String rearmBootId;
+        public final String action;
+        public final String delivery;
+        public final String outcome;
+        public final long elapsedMs;
+        public final String detail;
+
+        RearmAttempt(String rearmBootId, String action, String delivery, String outcome,
+              long elapsedMs, String detail) {
+            this.rearmBootId = rearmBootId;
+            this.action = action;
+            this.delivery = delivery;
+            this.outcome = outcome;
+            this.elapsedMs = elapsedMs;
+            this.detail = detail;
+        }
+
+        /** True when the attempt began and nothing wrote its outcome. */
+        public boolean pending() {
+            return ATTEMPT_PENDING.equals(outcome);
+        }
+
+        public boolean armed() {
+            return ATTEMPT_ARMED.equals(outcome);
+        }
+    }
+
+    /** null means absent, unreadable, malformed or not a record this build wrote. */
+    public static RearmAttempt parseRearmAttempt(String record) {
+        if (AutoRootPolicy.RECORD_UNREADABLE.equals(record)) return null;
+        Map<String, String> values = parse(record, REARM_ATTEMPT_KEYS,
+                REARM_ATTEMPT_OPTIONAL);
+        if (values == null) return null;
+        String rearmBootId = values.get("rearm_boot_id");
+        String action = values.get("action");
+        String delivery = values.get("delivery");
+        String outcome = values.get("outcome");
+        /*
+         * detail may legitimately be empty - an ARMED attempt has nothing to
+         * explain - so it is NOT required. The other four are: a record that
+         * cannot say which boot attempted what, and how it ended, answers none
+         * of the question it exists for.
+         */
+        if (blank(rearmBootId) || blank(action) || blank(delivery)) return null;
+        if (!isAttemptOutcome(outcome)) return null;
+        try {
+            long elapsedMs = Long.parseLong(values.get("elapsed_ms"));
+            /*
+             * A negative timestamp is refused rather than stored, as it is in
+             * the trace: the one thing this field is for is saying WHEN in the
+             * shutdown the attempt happened, and a reader that discards the
+             * line leaves the writer believing it has a record.
+             */
+            if (elapsedMs < 0) return null;
+            String detail = values.get("detail");
+            return new RearmAttempt(rearmBootId.trim(), action.trim(), delivery.trim(),
+                    outcome, elapsedMs, detail == null ? "" : detail);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+
     public static String formatCycle(String state, String generation,
                                      String runBootId, String trigger,
                                      long boundElapsedMs, long claimElapsedMs) {
@@ -2106,7 +2268,16 @@ public final class EarlyRootPolicy {
         }
     }
 
-    /** A re-arm verdict, plus whether the enablement itself is now void. */
+    /**
+     * A re-arm VERDICT, plus whether the enablement itself is now void.
+     *
+     * Deliberately NOT named RearmAttempt: that is the parsed re-arm RECORD
+     * above, a different thing with different fields, and the two were briefly
+     * given the same name. The collision does not compile - the constructor,
+     * the return type of evaluateRearm and its twelve returns all still said
+     * Rearm - which is the failure shape this repository wants from a
+     * half-finished rename (AGENTS.md 3.5 says the same of ko_verified).
+     */
     public static final class Rearm {
         public final boolean allow;
         public final String code;

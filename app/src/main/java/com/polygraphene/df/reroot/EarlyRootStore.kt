@@ -120,6 +120,18 @@ object EarlyRootStore {
      * boot id in [EarlyRootPolicy]. A "clear incidents" action is the override
      * AGENTS.md 3.6 forbids, wearing a maintenance hat.
      */
+    /**
+     * The last re-arm ATTEMPT, written at shutdown.
+     *
+     * Separate from [ARM_PATH] because that record names the boot whose
+     * shutdown last wrote it, which cannot distinguish a re-arm that was
+     * refused from one that never ran - the ambiguity that left the
+     * 2026-12-23 non-dispatch undiagnosable. Separate from [TRACE_PATH]
+     * because the trace has a step ceiling and a boot in which the chain ran
+     * has spent most of it, so a full trace would refuse the re-arm itself.
+     */
+    const val REARM_PATH = "/data/system/dfreroot-early-root-rearm"
+
     const val INCIDENT_PATH = "/data/system/dfreroot-early-root-incident"
 
     /**
@@ -388,6 +400,31 @@ object EarlyRootStore {
         // reachable after a sudden reboot, which is the ambiguity this removes.
         return fsyncParent(File(JOURNAL_PATH))
     }
+
+    /**
+     * Record one re-arm attempt, durably. Returns null on success.
+     *
+     * The caller writes PENDING before calling arm() and the outcome after, and
+     * refuses the re-arm when the first write fails - a privileged step taken
+     * without its pre-record is a step nobody could have diagnosed, which is
+     * the same rule [trace] states and the reason its failure is returned.
+     */
+    fun writeRearm(bootId: String, action: String, delivery: String,
+                   outcome: String, elapsedMs: Long,
+                   detail: String): String? = synchronized(lock) {
+        if (bootId.isEmpty()) return "boot_id unavailable"
+        if (elapsedMs < 0) return "monotonic_clock_unavailable"
+        val body = EarlyRootPolicy.formatRearmAttempt(
+            bootId, action, delivery, outcome, elapsedMs, detail)
+        // The vocabulary is closed, as it is for a trace step: a record this
+        // build cannot read back would leave the writer believing it had one.
+        if (EarlyRootPolicy.parseRearmAttempt(body) == null) {
+            return "unaccountable re-arm record (outcome='$outcome')"
+        }
+        atomicWrite(REARM_PATH, body)
+    }
+
+    fun readRearm(): String? = read(REARM_PATH)
 
     fun journalPhase(bootId: String, phase: String, attempts: Int,
                      nativeStarted: Boolean): String? = synchronized(lock) {

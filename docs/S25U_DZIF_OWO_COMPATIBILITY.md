@@ -1175,3 +1175,104 @@ Loop mode has never run on the device. The projection is that the helper's
 827-2 140 ms becomes about 1 650 pipe round trips, but the measured quantity is
 `HL on=` and `WC h_us=`, and until a boot reports them this is arithmetic.
 Requalification covers all three stages: `patch_ko`, `patch_libc`, `patch_cxx`.
+
+## 2026-12-23 — boot `d0c8fe93`: the whole chain inside the boot animation
+
+`ci.101`, armed at thermal status 0 / headroom 0.55, one native attempt,
+`phase=COMPLETE`, SELinux Enforcing.
+
+**The historical acceptance criterion is met.** Every step carries
+`bootanim_exit=0`: the animation was still on the screen when the soft reboot
+was dispatched, and the owner reports seeing no lock screen.
+
+```
+EARLY_ROOT_JOB_ENTERED         15659   bootanim_exit=0
+EARLY_ROOT_BEFORE_NATIVE       15937   (+278)
+EARLY_ROOT_NATIVE_RETURNED     16331   (+394)
+EARLY_ROOT_POST_ROOT_COMPLETE  16844   (+513)
+EARLY_ROOT_SELINUX_ENFORCING   16845   bootanim_exit=0
+EARLY_ROOT_CHAIN_SOFT_REBOOT   16847   bootanim_exit=0
+```
+
+Chain: **1 188 ms**. No `_KP`, no `rollback_staged_install`, no
+`bootchecker_timeout`. The framework restarted under the same `boot_id`,
+`LOCKED_BOOT` at 27 555 ms, `BOOT_COMPLETED` at 45 693 ms, collected at 111 s of
+uptime.
+
+### Loop mode, measured
+
+```
+HL on=1
+WC n=1648_h=1   WC h_us=98623     ->  60 us per round trip
+native_ms=394
+wait_ms=481  waited_on=stale_boot_id@0
+TRIG ok i=0  t_ms=60
+```
+
+| | best before | now |
+|---|---|---|
+| helper, 1 648 writes | 827 ms | **99 ms** |
+| us per write | 502 | **60** |
+| `native_ms` | 736 | **394** |
+| chain | 2 465 ms | **1 188 ms** |
+
+8.4x against the best cool exec figure, 21x against the hot one. What remains:
+post-root 513 ms (43%), dispatch-to-native 278 ms (23%), gates ~235 ms, helper
+99 ms, trigger 60 ms.
+
+### What this run does NOT establish
+
+- **It does not explain the non-dispatch of the preceding attempt.** This boot
+  armed and fired; it reproduces the success, not the failure. AGENTS.md 3.6.2
+  already states the rule this is an instance of: clean runs cannot see a
+  non-deterministic defect.
+- **Part of the margin is the boot, not the code.** Dispatch landed at 15 659 ms
+  against 18 463 and 18 724 in the two preceding boots, with
+  `boot_progress_ams_ready` at 14 521 ms. The 1 188 ms chain would also have fit
+  a slower boot, but "it fits" needs a slow one and a hot one before it replaces
+  "it fitted".
+
+### The job fires twice, and the gate refuses correctly
+
+```
+EARLY_ROOT_JOB_ENTERED  24392
+EARLY_ROOT_REFUSED      EARLY_ROOT_ARM_ALREADY_CLAIMED
+```
+
+JobScheduler called the job back 7.5 s after the soft reboot, in the same
+`boot_id`. One arming authorises one run; `attempts=1`, `phase=COMPLETE`.
+
+## 2026-12-23 — the non-dispatch that had no record
+
+A boot came up with `EARLY_ROOT_UNCLAIMED_THIS_BOOT`, no journal, the standing
+record `PERSISTENT=ON`, the device cold at SKIN 37.7 °C with
+`Thermal Status: 0`, and the dispatching job **absent from
+`dumpsys jobscheduler` entirely** - which rules out the thermal restriction
+behind the three earlier total failures (`1d9d35be`, `51d8fff2`, `ba3e1c68`),
+since a restricted job appears in the dump with its reason.
+
+Two readings fitted that state exactly, and they have opposite fixes:
+
+- `arm()` refused the attempt at shutdown - `REARM_BUILD_CHANGED` being the
+  live candidate, since the build changed several times that day - and
+  therefore scheduled nothing;
+- the attempt never happened, or happened and the job did not reach
+  JobScheduler's persisted store before the device went down.
+
+**Nothing on disk could separate them.** `REARM_RESULT` went to `Log.i` alone,
+and this firmware's buffer is gone hours before a collection runs. The only
+durable field was `armed_boot_id`, which cannot say whether it was written at
+the last shutdown or an earlier one.
+
+Ruled out by reading the code rather than by guessing: **Auto Root is not an
+input to any of it.** `evaluateRearm()` weighs the persistent record,
+`versionCode`/`versionName`, the ksud digest, the fingerprint and the incident
+record, and nothing else; and the only caller of `DfrEarlyRoot.disarm()` - the
+one thing that cancels the job - is the owner disabling the standing record or
+the rollback after a refused reboot. Neither is an Auto Root path.
+
+The fix is the record, at `/data/system/dfreroot-early-root-rearm`: PENDING
+written before `arm()` is called and refusing the re-arm if it cannot be
+written, then ARMED, REFUSED (with the arm line as `detail`) or THREW after,
+plus which delivery reached the receiver. Surfaced on the status page as
+`EARLY_ROOT_LAST_REARM`. The next unarmed boot says which of the two it was.
