@@ -576,17 +576,43 @@ static int patch_file(const char *path, char *addr, size_t len, size_t foff, int
     LOGI("wrote %d bytes to %s starting at 0x%x", len, path, foff);
     //REPORTLN("\nwrote %d bytes to %s starting at 0x%x", len, path, foff);
     REPORTLN("patched %zu bytes", len);
-    /* Microseconds, because the marks are milliseconds and the per-write mean
-     * is a fraction of one. `rest` is transfer plus teardown - the part that is
-     * the exploit primitive and not our bookkeeping. */
+    /*
+     * ONE NUMBER PER LINE, and each line short enough to survive.
+     *
+     * The first version of this emitted a single rich line and lost every
+     * number to `DfrRootCoordinator.profileLabel`, which truncates each mark at
+     * 28 characters - so boot f8c1bb89 came back with
+     * `[DFR][WRITECOST]_n=208_helpe` and nothing else. The comment on that
+     * function says what the channel is for in its first sentence ("the
+     * profile's value is WHEN, not what"), sixty lines below the mark budget
+     * this project had just widened, and the payload went through it anyway.
+     *
+     * So the tag is short and every value gets its own REPORTLN, with names cut
+     * until the WIDEST value the format can render still fits - not until the
+     * values we expect fit. A %llu is twenty digits wide in the worst case, and
+     * sizing a diagnostic to the numbers it is predicted to print is how the
+     * prediction gets to decide whether the measurement survives.
+     *
+     *   WC n=N h=H   N writes measured, H is use_helper
+     *   WC t_us=     total, the whole call including teardown
+     *   WC s_us=     setup: two sockets, bind, setsockopt x2, connect, pipe,
+     *                and their teardown - the hoisting candidate
+     *   WC h_us=     clone + execl(crash_dump64) + waitpid, use_helper only
+     *   WC r_us=     the rest: vmsplice/splice, the primitive itself
+     *   WC m_ns=     mean nanoseconds per write
+     *
+     * Microseconds because the marks are milliseconds and the per-write mean is
+     * a fraction of one; nanoseconds for the mean for the same reason.
+     */
     if (cost.n > 0) {
         unsigned long long rest = cost.total_ns > cost.setup_ns + cost.helper_ns
                 ? cost.total_ns - cost.setup_ns - cost.helper_ns : 0;
-        REPORTLN("[DFR][WRITECOST] n=%u helper=%d total_us=%llu setup_us=%llu"
-                 " helper_us=%llu rest_us=%llu mean_ns=%llu",
-                 cost.n, use_helper, cost.total_ns / 1000, cost.setup_ns / 1000,
-                 cost.helper_ns / 1000, rest / 1000,
-                 cost.total_ns / cost.n);
+        REPORTLN("WC n=%u h=%d", cost.n, use_helper);
+        REPORTLN("WC t_us=%llu", cost.total_ns / 1000);
+        REPORTLN("WC s_us=%llu", cost.setup_ns / 1000);
+        REPORTLN("WC h_us=%llu", cost.helper_ns / 1000);
+        REPORTLN("WC r_us=%llu", rest / 1000);
+        REPORTLN("WC m_ns=%llu", cost.total_ns / cost.n);
     }
     // not close, hold it
     // LOGD("leaked fd %d", file_fd);

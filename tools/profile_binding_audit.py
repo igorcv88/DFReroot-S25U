@@ -3671,11 +3671,31 @@ def audit(json_mode=False):
              "answers nothing and reads as an answered question.")
 
     writecost_src = exp_src_holder[0]
-    if "[DFR][WRITECOST]" not in writecost_src:
-        fail("exp.c no longer emits [DFR][WRITECOST]; the write-cost split is "
-             "how the early-window deficit gets attributed to setup, helper or "
-             "the primitive itself. Restore it or replace it with a probe that "
-             "answers the same question.")
+    # The CALL, not the name: the block comment above these lines documents
+    # every one of them, so a presence check on the bare name passes happily
+    # with the emit deleted. Found by deleting it.
+    for field in ("WC n=%u h=%d", "WC s_us=", "WC h_us=", "WC r_us=", "WC t_us="):
+        if ('REPORTLN("%s' % field) not in writecost_src:
+            fail("exp.c no longer emits %r; the write-cost split is how the "
+                 "early-window deficit gets attributed to setup, helper or the "
+                 "primitive itself." % (field,))
+    # Boot f8c1bb89 lost every number to profileLabel's 28-character truncation
+    # because the first version put them all on one line. Each value therefore
+    # gets its own REPORTLN, and a line that could exceed the limit is the same
+    # defect returning.
+    for line in writecost_src.splitlines():
+        if 'REPORTLN("WC ' not in line:
+            continue
+        body = line.split('REPORTLN("', 1)[1].split('"', 1)[0]
+        # Widest a %llu/%u can render, plus the literal text around it.
+        widest = len(body.replace("%llu", "9" * 20).replace("%u", "9" * 10)
+                     .replace("%d", "9"))
+        if widest > 28:
+            fail("exp.c emits a WRITECOST line that can reach %d characters "
+                 "(%r). DfrRootCoordinator.profileLabel truncates each mark at "
+                 "28, which is how boot f8c1bb89 came back with the tag and no "
+                 "numbers. One value per line, short enough to arrive."
+                 % (widest, body))
     for n, line in enumerate(writecost_src.splitlines(), 1):
         if "cost->" not in line and "cost." not in line:
             continue
