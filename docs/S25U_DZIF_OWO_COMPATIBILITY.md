@@ -742,3 +742,88 @@ The restart pays a full package re-scan: `Finished scanning system apps
 - The instant the lock screen becomes visible is **unmeasured**. See
   `docs/EARLY_ROOT.md` §8 for the owner's visual reading and why the capture
   cannot time it.
+
+---
+
+## 2026-12-22 — the thermal arming gate, measured over four armings
+
+Recorded because `EarlyRootPolicy.ARMING_HEADROOM_MAX` carried, in its own
+comment, the instruction to derive its value from exactly this pairing rather
+than argue about it. The pairing exists now, and it moved the value.
+
+| boot | armed status | armed headroom | what the job did |
+|---|---|---|---|
+| `1d9d35be` | 1 | 0.8367 | fired at 822 746 ms — `EARLY_ROOT_PAST_EARLY_WINDOW` |
+| `51d8fff2` | 1 | 0.8367 | never fired; held by the scheduler |
+| `ddf044b1` | 0 | 0.563 | fired at 15 558 ms; chain `COMPLETE` |
+
+Two samples settle it because the failing dumps name the mechanism outright.
+`dumpsys jobscheduler` for job 1145459282 in `51d8fff2`:
+
+```text
+Priority: 300 [DEFAULT]          Standby bucket: EXEMPTED
+Required constraints:  TIMING_DELAY DEADLINE FLEXIBILITY
+Unsatisfied constraints:
+Run time: earliest=-3m57s788ms, latest=-3m51s093ms
+Restricted due to: thermal.
+Ready: false (job=true user=true !restricted=false ...)
+```
+
+Nothing about the job was unsatisfied and its deadline was four minutes past.
+`Ready: false` rested on one term, and `Thermal status: 2` headed the dump.
+
+This firmware publishes its own mapping — `Temperature headroom thresholds:
+[NaN, 0.8333333, 0.9, 1.0, ...]`, so LIGHT at 0.8333 and MODERATE at 0.9 — and
+SKIN throttles at `[38.0, 40.0, 42.0, ...]`. An arming at 0.8367 is three
+thousandths inside LIGHT and was well within the old 0.85 limit; the reboot
+pushed it past MODERATE. **0.85 admitted precisely the band that fails.**
+
+The gate now refuses at `THERMAL_STATUS_LIGHT` (1) and at headroom 0.8333333,
+the firmware's own boundary rather than a number chosen between the two. It is a
+tightening: both failing armings would have been refused before the reboot, the
+successful one passes with margin, and nothing new is authorised (AGENTS.md §2).
+The cost — a device sitting at LIGHT in ordinary use cannot arm until it cools —
+is the owner's decision, taken in the open on 2026-12-22.
+
+**And the cold boot was also faster**, which is a second reading from the same
+cause: `native_ms` fell from 5 670 (`42e3bebb`, armed at status 1) to 3 846
+(`ddf044b1`, armed at status 0), −1 824 ms, and post-root from 21 091 to 19 717.
+Thermal state is therefore a confound in every duration this project has
+recorded. Capture `armed_thermal_status` and `armed_thermal_headroom` beside any
+timing that gets compared.
+
+### Where the native chain's time goes, with nothing dropped
+
+The emit window widened to 160/96 earlier the same day returned
+`kept=147 reported=147` and resolved the span that 24/56 had hidden. **The
+earlier positional guess — "the vendor ELF through the `crash_dump64` helper" —
+named the right artefact for the wrong reason: the nine `VENDOR_PROV` marks all
+land at 24 ms and cost nothing.** The span is the write itself.
+
+| span | ms | bytes |
+|---|---|---|
+| gates A/B | 0 → 25 | — |
+| `patch #1` (crash_dump64, `use_helper=0`) | 25 → 253 (228) | 832 |
+| **`patching #2` (vendor file, `use_helper=1`)** | **253 → 2 665 (2 412)** | **6 592** |
+| re-gates + `patch #3`/`#4` | 2 665 → 2 774 (109) | 844 + 4 |
+| re-gates + `patch #5`/`#6` | 2 774 → 2 825 (51) | 348 + 4 |
+| `usleep(500000)` before the trigger | 2 825 → 3 326 (501) | — |
+| `usleep(500000)` + mark probes | 3 326 → 3 846 (520) | — |
+
+`patch_file` works in **four-byte units**: one `add_xfrm_sa` and one
+`do_one_write` per word. Patch #2 is 1 648 of each. The SA loop costs 86 ms
+(0.05 ms each); the write loop costs 2 326 ms — **1.41 ms per four bytes**, and
+1.10 ms for patch #1, which does the same work without the helper. Across the
+chain, 8 624 bytes is 2 156 writes at ~1.3 ms = the 2 800 ms measured.
+
+`do_one_write` contains no sleep. Per four bytes it builds and destroys two
+sockets, a bind, two `setsockopt`, a `connect` and a pipe — all invariant across
+iterations — and with `use_helper` it additionally runs
+`clone(CLONE_VFORK|CLONE_VM)` + `execl(crash_dump64)` + `waitpid`, so patch #2
+spawns 1 648 processes to write one file. A further 1 001 ms is two
+unconditional `usleep(500000)` calls in a trigger loop that has eight iterations
+and succeeded on the first.
+
+`[DFR][WRITECOST]` was added to split that 1.41 ms into setup, helper and
+transfer. It is diagnostic only and decides nothing; see `docs/EARLY_ROOT.md`
+for what each outcome would mean for the early window.

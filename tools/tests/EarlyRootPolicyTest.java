@@ -1645,19 +1645,34 @@ public class EarlyRootPolicyTest {
         check(EarlyRootPolicy.THERMAL_RESTRICTED.equals(
                         EarlyRootPolicy.evaluateArmingThermal(3, Float.NaN).code),
                 "above MODERATE refuses with the same code");
-        check(EarlyRootPolicy.evaluateArmingThermal(1, 0.5f).allow,
-                "LIGHT (1) with margin allows: at LIGHT only MIN/LOW are restricted");
+        // LIGHT (1) now REFUSES. Measured on 2026-12-22: two armings at status 1
+        // / headroom 0.8367 produced a job the scheduler held with
+        // `Restricted due to: thermal`, while one at status 0 / 0.563 ran the
+        // chain. The band between LIGHT and MODERATE is one reboot wide.
+        check(!EarlyRootPolicy.evaluateArmingThermal(1, 0.5f).allow,
+                "LIGHT (1) refuses even with headroom margin: a reboot from LIGHT "
+                        + "was measured to reach MODERATE, where the job is held");
+        check(EarlyRootPolicy.THERMAL_RESTRICTED.equals(
+                        EarlyRootPolicy.evaluateArmingThermal(1, 0.5f).code),
+                "and refuses as RESTRICTED, the status branch, not NO_MARGIN");
         check(EarlyRootPolicy.evaluateArmingThermal(0, 0.1f).allow,
                 "NONE (0) allows");
-        // The margin the owner asked for: below the blocking line, because the
-        // reboot itself heats the device.
-        check(!EarlyRootPolicy.evaluateArmingThermal(1, 0.85f).allow,
+        check(EarlyRootPolicy.evaluateArmingThermal(0, 0.56f).allow,
+                "NONE (0) at the headroom of the arming that WORKED still allows: "
+                        + "the tightening must not refuse the measured good case");
+        // The headroom branch is now this firmware's own LIGHT boundary. It is
+        // still reachable on its own, because a status of 0 with a headroom at
+        // or past the boundary is a device about to cross it.
+        check(!EarlyRootPolicy.evaluateArmingThermal(0, 0.8333333f).allow,
                 "at the headroom limit refuses: a reboot restarts every process "
                         + "and there is no margin left");
         check(EarlyRootPolicy.THERMAL_NO_MARGIN.equals(
-                        EarlyRootPolicy.evaluateArmingThermal(1, 0.9f).code),
+                        EarlyRootPolicy.evaluateArmingThermal(0, 0.9f).code),
                 "past the limit refuses for lack of margin, not as RESTRICTED");
-        check(EarlyRootPolicy.evaluateArmingThermal(1, 0.8499f).allow,
+        check(!EarlyRootPolicy.evaluateArmingThermal(0, 0.8367f).allow,
+                "the exact headroom of the two armings that FAILED is refused, "
+                        + "which is the whole point of moving the limit");
+        check(EarlyRootPolicy.evaluateArmingThermal(0, 0.8332f).allow,
                 "just under the limit still allows");
         // THE ASYMMETRY. This gate protects a reboot, not the device, so an
         // unobtainable reading must not withhold the capability - that would be
@@ -1669,12 +1684,14 @@ public class EarlyRootPolicyTest {
         check(EarlyRootPolicy.THERMAL_UNREADABLE.equals(blind.code),
                 "and says so, so nobody reads it back as a measured pass");
         // NaN must never behave like a low reading.
-        check(EarlyRootPolicy.evaluateArmingThermal(1, Float.NaN).allow,
+        check(EarlyRootPolicy.evaluateArmingThermal(0, Float.NaN).allow,
                 "a readable status with NaN headroom is judged on the status alone");
         check(!EarlyRootPolicy.evaluateArmingThermal(2, Float.NaN).allow,
                 "NaN headroom does not rescue a MODERATE status");
+        check(!EarlyRootPolicy.evaluateArmingThermal(1, Float.NaN).allow,
+                "nor a LIGHT one, now that LIGHT is the refusing level");
         check(EarlyRootPolicy.THERMAL_OK.equals(
-                        EarlyRootPolicy.evaluateArmingThermal(1, Float.NaN).code),
+                        EarlyRootPolicy.evaluateArmingThermal(0, Float.NaN).code),
                 "a status-only pass is OK, not UNREADABLE: one reading is a "
                         + "measurement");
         // The record's own formatting: a failed reading is the token, never a

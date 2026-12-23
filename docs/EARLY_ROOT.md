@@ -699,43 +699,53 @@ to verified root — so even a dispatch starting at AMS ready would finish at
 21.732 s, still after it. Closing it would take a faster native chain, not an
 earlier trigger.
 
-#### `wm_boot_animation_done` is not the visible deadline (owner, 2026-12-22)
+#### The visible deadline, MEASURED (boot `ddf044b1`, 2026-12-22)
 
-Stated here because the criterion above, and `tools/earlyroot_collect_timeline.sh`,
-both treated that marker as the deadline — the collector literally printed "the
-deadline that matters" next to it. The owner's physical observation says it is
-not:
+This section twice stated a deadline ahead of its evidence, and both statements
+are retracted here rather than edited away.
 
-> There are several sequences, not one. The Samsung name, a short one, "Samsung
-> powered by Knox", and then the Android/Google animation. `wm_boot_animation_done`
-> and the firmware's `bootcomplete` land when the **Samsung** part ends; the
-> Android sequence runs for roughly a further 3–4 s, and the lock screen is then
-> visible for only **1–2 s** before the teardown.
+**First it anchored on `wm_boot_animation_done`**, which the collector labelled
+"the deadline that matters". **Then it accepted the owner's correction** that
+the marker ends the Samsung sequence, that an Android/Google sequence runs a
+further 3-4 s, and that the lock screen is visible for only 1-2 s - and
+rewrote the arithmetic around that reading.
 
-On boot `42e3bebb` that reconciles exactly: `wm_boot_animation_done` 16.046 s,
-`bootcomplete` 16.268 s, post-root 21.091 s, teardown 21.094 s. A lock screen
-appearing at ~19–20 s leaves the 1–2 s the owner reports, and the ~4.8 s between
-`bootcomplete` and the teardown is mostly the Android sequence, not visible
-lock screen.
+A capture taken 102 s into boot `ddf044b1`, early enough that the `main` buffer
+still covered the window, settles it. Boot at 21:15:35.75:
 
-**What this changes:** the deficit against the *visible* goal is **1–2 s**, not
-the ~5 s the Samsung marker implies. That is the difference between "needs a
-structural rewrite of the native chain" and "needs about a second and a half",
-and the earlier framing in this file overstated it by anchoring on the wrong
-marker.
+| elapsed | line |
+|---|---|
+| 14 380 | AMS ready; `KeyguardServiceDelegate: onScreenTurningOn(): no keyguard service!` |
+| 15 250 | `boot_progress_ams_state: [...] finishBooting, mBootAnimationComplete is not ready` |
+| 15 940 | `SystemUIBootTiming: ... KeyguardViewMediator took to complete: 14ms`; `start keyguard appearing transition` |
+| **16 351** | **`PhoneWindowManager: mKeyguardDelegate.onDrawn.`** |
+| 16 454 | `sf_stop_bootanim: 16494`; `boot_progress_ams_state: [...] bootAnimationComplete` |
+| 19 684 | `EARLY_ROOT_RESULT=SUCCESS` |
+| 21 111 | `BootAnimation: !@BootAnimation : Bootanim service is started` |
 
-**What it does not change:** nothing here is measured. The instant the lock
-screen becomes visible has never been captured — on `42e3bebb` the `main`
-logcat buffer, where the keyguard and SystemUI lines live, began 3.5 minutes
-after the window (`radio` 19:14:07, `system` 19:14:24, `events` 19:14:47,
-`main` 19:17:15, against a teardown at 19:14:11.8). The 19/12 boot cannot
-supply it either: `tools/earlyroot_collect_pass.sh` captures neither
-`/proc/enhanced_boot_stat` nor logcat, and both are per-boot. So the 3–4 s and
-the 1–2 s are a visual reading, recorded as one, and the criterion stays
-**NOT MET** rather than being re-scored against an estimate.
+**The keyguard is drawn 103 ms BEFORE the animation stops**, which is the
+ordinary Android order - the animation is held until the first window is drawn.
+There is no sequence between the animation ending and the lock screen. The
+animation that follows, at 21 111 ms, is the **soft reboot's own**, after root.
 
-To measure it, collect within ~2 minutes of the boot and read the keyguard
-transition from the `main` buffer.
+So the visible deadline is `mKeyguardDelegate.onDrawn` at **16 351 ms**, within
+103 ms of `wm_boot_animation_done` after all, and the owner's 3-4 s gap does not
+exist. The lock-screen exposure in this boot was 19 720 - 16 351 = **3 369 ms**,
+against the 1-2 s reported visually; that discrepancy is unexplained and is left
+unexplained.
+
+**What this does to the deficit.** Not the ~5 s the first version claimed, and
+not the 1-2 s the second version claimed. Chain entry is 15 558 ms with a
+structural floor of 15 585 (readiness), so **793 ms are available and the chain
+takes 4 162 ms: a deficit of 3 366 ms**. The criterion stays NOT MET, now
+against a measured marker instead of two successive estimates.
+
+**The durable lesson is the one this file keeps relearning.** Both wrong
+deadlines were stated confidently, one from a collector's own label and one from
+a visual reading accepted without measurement, and each survived until someone
+read a log. A marker's NAME is not evidence about what a person sees, and a
+person's report of 1-2 s is not a measurement either. Collect within ~2 minutes
+of the boot and read `mKeyguardDelegate.onDrawn` from the `main` buffer.
 
 **Visual continuity and temporal ordering are different observations and are
 recorded separately.** Two logical animation exits occurred (17.489 s and

@@ -3599,6 +3599,36 @@ def audit(json_mode=False):
     #     trigger loop - so every successful run would come back truncated
     #     without the one part the measurement exists for. The rule itself is in
     #     Java and host-tested; this only pins that the Kotlin uses it.
+    # ---- the write-cost probe must stay a probe (AGENTS.md 3.6.1, 5) --------
+    #
+    # [DFR][WRITECOST] exists to split do_one_write's 1.41 ms per four bytes
+    # into setup, helper and transfer, so the owner's early-window question is
+    # decided by measurement instead of by the positional guess that the widened
+    # mark budget already refuted once. exp.c has only a host SYNTAX pass, so
+    # nothing but a static check keeps the probe from acquiring an opinion.
+    #
+    # Two properties, because either one lapsing turns a diagnostic into a gate:
+    # the report has to still be emitted, and no accumulator may appear on a
+    # line that leaves the function. A timing number that can abort a patch is
+    # a probe whose worst outcome is a half-written file.
+    writecost_src = exp_src_holder[0]
+    if "[DFR][WRITECOST]" not in writecost_src:
+        fail("exp.c no longer emits [DFR][WRITECOST]; the write-cost split is "
+             "how the early-window deficit gets attributed to setup, helper or "
+             "the primitive itself. Restore it or replace it with a probe that "
+             "answers the same question.")
+    for n, line in enumerate(writecost_src.splitlines(), 1):
+        if "cost->" not in line and "cost." not in line:
+            continue
+        if "REPORTLN" in line or "WRITECOST" in line:
+            continue
+        for verb in ("return", "goto ", "_exit", "abort"):
+            if verb in line:
+                fail("exp.c:%d lets the write-cost probe decide control flow "
+                     "(%r). It measures and nothing more; a diagnostic that can "
+                     "abort a page-cache write is worse than the thing it "
+                     "diagnoses (AGENTS.md 3.6.1)." % (n, verb))
+
     if "EarlyRootPolicy.profileWindow(" not in coord_src:
         fail("DfrRootCoordinator no longer applies the host-tested retention "
              "window; a leading cap loses the trigger loop, which is the only "

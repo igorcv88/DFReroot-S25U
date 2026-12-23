@@ -786,6 +786,15 @@ public final class EarlyRootPolicy {
     public static final int THERMAL_STATUS_MODERATE = 2;
 
     /**
+     * PowerManager.THERMAL_STATUS_LIGHT, and the level this gate now refuses at.
+     *
+     * MODERATE is where the SCHEDULER restricts the job. LIGHT is where this
+     * gate has to refuse, because the thing in between is a reboot. See
+     * {@link #ARMING_HEADROOM_MAX} for the measurement that moved it.
+     */
+    public static final int THERMAL_STATUS_LIGHT = 1;
+
+    /**
      * The headroom above which an arming is refused for lack of margin.
      *
      * The status alone is quantised, so it cannot express "close to the line".
@@ -794,17 +803,47 @@ public final class EarlyRootPolicy {
      * `Temperature headroom thresholds: [NaN, 0.8333333, 0.9, 1.0, ...]`, i.e.
      * LIGHT at 0.833 and **MODERATE at 0.9**.
      *
-     * 0.85 sits roughly mid-band inside LIGHT, leaving margin for the thing the
-     * owner pointed out: a reboot restarts every process on the device, so the
-     * temperature at the callback is higher than the temperature at arming.
+     * ## It WAS a choice. It is now a measurement, and the measurement moved it
      *
-     * IT IS A CHOICE, NOT A MEASUREMENT. Nobody has measured how much a reboot
+     * This constant was 0.85 - mid-band inside LIGHT - and this comment said so:
+     * "IT IS A CHOICE, NOT A MEASUREMENT. Nobody has measured how much a reboot
      * raises headroom on this firmware - which is exactly why the reading is
      * also written into the arm record, so the before/after pairing this
      * threshold should be derived from starts accumulating instead of being
-     * argued about.
+     * argued about."
+     *
+     * The pairing accumulated on 2026-12-22, over four armings of one build on
+     * one device:
+     *
+     * | armed status | armed headroom | what the job did |
+     * |---|---|---|
+     * | 1 | 0.8367 | fired at 822 746 ms - PAST_EARLY_WINDOW |
+     * | 1 | 0.8367 | never fired; `Restricted due to: thermal` |
+     * | 0 | 0.563  | fired at 15 558 ms, chain COMPLETE |
+     *
+     * The failing dumps are unambiguous about the mechanism, which is why two
+     * samples settle it: the job sat with `Unsatisfied constraints:` EMPTY, its
+     * deadline four minutes past, `Standby bucket: EXEMPTED`, and `Ready: false`
+     * resting on one term - `!restricted=false`, `Restricted due to: thermal`,
+     * with `Thermal status: 2` at the top of the dump. Nothing about the job was
+     * wrong; the scheduler was holding it.
+     *
+     * So an arming at 0.8367 - three thousandths above this firmware's LIGHT
+     * boundary and well inside the old 0.85 limit - was pushed past MODERATE by
+     * the reboot, exactly as the paragraph above feared, and 0.85 admitted
+     * precisely the band that fails. The limit is therefore the firmware's own
+     * LIGHT boundary rather than a number between the two, and
+     * {@link #evaluateArmingThermal} refuses at LIGHT instead of MODERATE: the
+     * distance between the reading and the restriction is one reboot, and the
+     * reboot is what this gate exists to save.
+     *
+     * The cost is real and was the owner's call, taken in the open: a device
+     * sitting at LIGHT in ordinary use cannot arm until it cools. That is the
+     * correct trade for a gate whose entire purpose is to not spend a reboot on
+     * a callback that cannot run, and it is a TIGHTENING - it refuses more and
+     * authorises nothing new (AGENTS.md 2).
      */
-    public static final float ARMING_HEADROOM_MAX = 0.85f;
+    public static final float ARMING_HEADROOM_MAX = 0.8333333f;
 
     /** A reading that could not be taken, in the arm record and in a verdict. */
     public static final int THERMAL_STATUS_UNAVAILABLE = -1;
@@ -819,22 +858,24 @@ public final class EarlyRootPolicy {
      * "not measured" and never a low reading.
      */
     public static Decision evaluateArmingThermal(int status, float headroom) {
-        if (status >= THERMAL_STATUS_MODERATE) {
+        if (status >= THERMAL_STATUS_LIGHT) {
             return new Decision(false, THERMAL_RESTRICTED,
                     "the device is at thermal status " + status
                             + "; at MODERATE (2) or above the scheduler restricts a"
-                            + " PRIORITY_DEFAULT job outright, so this arming would"
-                            + " spend a reboot on a callback that cannot run."
+                            + " PRIORITY_DEFAULT job outright, and a reboot from LIGHT"
+                            + " (1) has been measured to reach MODERATE, so this arming"
+                            + " would spend a reboot on a callback that cannot run."
                             + " Let the phone cool for a few minutes and arm again");
         }
         // NaN fails every comparison, so this is only reached by a real reading.
         if (headroom >= ARMING_HEADROOM_MAX) {
             return new Decision(false, THERMAL_NO_MARGIN,
                     "thermal headroom is " + headroom + ", at or past the "
-                            + ARMING_HEADROOM_MAX + " arming limit (this device puts"
-                            + " MODERATE at 0.9). A reboot restarts every process and"
-                            + " raises it further, so there is no margin left for the"
-                            + " early window. Let the phone cool for a few minutes");
+                            + ARMING_HEADROOM_MAX + " arming limit, which is this"
+                            + " firmware's own LIGHT boundary (it puts MODERATE at 0.9)."
+                            + " A reboot restarts every process and raises it further,"
+                            + " so there is no margin left for the early window."
+                            + " Let the phone cool for a few minutes");
         }
         if (status == THERMAL_STATUS_UNAVAILABLE && Float.isNaN(headroom)) {
             // Allowed, and said out loud. See the asymmetry note above: this
