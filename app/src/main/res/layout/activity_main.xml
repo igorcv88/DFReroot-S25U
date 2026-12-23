@@ -120,20 +120,6 @@
         android:layout_marginTop="4dp"
         android:text="@string/disarm_early_root" />
 
-    <!--
-      Asks ONE question: may this process set service.bootanim.exit? It writes
-      the property back to the value it already holds, so pressing it changes
-      nothing on the device either way, and it refuses outright unless the boot
-      is complete and the animation service is stopped. It grants nothing - see
-      DfrBootAnimProbe for why a permitted write is still not a safe operation.
-    -->
-    <Button
-        android:id="@+id/btnBootAnimProbe"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:text="@string/bootanim_probe" />
-
     <TextView
         android:id="@+id/earlyRootState"
         android:layout_width="match_parent"
