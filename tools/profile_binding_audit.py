@@ -3688,6 +3688,35 @@ def audit(json_mode=False):
         ROOT, "tools", "tests", "run_tests.sh")).read()
     exp_loop = exp_src_holder[0]
 
+    # --- the post-root timing keys are telemetry, never a decision ----------
+    #
+    # They exist because the chain's own ksud run logs nothing observable:
+    # boot 617c3718's main logcat buffer covers its whole execution window and
+    # holds zero lines from late_load::run(), while the record that run wrote
+    # carries that boot's boot_id. So the measurement has to go in the record,
+    # and the record is read by a verdict - which is exactly why a duration in
+    # it must never reach a comparison (AGENTS.md 2).
+    post_root = open(os.path.join(
+        ROOT, "app", "src", "main", "java", "com", "polygraphene", "df",
+        "reroot", "PostRootStatus.java")).read()
+    if 'Set.of("pre_closeout_ms", "enforce_ms", "total_ms")' not in post_root:
+        fail("the post-root timing contract changed. ksud writes exactly these "
+             "keys and the parser refuses an unknown one, so a rename here "
+             "makes every dispatch refuse until ksud is rebuilt to match.")
+    if "optional.addAll(TIMING_KEYS)" not in post_root:
+        fail("the timing keys are no longer optional. A record from a ksud "
+             "that predates them would then be refused, which breaks the "
+             "chain on every device that has not rebuilt - the mistake "
+             "transport_fix exists to document.")
+    for key in ("pre_closeout_ms", "enforce_ms", "total_ms"):
+        # A read that is not the key set itself is a read that could decide.
+        for shape in ('values.get("%s")' % key, 'get("%s")' % key):
+            if shape in post_root.replace(
+                    'Set.of("pre_closeout_ms", "enforce_ms", "total_ms")', ""):
+                fail("PostRootStatus reads %s. A verdict that consults a "
+                     "duration depends on how fast the device is, which is "
+                     "not a verdict (AGENTS.md 2)." % key)
+
     # --- the one-time handoff attempt is not folded into the per-write cost -
     #
     # These were one field. Loop mode made the sum unreadable: the open stayed

@@ -1334,3 +1334,120 @@ not exist when they were taken — they are superseded, not corrected.
 Chain 3 066 ms, **exposure 1 392 ms** — the worst of the loop-mode boots, with
 the trigger and the post-root wait each at their recorded maximum in the same
 run.
+
+## The post-root wait, traced to ksud — boot `617c3718` (2026-12-23)
+
+The 1 028–1 334 ms this chain spends waiting for `/data/system/dfreroot-post-root`
+had been called "ksud, closed" in this record. That was wrong twice: the record
+protocol is this project's own (HANDOFF.md Phase 4), and nothing had been read.
+
+### What the wait is, from the ksud source
+
+`dfr_complete_post_root()` in `apply-v330-staged-daemon-hotfix.py` is:
+
+```rust
+let before = dfr_verify_ksu_control()?;      // ioctl
+dfr_restore_selinux_enforcing()?;
+let after = dfr_verify_ksu_control()?;       // read-back
+dfr_publish_post_root_complete(boot_id, after)?;
+```
+
+and its call site is inserted immediately before
+`// Publish readiness only after all blocking mount stages completed`. So the
+record is published after **all blocking mount stages** and after the enforcing
+restoration. The DEFEX / Zygisk Next / LSPosed validation (Phase 3) is **not**
+in this sequence — an earlier reading of this record proposed deferring it and
+was wrong about where the time is.
+
+The patch already refuses the obvious shortcut, for the right reason:
+
+> Shortcutting to `dfr_complete_post_root()` on it would publish
+> POST_ROOT_COMPLETE for a boot whose mounts and module lifecycle never
+> happened, and the closeout cannot see that: it checks the control channel and
+> SELinux, neither of which `finish_install` touches.
+
+### AGENTS.md §3.11's open question, ANSWERED for the stage
+
+§3.11 recorded that making `DfrSoftRebootReceiver` `directBootAware` "says
+nothing about ksud re-running `on_post_data_fs` while credential-encrypted
+storage is locked". It does re-run. From this boot's logcat, pid 6379:
+
+```text
+46.411  ksud::init_event: emulating soft_reboot!
+46.430  exec /data/adb/modules/zygisksu/emulated-soft-reboot.sh
+46.454  exec /data/adb/modules/zygisk_lsposed/emulated-soft-reboot.sh
+46.796  ksud::init_event: stop
+46.993  ksud::init_event: post-fs-data
+47.075  load policy: /data/adb/modules/zygisksu/sepolicy.rule
+47.160  apply sepolicy batch partially succeeded: 20/22
+47.244  exec /data/adb/modules/zygisksu/post-fs-data.sh
+47.421  ksud::init_event: start
+47.498  exec /data/adb/modules/zygisksu/service.sh
+47.517  waiting for boot complete
+```
+
+**1 106 ms** for the whole lifecycle, against 1 334 ms for the pre-reboot wait.
+
+**The limit of that reading, which is not a formality.** No `ksud::mount` line
+appears in either run — `post-mount.d not exists, skip` is the user-script
+directory, not the mount stage. So the STAGE re-runs, proven; whether the
+overlayfs/bind mounts themselves are redone is **not observed**, and ksud does
+not log at that level.
+
+### The chain's own ksud run emits nothing observable
+
+The decisive obstacle, and it was found by looking for the opposite. This
+boot's main logcat buffer begins at 13:24:32.609 against a boot at ~13:24:26.8,
+so it covers the chain's ksud work at uptime 17–19.5 s in full — 7 091 lines sit
+in the three seconds around it. In that window:
+
+| string | occurrences |
+|---|---|
+| `late-load` | 0 |
+| `POST_ROOT` | 0 |
+| `late-load command triggered!` | 0 |
+
+And `late_load::run()` **did** run: the record it writes carries this boot's
+`boot_id`, and `dfr_complete_post_root` is called from nowhere else.
+
+So the function runs and logs nothing visible. The patch's own comment about
+keeping the bootstrap "in the private DEFEX trampoline namespace until the
+KernelSU module has been loaded", where "this pre-KSU execution context can be
+killed by Samsung policy with SIGSYS", is a candidate and **not an established
+cause**.
+
+**Consequence: an `info!` added to that path would be equally invisible.** The
+measurement must land in a file, and the record is the file ksud already writes
+atomically.
+
+### The timing contract, and why its rollout order is forced
+
+`PostRootStatus.parse` refuses an unknown key:
+
+```java
+if (!KEYS.contains(key) && !OPTIONAL_KEYS.contains(key)) {
+    return fail("unknown status key: " + key);
+}
+```
+
+A ksud that writes timing fields before the app tolerates them makes
+`evaluate()` fail, the post-root verdict fail, and **every dispatch refuse** —
+with the app that would fix it being the one refusing. So:
+
+1. **this build** — the app accepts `pre_closeout_ms`, `enforce_ms` and
+   `total_ms` as optional keys, changes no verdict on them, and is guarded
+   against ever reading one into a comparison;
+2. **then** ksud writes them.
+
+The reverse direction is already safe, which is why `transport_fix` could be
+introduced the other way round. The three keys answer the one question that
+decides whether anything further is worth doing: of the pre-reboot wait, how
+much is the mount stages (`pre_closeout_ms`) and how much is the enforcing
+restoration (`enforce_ms`).
+
+### Two observations that are not about timing
+
+- `apply sepolicy batch partially succeeded: 20/22` — two sepolicy rules failed
+  in the post-reboot re-run. Whether that is expected is unknown.
+- `zygisk_lsposed` has no `post-fs-data.sh` executed in the re-run while
+  `zygisksu` does. Possibly it ships none; not checked.

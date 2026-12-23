@@ -100,6 +100,35 @@ public final class PostRootStatusTest {
                         PostRootStatus.evaluate(null, boot, 1).reason),
                 "unreadable and absent are distinct reasons");
 
+        /*
+         * The timing keys. They must be accepted, must not be required, and
+         * must not change a single verdict - a record with them and the same
+         * record without them are the same answer. Also tested: an unknown key
+         * that merely LOOKS like one is still refused, because tolerating a
+         * prefix would make a typo in ksud silently invisible.
+         */
+        String timed = record(boot)
+                + "pre_closeout_ms=1180\nenforce_ms=142\ntotal_ms=1322\n";
+        expect(PostRootStatus.evaluate(timed, boot, 1).complete,
+                "a record carrying the timing keys passes");
+        expect(PostRootStatus.evaluate(record(boot), boot, 1).complete,
+                "a record WITHOUT them still passes - they are never required");
+        expect(PostRootStatus.evaluate(timed, boot, 1).complete
+                        == PostRootStatus.evaluate(record(boot), boot, 1).complete,
+                "the timing keys change no verdict");
+        expect(PostRootStatus.transportFixAllowed(PostRootStatus.evaluate(timed, boot, 1))
+                        == PostRootStatus.transportFixAllowed(
+                                PostRootStatus.evaluate(record(boot), boot, 1)),
+                "the timing keys change no transport-fix decision");
+        refused(timed.replace("selinux=1", "selinux=0"), boot, 1,
+                "a timed record still refuses on recorded SELinux != 1");
+        refused(record(boot) + "mount_ms=1180\n", boot, 1,
+                "a near-miss key name is still refused, so a ksud typo is loud");
+        refused(record(boot) + "total_ms=1322\ntotal_ms=1322\n", boot, 1,
+                "a duplicated timing key is refused like any other duplicate");
+        expect(PostRootStatus.TIMING_KEYS.size() == 3,
+                "the timing contract is exactly the three keys ksud will write");
+
         System.out.println("PostRootStatusTest: " + checks + "/" + checks + " passed");
     }
 }

@@ -36,7 +36,52 @@ public final class PostRootStatus {
      * thing - whether the supercall may be issued - and that question is asked
      * by transportFixAllowed(), not by this verdict.
      */
-    private static final Set<String> OPTIONAL_KEYS = Set.of("transport_fix");
+    /*
+     * The timing keys, optional for the same reason and under one extra rule.
+     *
+     * The ksud run that the chain itself makes goes through late_load::run(),
+     * and it emits NOTHING to logcat: on boot 617c3718 the main buffer covers
+     * 13:24:32.609 onward, the run happened at uptime 17-19.5 s inside that
+     * window, and `late-load`, `POST_ROOT` and that path's own
+     * "late-load command triggered!" appear zero times - while the record it
+     * wrote carries this boot's boot_id, so the function ran. Whatever
+     * suppresses it (the pre-KSU DEFEX trampoline namespace is the patch's own
+     * candidate, not an established cause), an `info!` added there would be
+     * equally invisible. So the measurement has to land in a FILE, and this
+     * record is the file ksud already writes atomically and the app already
+     * reads.
+     *
+     * What they are for: 1 028-1 334 ms of every early run is spent waiting
+     * for this record, and nothing says on what. dfr_complete_post_root() runs
+     * after all blocking mount stages, so the two candidates are those mounts
+     * and the enforcing restoration with read-back - and the answer decides
+     * whether deferring work past the soft reboot (which re-runs the module
+     * lifecycle, observed) is worth anything at all.
+     *
+     * THE ORDER IS FORCED, AND REVERSING IT BREAKS THE CHAIN. The parse below
+     * refuses an unknown key, so a ksud that writes these before this app
+     * tolerates them makes evaluate() fail, the post-root verdict fail and
+     * every dispatch refuse - with the app that would fix it being the one
+     * that refuses. The app tolerates them first; ksud writes them second. The
+     * reverse direction is already safe, which is why transport_fix could go
+     * the other way round.
+     *
+     * AND THEY ARE NEVER READ BY A DECISION. A verdict that consulted a
+     * duration would be a verdict that depends on how fast the device is
+     * (AGENTS.md 2). They exist to be printed in a collection and nothing
+     * else; profile_binding_audit.py fails if one of them reaches a
+     * comparison.
+     */
+    public static final Set<String> TIMING_KEYS =
+            Set.of("pre_closeout_ms", "enforce_ms", "total_ms");
+
+    private static final Set<String> OPTIONAL_KEYS;
+    static {
+        Set<String> optional = new java.util.HashSet<>();
+        optional.add("transport_fix");
+        optional.addAll(TIMING_KEYS);
+        OPTIONAL_KEYS = Set.copyOf(optional);
+    }
 
     private PostRootStatus() {}
 
