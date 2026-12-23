@@ -3615,6 +3615,94 @@ def audit(json_mode=False):
     # The CALL, not the name: the block comment above these lines documents
     # every one of them, so a presence check on the bare name passes happily
     # with the emit deleted. Found by deleting it.
+    # The loop helper: ONE exec per patch, serving one write per round trip.
+    #
+    # It replaces the 1 648 execs that are the chain's dominant cost and its
+    # whole variance (502 us each cool, 1 298 us hot). The descriptor handoff
+    # that would have been cheaper is REFUSED on the target firmware, twice
+    # over, so this route exists because an inherited pipe is not.
+    #
+    # Every property below has a failure mode that is silent page corruption or
+    # a helper left holding the vendor file open, so each is checked rather
+    # than trusted.
+    helper_src = open(os.path.join(
+        ROOT, "app", "src", "main", "jni", "splicehelper.c")).read()
+    run_tests_src = open(os.path.join(
+        ROOT, "tools", "tests", "run_tests.sh")).read()
+    exp_loop = exp_src_holder[0]
+
+    if 'execl(kCrashDump, "crashdump64", "loop"' not in exp_loop:
+        fail("the loop-mode exec is gone; patch_file would be back to one "
+             "clone+execl+waitpid per four bytes.")
+    if '"HL on=1"' not in exp_loop or '"HL on=0"' not in exp_loop:
+        fail("the HL marker no longer says whether the loop served the writes. "
+             "`WC h=` says the exec path was NEEDED, which is a different fact "
+             "(AGENTS.md 3.7).")
+
+    # The acknowledgement is what waitpid used to provide. Without it the parent
+    # drains a pipe holding 24 bytes plus however far the kernel got.
+    if "if (ack != 'S') {" not in exp_loop:
+        fail("helper_loop_write no longer requires an explicit 'S'. Anything "
+             "weaker lets the parent splice out a partially filled pipe.")
+    if "char ack = (s == 16) ? 'S' : 'E';" not in helper_src:
+        fail("the helper no longer answers 'S' only for exactly 16 bytes; a "
+             "short splice would be reported as a completed write.")
+
+    # The helper must die with its parent, and that depends on four closes.
+    #
+    # Scoped to the CHILD block and to the PARENT block separately, because a
+    # first version of this looked the closes up anywhere in the function and
+    # passed with the child's close deleted: the same text appears in the two
+    # error paths, so three of four occurrences satisfied it. Found by deleting
+    # the one that matters.
+    loop_fn = exp_loop.split("static int helper_loop_start", 1)[-1].split(
+        "static int helper_loop_write", 1)[0]
+    parts = loop_fn.split("} else if (pid == 0) {", 1)
+    if len(parts) != 2:
+        fail("helper_loop_start no longer forks a child the way the audit can "
+             "locate; the close discipline below cannot be checked.")
+    child, parent = parts[1].split("execl(", 1)
+    for closed, where, why in (
+        ("close(ctrl[1]);", child, "a writer left open in the helper's own "
+            "table would keep its read from ever seeing EOF, so the helper "
+            "would outlive the patch holding the vendor file open"),
+        ("close(ack[0]);", child, "the helper must not hold a reader on its "
+            "own acknowledgement pipe"),
+        ("close(ctrl[0]);", parent, "the parent must drop the helper's "
+            "control end"),
+        ("close(ack[1]);", parent, "while the parent holds a writer on the "
+            "acknowledgement pipe, a dead helper leaves the parent's read "
+            "blocked instead of returning EOF, and a bounded failure is the "
+            "whole point of reading it"),
+    ):
+        if closed not in where:
+            fail("helper_loop_start no longer performs %s on the %s side: %s."
+                 % (closed, "child" if where is child else "parent", why))
+    if "close(hl->ctrl_w);" not in exp_loop:
+        fail("helper_loop_close no longer closes ctrl_w, which is the only "
+             "thing that ends the helper.")
+
+    # read_exact exists and loops. A single read would desync the stream.
+    if "static long read_exact(" not in helper_src:
+        fail("read_exact is gone from the helper; a short read on the control "
+             "pipe would be acted on as a whole offset.")
+    rx = helper_src.split("static long read_exact(", 1)[1].split("\n}", 1)[0]
+    if "while (got < n)" not in rx or "got +=" not in rx:
+        fail("read_exact no longer accumulates across short reads. A pipe read "
+             "may return short, and acting on half an offset writes the wrong "
+             "word into the page cache while still reporting 16 bytes.")
+
+    # A live loop must dominate the exec path: in that state file_fd is -1.
+    inner = exp_loop.split("static int do_one_write_inner", 1)[1]
+    if inner.find("if (hl) {") < 0 or inner.find("if (hl) {") > inner.find(
+            "} else if (use_helper) {"):
+        fail("do_one_write_inner no longer checks hl before use_helper. With a "
+             "loop running, file_fd is -1 and the other branches would splice "
+             "from a closed descriptor.")
+
+    if "test_helper_loop.c" not in run_tests_src:
+        fail("tools/tests/run_tests.sh no longer runs the loop protocol test.")
+
     # The post-root wait reports WHAT it waited for, not only how long.
     #
     # Kotlin cannot be compiled here (AGENTS.md 5), so the shape is guarded
@@ -3677,9 +3765,11 @@ def audit(json_mode=False):
         fail("patch_file no longer keeps its own loop_helper; the write loop must "
              "not reinterpret the caller's use_helper, or the fallback stops "
              "being byte-for-byte the proven path.")
-    if "do_one_write(&ch, file_fd, off, spi, loop_helper, &cost)" not in writecost_src:
-        fail("the write loop no longer passes loop_helper; passing use_helper "
-             "there would exec per four bytes even after the descriptor arrived.")
+    if "do_one_write(&ch, hlp, file_fd, off, spi, loop_helper, &cost)" not in writecost_src:
+        fail("the write loop no longer passes hlp and loop_helper together. "
+             "Passing use_helper there would exec per four bytes even after the "
+             "descriptor arrived, and dropping hlp would exec even with the "
+             "loop helper running.")
     helper_fn = writecost_src.split("static int helper_open_target(", 1)
     if len(helper_fn) != 2:
         fail("exp.c no longer defines helper_open_target.")

@@ -1083,3 +1083,95 @@ With the helper route refused, the two items that remain are the helper's
 1 155-1 893 ms and the post-root wait's 398-1 235 ms, and only the second is
 still open to investigation. No code change is warranted on either until
 `waited_on` comes back from a boot.
+
+## 2026-12-23 — boot `5ed57e98`: the post-root wait is ksud's, and the loop helper
+
+`ci.100`, armed at thermal status 0 / headroom 0.75, one native attempt,
+`phase=COMPLETE`, SELinux Enforcing, soft reboot chained.
+
+### What the post-root wait was waiting for
+
+```
+wait_ms=882   waited_on=stale_boot_id@1
+```
+
+One reason, seen at 1 ms, unchanged for 882 ms. The record on disk was readable
+the whole time and carried the PREVIOUS boot's `boot_id`. So it is not a
+sequence of steps: it is a single wait for ksud to overwrite that record with
+this boot's.
+
+That is ksud's own startup latency between the native return and the record
+write - module load, daemon start, write. **Nothing of ours is inside it**, and
+shortening it means changing the pinned daemon, which changes the pinned digest,
+suspends the standing arm record (AGENTS.md 3.11) and invalidates the
+qualification. It is an artefact change, not a code change, and this route is
+therefore closed. The 398 / 986 / 1 235 / 882 ms spread across four boots is
+ksud doing the same work at different speeds.
+
+The 25 ms sampling contributes at most 25 ms of it, so detection is not the cost
+and polling faster buys nothing.
+
+### The helper is the variance, not just the mean
+
+| boot | us per exec | helper total |
+|---|---|---|
+| `d401cfd1` (cool) | 502 | 827 ms |
+| `9fad602e` | 700 | 1 155 ms |
+| `5ed57e98` | 1 298 | 2 140 ms |
+
+`native_ms=2644`, of which the helper is **81%**. Visible exposure
+23 021 − 20 330 = **2 691 ms**, against 1 277 ms in the cool boot, with the
+chain unchanged between them. The variance of this one item is larger than every
+reduction made so far put together: while 1 648 execs are in the path, the
+exposure is a function of temperature rather than of the code.
+
+`HF rm=0 st=256 cl=0` again, byte for byte the previous boot's reading. The
+descriptor handoff is refused reproducibly.
+
+`TRIG ok i=0 t_ms=60` - first trigger, the backoff's best case, and it did not
+help.
+
+### Loop mode
+
+An inherited pipe is NOT refused - splice mode has always used one - so the
+helper is now invoked once per patch and serves one write per round trip: it
+reads an 8-byte offset on fd 0, splices 16 bytes to fd 1, answers one byte on
+fd 2. 1 648 execs become 1.
+
+**The acknowledgement is what `waitpid(2)` used to provide.** The parent must
+not splice its 40 bytes out until the helper's 16 are in the pipe, and in exec
+mode the child's exit WAS that ordering. A loop has no exit per write, so the
+ordering is carried explicitly. Without it the parent would drain 24 bytes plus
+however far the kernel had got, write that into the page cache, and report a
+success - the silent corruption this file is arranged to prevent.
+
+**It is a third fallback layer, not a replacement.** The descriptor handoff is
+still tried first, loop mode second, the per-write exec third, and every failure
+is a fall-back rather than a refusal, for the reason `helper_open_target` was
+already written that way: the bytes written are identical on all three paths, so
+this decides a cost and never a permission (AGENTS.md 2). `HL on=1` or `HL on=0`
+says which ran, as a line of its own rather than a reinterpretation of `WC h=`,
+because "the loop served the writes" and "the exec path was needed" are
+different facts (3.7).
+
+**Tested against the shipped source.** `tools/tests/test_helper_loop.c` compiles
+`splicehelper.c` itself for the host with only its three syscall wrappers
+swapped, so `read_exact()` and `loop_and_exit()` are the same code that runs on
+the device. 29 checks: a control message split into three pieces is reassembled,
+a clean EOF reads as 0 and ends the loop, an EOF mid-message is distinguishable
+from both, three offsets served out of ascending order produce their own bytes
+in their own order, a message split 5+3 produces no acknowledgement until it is
+whole, a short splice answers `'E'` and exits 1 without serving another write,
+and a truncated control message exits 1 having written nothing.
+
+A short read on the control pipe that is not reassembled would desynchronise the
+offset stream and make every splice afterwards write the WRONG WORD into the
+page cache while still reporting 16 bytes moved. That is why `read_exact` loops
+over something a pipe will almost never do.
+
+### What this run does NOT establish
+
+Loop mode has never run on the device. The projection is that the helper's
+827-2 140 ms becomes about 1 650 pipe round trips, but the measured quantity is
+`HL on=` and `WC h_us=`, and until a boot reports them this is arithmetic.
+Requalification covers all three stages: `patch_ko`, `patch_libc`, `patch_cxx`.

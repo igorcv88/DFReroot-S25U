@@ -24,6 +24,7 @@ typedef long off64_t;
 #define SPLICE_F_MOVE 1
 
 #define __NR_openat     56
+#define __NR_read       63
 #define __NR_write      64
 #define __NR_splice     76
 #define __NR_sendmsg    211

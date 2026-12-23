@@ -424,7 +424,171 @@ fail:
     return -1;
 }
 
-static int do_one_write_inner(const struct WriteChannel *ch, int file_fd,
+/*
+ * A helper kept alive for the whole patch, served one write per round trip.
+ *
+ * WHY THIS EXISTS. The vendor file cannot be opened from this domain
+ * (AGENTS.md 3.3), so its words go through crash_dump64. That cost one
+ * clone+execl+waitpid per FOUR BYTES - 1 648 of them for the vendor patch, and
+ * it is the chain's dominant cost and, worse, its whole variance: 502 us per
+ * exec on a cool device (827 ms), 700 us (1 155 ms) and 1 298 us hot
+ * (2 140 ms, 81% of native_ms). No reduction elsewhere stabilises that while
+ * the execs are in the path.
+ *
+ * WHY NOT THE DESCRIPTOR HANDOFF. helper_open_target() asks for the descriptor
+ * itself, which would be cheaper still, and the target firmware REFUSES it:
+ * boots 9fad602e and 5ed57e98 both read `HF rm=0 st=256 cl=0`. An inherited
+ * pipe is not refused - splice mode has always used one - so this route needs
+ * no unix socket at all.
+ *
+ * THE ORDERING THE EXEC USED TO PROVIDE. waitpid(2) was what guaranteed the
+ * helper's 16 bytes were in the pipe before the parent spliced 40 out of it. A
+ * loop has no exit per write, so the helper answers one byte per write and the
+ * parent blocks on it. Nothing may drain the pipe without that byte: the
+ * alternative is a drain of 24 bytes plus however far the kernel had got,
+ * written into the page cache, reported as a success. That is the one failure
+ * this whole file is arranged to prevent (AGENTS.md 2, 3.4).
+ *
+ * LIFECYCLE. The helper exits when the parent closes ctrl_w, which it reads as
+ * EOF - so a parent that dies does not leave a process blocked on a read
+ * holding the vendor file open. For that to hold, the parent's own copies of
+ * the helper's ends must be closed before the loop begins, and the child's
+ * copies of the parent's ends before the exec.
+ */
+struct HelperLoop {
+    int pid;
+    int ctrl_w;  /* the parent writes an 8-byte offset here */
+    int ack_r;   /* and blocks for the helper's one-byte answer */
+};
+
+static void helper_loop_close(struct HelperLoop *hl) {
+    /* ctrl_w first and always: it is what ends the helper. Closing ack_r first
+     * would leave it blocked writing an answer nobody will read. */
+    if (hl->ctrl_w >= 0) {
+        close(hl->ctrl_w);
+        hl->ctrl_w = -1;
+    }
+    if (hl->ack_r >= 0) {
+        close(hl->ack_r);
+        hl->ack_r = -1;
+    }
+    if (hl->pid > 0) {
+        int status = 0;
+        TEMP_FAILURE_RETRY(waitpid(hl->pid, &status, 0));
+        hl->pid = -1;
+    }
+}
+
+/*
+ * Returns 0 with hl populated, or -1 to mean "use the per-write exec".
+ *
+ * Every failure is that and never a refusal, for helper_open_target()'s
+ * reason: the fallback is the proven path, the bytes written are identical
+ * either way, and this decides a cost rather than a permission (AGENTS.md 2).
+ */
+static int helper_loop_start(const struct WriteChannel *ch,
+                             struct HelperLoop *hl) {
+    hl->pid = -1;
+    hl->ctrl_w = hl->ack_r = -1;
+
+    int ctrl[2] = {-1, -1};
+    int ack[2] = {-1, -1};
+    if (pipe(ctrl) < 0) {
+        PLOGE("pipe for loop mode (ctrl)");
+        return -1;
+    }
+    if (pipe(ack) < 0) {
+        PLOGE("pipe for loop mode (ack)");
+        close(ctrl[0]);
+        close(ctrl[1]);
+        return -1;
+    }
+
+    int pid = syscall(__NR_clone, SIGCHLD | CLONE_VFORK | CLONE_VM, 0, 0, 0, 0);
+    if (pid < 0) {
+        PLOGE("clone for loop mode");
+        close(ctrl[0]); close(ctrl[1]);
+        close(ack[0]); close(ack[1]);
+        return -1;
+    } else if (pid == 0) {
+        /*
+         * CLONE_VM shares memory, not the descriptor table, so every close
+         * here is the child's own and the parent keeps its ends. CLONE_VFORK
+         * suspends the parent until the exec, which is what makes using its
+         * stack safe - the same pattern the per-write path has always used.
+         *
+         * The parent's ends go FIRST. A copy of ctrl[1] left open in this
+         * table would be a writer on the control pipe, so the helper's read
+         * would never see EOF and it would outlive the patch holding the
+         * vendor file open.
+         */
+        close(ctrl[1]);
+        close(ack[0]);
+        /*
+         * Each source is moved clear of 0..2 before anything is duped down.
+         * A source that already sat in the target range would be clobbered by
+         * an earlier dup2 - unlikely here, since pipe(2) returns the lowest
+         * free descriptor and 0..2 are taken in this process, but an ordering
+         * bug in this spot writes to the wrong descriptor rather than failing.
+         */
+        int c0 = fcntl(ctrl[0], F_DUPFD, 10);
+        int c1 = fcntl(ch->pfd[1], F_DUPFD, 10);
+        int c2 = fcntl(ack[1], F_DUPFD, 10);
+        if (c0 < 0 || c1 < 0 || c2 < 0) {
+            _exit(1);
+        }
+        if (dup2(c0, 0) < 0 || dup2(c1, 1) < 0 || dup2(c2, 2) < 0) {
+            _exit(1);
+        }
+        execl(kCrashDump, "crashdump64", "loop", target_lib_path, NULL);
+        /* A return from execl in a CLONE_VM child must not fall through into
+         * the parent's code, which is why this is _exit and not a return. */
+        _exit(1);
+    }
+
+    /*
+     * The parent's copies of the HELPER's ends, closed now. ack[1] especially:
+     * while the parent holds a writer on the acknowledgement pipe, a dead
+     * helper leaves the parent's read blocked instead of returning EOF, and a
+     * bounded failure is the entire point of reading it.
+     */
+    close(ctrl[0]);
+    close(ack[1]);
+    hl->pid = pid;
+    hl->ctrl_w = ctrl[1];
+    hl->ack_r = ack[0];
+    return 0;
+}
+
+/*
+ * One round trip: hand the offset over and wait to be told the 16 bytes landed.
+ *
+ * Returns 0 only on an explicit 'S'. A short write, a short read, an EOF (the
+ * helper died) or any other answer returns -1, and patch_file() turns that into
+ * an abort before the pipe is drained.
+ */
+static int helper_loop_write(const struct HelperLoop *hl, off_t offset) {
+    off64_t off = (off64_t) offset;
+    ssize_t w = TEMP_FAILURE_RETRY(write(hl->ctrl_w, &off, sizeof(off)));
+    if (w != (ssize_t) sizeof(off)) {
+        PLOGE("loop mode: ctrl write %zd", w);
+        return -1;
+    }
+    char ack = 0;
+    ssize_t r = TEMP_FAILURE_RETRY(read(hl->ack_r, &ack, 1));
+    if (r != 1) {
+        LOGE("loop mode: no acknowledgement (read=%zd)", r);
+        return -1;
+    }
+    if (ack != 'S') {
+        LOGE("loop mode: helper reported 0x%02x, not success", (unsigned) ack);
+        return -1;
+    }
+    return 0;
+}
+
+static int do_one_write_inner(const struct WriteChannel *ch,
+                              const struct HelperLoop *hl, int file_fd,
                               off_t offset, uint32_t spi, int use_helper,
                               struct WriteCost *cost) {
     int ret = -1;
@@ -441,7 +605,25 @@ static int do_one_write_inner(const struct WriteChannel *ch, int file_fd,
     }
     off_t off = offset;
     ssize_t s;
-    if (use_helper) {
+    /*
+     * A live loop helper DOMINATES use_helper. It is only ever non-NULL when
+     * the caller asked for the helper and the loop started, and in that state
+     * file_fd is -1 - so letting the exec branch or the direct splice run here
+     * would splice from a closed descriptor. use_helper is left untouched
+     * rather than cleared, so that if this ever runs with hl == NULL the
+     * proven exec path is still what happens.
+     */
+    if (hl) {
+        const unsigned long long t_helper = cost ? dfr_now_ns() : 0;
+        if (helper_loop_write(hl, off) < 0) {
+            LOGE("loop helper failed at off=0x%lx", (long) off);
+            goto out;
+        }
+        s = 16;
+        /* Counted in the same accumulator as the execs it replaces, so WC
+         * h_us stays comparable with the boots that paid 1 648 of them. */
+        if (cost) dfr_add_span(&cost->helper_ns, t_helper, dfr_now_ns());
+    } else if (use_helper) {
         s = -1;
 #if DEBUG_SPLICE_HELPER
         int logpipe[2] = {-1,-1};
@@ -560,10 +742,11 @@ out:
  * fifth label would silently stop counting, which is the measurement-shaped
  * version of a gate enforced in one entry point (AGENTS.md 3.2).
  */
-static int do_one_write(const struct WriteChannel *ch, int file_fd, off_t offset,
+static int do_one_write(const struct WriteChannel *ch,
+                        const struct HelperLoop *hl, int file_fd, off_t offset,
                         uint32_t spi, int use_helper, struct WriteCost *cost) {
     const unsigned long long t0 = cost ? dfr_now_ns() : 0;
-    int ret = do_one_write_inner(ch, file_fd, offset, spi, use_helper, cost);
+    int ret = do_one_write_inner(ch, hl, file_fd, offset, spi, use_helper, cost);
     if (cost && ret == 0) {
         dfr_add_span(&cost->total_ns, t0, dfr_now_ns());
         cost->n++;
@@ -728,15 +911,38 @@ static int patch_file(const char *path, char *addr, size_t len, size_t foff, int
         return -1;
     }
     dfr_add_span(&cost.setup_ns, t_chan, dfr_now_ns());
+    /*
+     * AFTER channel_open, because the helper is handed ch->pfd[1]; and only
+     * when the exec would otherwise run, so a patch that opened the file
+     * directly is untouched.
+     *
+     * `HL on=` is its own line rather than a reinterpretation of `WC h=`: h
+     * says the exec path was NEEDED and on says whether the loop served it, and
+     * a reader of a future boot must be able to tell "the loop ran" from "the
+     * loop never started and 1 648 execs did the work" (AGENTS.md 3.7).
+     */
+    struct HelperLoop hl = {-1, -1, -1};
+    const struct HelperLoop *hlp = NULL;
+    if (loop_helper) {
+        const unsigned long long t_loop = dfr_now_ns();
+        if (helper_loop_start(&ch, &hl) == 0) {
+            hlp = &hl;
+            REPORTLN("HL on=1");
+        } else {
+            REPORTLN("HL on=0");
+        }
+        dfr_add_span(&cost.setup_ns, t_loop, dfr_now_ns());
+    }
     for (int i = 0; i < len / 4; i++) {
         uint32_t spi = beginspi + i;
         off_t off = foff + i * 4;
-        if (do_one_write(&ch, file_fd, off, spi, loop_helper, &cost) < 0) {
+        if (do_one_write(&ch, hlp, file_fd, off, spi, loop_helper, &cost) < 0) {
             LOGW("do_one_write #%d at off=0x%lx failed", i, (long) off);
             /* The channel goes with the failure: its pipe may hold a partial
              * drain, and nothing may write on it again (struct WriteChannel). */
+            helper_loop_close(&hl);
             channel_close(&ch);
-            close(file_fd);
+            if (file_fd >= 0) close(file_fd);
             return -1;
         }
         //LOGD("do_one_write #%d at off=0x%lx", i, (long) off);
@@ -786,10 +992,13 @@ static int patch_file(const char *path, char *addr, size_t len, size_t foff, int
         REPORTLN("WC r_us=%llu", rest / 1000);
         REPORTLN("WC m_ns=%llu", cost.total_ns / cost.n);
     }
+    /* The helper goes before the channel: closing ctrl_w is what ends it, and
+     * it must be reaped while its pipes still exist. */
+    helper_loop_close(&hl);
     channel_close(&ch);
     // not close, hold it
     // LOGD("leaked fd %d", file_fd);
-    close(file_fd);
+    if (file_fd >= 0) close(file_fd);
     return 0;
 }
 

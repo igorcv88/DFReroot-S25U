@@ -78,3 +78,11 @@ sh tools/tests/splice_syntax_check.sh
 cc -I app/src/main/jni -o "${TMPDIR:-/tmp}/dfr_scm_test.$$" tools/tests/test_dfr_scm.c
 "${TMPDIR:-/tmp}/dfr_scm_test.$$"
 rm -f "${TMPDIR:-/tmp}/dfr_scm_test.$$"
+# The loop helper's control protocol, run against the SHIPPED splicehelper.c
+# with only its three syscall wrappers swapped. A short read on the control
+# pipe that is not reassembled desynchronises the offset stream, and every
+# splice afterwards writes the WRONG WORD into the page cache while still
+# reporting 16 bytes moved. The syntax pass cannot see that.
+cc -O1 -Wall -Werror -o "${TMPDIR:-/tmp}/dfr_loop_test.$$" tools/tests/test_helper_loop.c
+"${TMPDIR:-/tmp}/dfr_loop_test.$$"
+rm -f "${TMPDIR:-/tmp}/dfr_loop_test.$$"
