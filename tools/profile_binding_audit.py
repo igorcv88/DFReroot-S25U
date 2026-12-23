@@ -3615,6 +3615,47 @@ def audit(json_mode=False):
     # The CALL, not the name: the block comment above these lines documents
     # every one of them, so a presence check on the bare name passes happily
     # with the emit deleted. Found by deleting it.
+    # The post-root wait reports WHAT it waited for, not only how long.
+    #
+    # Kotlin cannot be compiled here (AGENTS.md 5), so the shape is guarded
+    # statically. It is one edit from silently reverting to a bare duration:
+    # 398 ms, 986 ms and 1 235 ms were measured across three boots with nothing
+    # able to say what the time went to, because the reasons went to host.log
+    # alone and that boot's logcat had rotated by collection.
+    coord = dfr_source("DfrRootCoordinator.kt")
+    svc = dfr_source("DfrEarlyRootService.kt")
+    if "): PostRootWait {" not in coord:
+        fail("awaitPostRootComplete no longer returns PostRootWait; a bare "
+             "Boolean cannot carry what the wait was spent on.")
+    for field in ("val postRootWaitMs: Long", "val postRootWaitProfile: String"):
+        if field not in coord:
+            fail("DfrRootCoordinator.Result no longer declares %r." % (field,))
+    if "waited_on=${result.postRootWaitProfile}" not in svc:
+        fail("STEP_POST_ROOT_COMPLETE no longer traces waited_on. The profile "
+             "exists only to reach a durable record; computing it and dropping "
+             "it is the same as not computing it.")
+    if "wait_ms=${result.postRootWaitMs}" not in svc:
+        fail("STEP_POST_ROOT_COMPLETE no longer traces wait_ms.")
+    # A pending reason is free text from PostRootStatus and shares a record with
+    # fields separated by whitespace and '='. It must not be able to forge one.
+    strip = [ln for ln in coord.splitlines() if "lastReason.replace(Regex(" in ln]
+    if len(strip) != 1:
+        fail("the pending reason is no longer stripped before being written into "
+             "the wait profile; it is free text from PostRootStatus sharing a "
+             "record whose fields are separated by whitespace and '='.")
+    else:
+        # Matched by character rather than by the escaped regex text, because a
+        # first attempt at this guard compared against one backslash where the
+        # Kotlin correctly has two and failed on correct code.
+        cls = strip[0].split("Regex(", 1)[1]
+        for ch in (";", "=", "s", "t"):
+            if ch not in cls.split(")", 1)[0]:
+                fail("the wait profile's reason stripping no longer covers %r, "
+                     "which can forge a field boundary in the trace." % (ch,))
+        if '"_"' not in strip[0]:
+            fail("the wait profile's reason stripping no longer replaces with "
+                 "'_'; an empty replacement would join two reasons into one.")
+
     # The descriptor-passing helper: one exec per patch instead of 1 648.
     #
     # Three properties, because losing any one of them silently restores the

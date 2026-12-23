@@ -996,3 +996,90 @@ took (`TRIG ok i=`, `TRIG ok t_ms=`). Succeeding at i=1 after 180 ms says the
 second TRIGGER mattered; succeeding only past ~500 ms cumulative says the WAIT
 did. The first makes the shellcode work worth its risk; the second means it
 cannot close the gap and ~1.3 s of exposure is where this stops.
+
+## 2026-12-23 — the descriptor handoff is REFUSED on this firmware
+
+Boot `9fad602e`, `ci.99`, armed at thermal status 0 / headroom 0.6267, one
+native attempt, `phase=COMPLETE`, SELinux Enforcing, soft reboot chained.
+
+### The trigger question is answered: it was the second TRIGGER, not the wait
+
+```
+TRIG ok i=1
+TRIG ok t_ms=180
+```
+
+It succeeded at iteration 1 with 180 ms of cumulative settle. A requirement of
+~500 ms of elapsed time makes that impossible, so what the second iteration
+supplied was the second `createOrphanProcess()`, not more waiting. The same
+case cost 1 060 ms before the backoff.
+
+### And the fast path was refused, with the reading that says where
+
+```
+HF rm=0      recvmsg returned 0 - EOF, nothing sent
+HF st=256    0x100, so WEXITSTATUS == 1
+HF cl=0      no control message
+HF fd=0      fell back to the per-write exec
+```
+
+The helper exited 1. `splicehelper.c` has exactly two such exits: a failed
+`openat` and `sendmsg != 1`.
+
+- `openat` is **excluded**: the 1 648 fallback execs in this same boot each
+  performed the identical `openat` on the identical path and succeeded.
+- the control-message layout is **excluded**: `tools/tests/test_dfr_scm.c`
+  performs a real socketpair round trip over those exact bytes and passes,
+  with a negative case per way the message can be malformed.
+
+By elimination the `sendmsg` itself was refused. **The mechanism is not
+established.** The plausible one is the domain transition on `crash_dump64`'s
+exec - the child does not run as `network_stack`, and a `unix_stream_socket`
+created by `network_stack` may well refuse `sendto` from that domain, while the
+pipe the splice mode uses is allowed. That is a hypothesis; no `avc` record was
+captured, and under AGENTS.md 2 its absence would prove nothing anyway because
+the policy may `dontaudit`.
+
+What IS established: the descriptor route does not work here, the fallback cost
+one wasted exec, and the bytes written were identical. This is exactly the case
+`dfr_scm.h` says is not knowable offline, which is why it falls back rather than
+refusing.
+
+### The largest item moved, and it is not the helper any more
+
+`native_ms=1668`, the lowest measured. The whole chain, dispatch 14 395 to soft
+reboot 17 619, is 3 224 ms:
+
+| part | ms | share |
+|---|---|---|
+| **post-root wait** | **1 235** | **38.3%** |
+| helper, 1 648 execs at 700 us | 1 155 | 35.8% |
+| dispatch → native call | 316 | 9.8% |
+| gates and the rest | 281 | 8.7% |
+| trigger | 180 | 5.6% |
+| the primitive and the setup | 52 | 1.6% |
+
+The post-root wait measured 398 ms, 986 ms and 1 235 ms across three boots. At a
+25 ms sampling interval those are real latency and not this loop's
+quantisation, and it does not track boot speed: this boot reached
+`boot_progress_ams_ready` at 13 016 ms, as fast as `d401cfd1`'s 12 654 ms, and
+waited three times as long.
+
+Nothing could say what it was waiting for. The pending reason went to
+`host.log` alone, and the logcat of a boot collected two minutes later has
+rotated it out - the same defect that lost the WRITECOST numbers to truncation
+and left `HF fd=0` unable to say why. `STEP_POST_ROOT_COMPLETE` now carries
+`wait_ms` and `waited_on`, the latter being `reason@elapsed_ms` per distinct
+pending reason, so the next boot says whether 1 235 ms went to one slow step or
+to a sequence.
+
+**Visible exposure: 17 619 − 16 342 = 1 277 ms**, against a 1 947 ms budget
+between dispatch and the animation's end - the largest budget measured. The
+880 ms the backoff saved went to the post-root wait growing from 398 ms.
+
+### Where that leaves the goal
+
+With the helper route refused, the two items that remain are the helper's
+1 155-1 893 ms and the post-root wait's 398-1 235 ms, and only the second is
+still open to investigation. No code change is warranted on either until
+`waited_on` comes back from a boot.

@@ -133,6 +133,9 @@ object DfrRootCoordinator {
      * a second of pure sampling latency to every early run, and the three boots
      * that measured it landed on exact multiples of it.
      */
+    /** Distinct pending reasons kept in the wait profile before it is summarised. */
+    const val POST_ROOT_PROFILE_MAX = 8
+
     const val POST_ROOT_FAST_POLL_MS = 25L
     const val POST_ROOT_SLOW_POLL_MS = 500L
     const val POST_ROOT_FAST_WINDOW_MS = 2_000L
@@ -235,6 +238,23 @@ object DfrRootCoordinator {
         val liveSelinux: Int,
         val bootId: String,
         val reason: String,
+        /**
+         * How long the post-root wait took, and WHAT it was waiting for.
+         *
+         * Three boots measured 398 ms, 986 ms and 1 235 ms between
+         * NATIVE_RETURNED and POST_ROOT_COMPLETE, and at a 25 ms sampling
+         * interval those are real latency rather than this loop's quantisation.
+         * In the last of them it was the largest single item in the whole chain
+         * - larger than the 1 648 helper execs - and nothing could say what it
+         * was waiting for, because the reason went to `host.log` alone and the
+         * logcat of a boot collected two minutes later has rotated it out.
+         *
+         * Same defect as the WRITECOST numbers lost to truncation and the
+         * fallback that could not say why: a measurement that names only a
+         * duration sends the next change nowhere.
+         */
+        val postRootWaitMs: Long,
+        val postRootWaitProfile: String,
     )
 
     /**
@@ -406,6 +426,7 @@ object DfrRootCoordinator {
     private fun refused(reason: String, bootId: String = "") = Result(
         success = false, nativeResult = -1, postRootComplete = false,
         nativeStarted = false, liveSelinux = -1, bootId = bootId, reason = reason,
+        postRootWaitMs = -1L, postRootWaitProfile = "NOT_WAITED",
     )
 
     /**
@@ -516,6 +537,8 @@ object DfrRootCoordinator {
 
         var runResult = -1
         var postRootComplete = false
+        var postRootWaitMs = -1L
+        var postRootWaitProfile = "NOT_WAITED"
         var nativeStarted = false
         var reason = "run did not reach a verdict"
         /*
@@ -716,9 +739,12 @@ object DfrRootCoordinator {
                         host.log("[DFR][POST_ROOT] WAIT_POST_ROOT: native bootstrap complete;" +
                             " final success is still pending\n")
                         host.phase(Phase.WAIT_POST_ROOT)
-                        postRootComplete = awaitPostRootComplete(
+                        val wait = awaitPostRootComplete(
                             POST_ROOT_TIMEOUT_MS, bootId, host
                         )
+                        postRootComplete = wait.complete
+                        postRootWaitMs = wait.waitedMs
+                        postRootWaitProfile = wait.profile
                         reason = if (postRootComplete) {
                             "POST_ROOT_COMPLETE verified in boot $bootId"
                         } else {
@@ -832,6 +858,8 @@ object DfrRootCoordinator {
                     "final live SELinux state is $liveSelinux, not 1"
                 else -> reason
             },
+            postRootWaitMs = postRootWaitMs,
+            postRootWaitProfile = postRootWaitProfile,
         )
     }
 
@@ -881,10 +909,32 @@ object DfrRootCoordinator {
         }
     }
 
-    private fun awaitPostRootComplete(timeoutMs: Long, bootId: String, host: Host): Boolean {
+    /**
+     * The verdict and the shape of the wait that produced it.
+     *
+     * [profile] is `reason@elapsed_ms` per distinct reason, in order, so a
+     * reader can see whether 1 235 ms went to one slow step or to a sequence.
+     * Capped, because a reason that flaps would otherwise grow this without
+     * bound into a record that must stay readable.
+     */
+    private class PostRootWait(
+        val complete: Boolean,
+        val waitedMs: Long,
+        val profile: String,
+    )
+
+    private fun awaitPostRootComplete(timeoutMs: Long, bootId: String, host: Host): PostRootWait {
         val started = SystemClock.uptimeMillis()
         val deadline = started + timeoutMs
         var lastReason = ""
+        val seen = StringBuilder()
+        var transitions = 0
+        fun elapsed() = SystemClock.uptimeMillis() - started
+        fun profile(): String = when {
+            seen.isEmpty() -> "IMMEDIATE"
+            transitions > POST_ROOT_PROFILE_MAX -> "$seen;+${transitions - POST_ROOT_PROFILE_MAX}_more"
+            else -> seen.toString()
+        }
         while (SystemClock.uptimeMillis() < deadline) {
             val record = readPostRootRecord()
             val liveSelinux = readLiveSelinux()
@@ -899,11 +949,20 @@ object DfrRootCoordinator {
                     " uapi_version=${PostRootStatus.EXPECTED_UAPI_VERSION}" +
                     " runtime_mode=late-load selinux=1\n")
                 host.log("[DFR][POST_ROOT] ROOT_RESULT=SUCCESS\n")
-                return true
+                return PostRootWait(true, elapsed(), profile())
             }
             if (verdict.reason != lastReason) {
                 lastReason = verdict.reason
                 host.log("[DFR][POST_ROOT] pending: $lastReason\n")
+                transitions++
+                if (transitions <= POST_ROOT_PROFILE_MAX) {
+                    if (seen.isNotEmpty()) seen.append(';')
+                    /* The separators this record uses, stripped: a reason is
+                     * free text from PostRootStatus and must not be able to
+                     * forge a field boundary in the trace. */
+                    seen.append(lastReason.replace(Regex("[\\s;=\\t]+"), "_"))
+                        .append('@').append(elapsed())
+                }
             }
             try {
                 /*
@@ -934,11 +993,11 @@ object DfrRootCoordinator {
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 host.log("[DFR][POST_ROOT] FAIL wait interrupted: $lastReason\n")
-                return false
+                return PostRootWait(false, elapsed(), profile())
             }
         }
         host.log("[DFR][POST_ROOT] FAIL timeout after ${timeoutMs / 1000}s: $lastReason\n")
         host.log("[DFR][POST_ROOT] ROOT_RESULT=FAIL; hard reboot is the recovery boundary\n")
-        return false
+        return PostRootWait(false, elapsed(), profile())
     }
 }
