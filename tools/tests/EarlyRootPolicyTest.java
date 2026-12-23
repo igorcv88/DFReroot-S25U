@@ -762,6 +762,44 @@ public class EarlyRootPolicyTest {
                         && !EarlyRootPolicy.earlyLoadAuthorized(OWO_FP,
                                 "f680f959472e994110eb1281d6aa47ed3cd934ae5775f5e9e378a2e946ae69e3"),
                 "OWO does not inherit an OXM daemon or the panicked pair");
+        // Owner decision 2026-12-23: the same OWO pair rebuilt to publish the
+        // post-root timing fields (RMGLabs run 51395669856, source 3826ea63).
+        final String OWO_TIMED_KSUD =
+                "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e04937545439db";
+        check(EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_TIMED_KSUD),
+                "the timed OWO transient pair may be armed");
+        // BOTH, because the entry was added beside the previous pair rather than
+        // replacing it: withdrawing an authorization the owner gave is a
+        // decision the owner did not make, and the earlier entry is the one with
+        // a physical early-load PASS behind it (boot 099b44dd).
+        check(EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_KSUD)
+                        && EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_TIMED_KSUD),
+                "authorizing the timed pair did not withdraw the previous one");
+        // And the list still answers about ONE pair at a time. Two entries for a
+        // firmware are not a choice: the digest comes from
+        // KsudStage.pinnedKsudSha256(), which is one value per build, so the
+        // installed APK decides which entry can match and the list never selects.
+        check(!EarlyRootPolicy.earlyLoadAuthorized(DZIF_FP, OWO_TIMED_KSUD)
+                        && !EarlyRootPolicy.earlyLoadAuthorized(OWO_FP,
+                                OWO_TIMED_KSUD.substring(0, 63) + "0")
+                        && !EarlyRootPolicy.earlyLoadAuthorized(OWO_FP,
+                                OWO_TIMED_KSUD.toUpperCase(java.util.Locale.ROOT)),
+                "the timed digest is exact, case-sensitive and bound to OWO alone");
+        in = ready();
+        in.deviceFingerprint = OWO_FP;
+        in.ksudSha256 = OWO_TIMED_KSUD;
+        in.armRecord = EarlyRootPolicy.formatArm(ARMED_BOOT,
+                EarlyRootPolicy.EXPECTED_JOB_ID, NS, 15_000L, 1, CODE, NAME,
+                OWO_TIMED_KSUD, OWO_FP, 300_000L, 1759000000000L, GEN);
+        in.qualificationRecord = AutoRootPolicy.formatQualification(CODE, NAME,
+                OWO_TIMED_KSUD, OWO_FP, QUAL_BOOT, 1759000000000L, false, QUAL_BOOT);
+        check(EarlyRootPolicy.evaluate(in).allow,
+                "the timed OWO pair dispatches end to end");
+        // A record armed under one digest must not dispatch under the other.
+        in.ksudSha256 = OWO_KSUD;
+        check(!EarlyRootPolicy.evaluate(in).allow,
+                "an arm record from the timed pair refuses a dispatch carrying"
+                        + " the previous daemon");
         in = ready();
         in.deviceFingerprint = OWO_FP;
         in.ksudSha256 = OWO_KSUD;

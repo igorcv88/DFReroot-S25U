@@ -1120,7 +1120,23 @@ public final class EarlyRootPolicy {
             // exact distributed OWO transient pair. Authorization is not physical PASS.
             artefactKey(
                     "samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys",
-                    "be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591"));
+                    "be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591"),
+            // Owner decision 2026-12-23: the same OWO pair rebuilt to publish the
+            // post-root timing fields (pre_closeout_ms, enforce_ms, total_ms) from
+            // RMGLabs-Payloads run 51395669856, source 3826ea63. The ONLY difference
+            // from the entry above is that measurement: the record's semantic
+            // content, the transport_fix marker, the embedded module and the
+            // managerless contract are the same build with three telemetry lines
+            // appended, and PostRootStatus never lets a duration reach a comparison.
+            //
+            // Kept BESIDE the previous pair rather than replacing it. Withdrawing an
+            // authorization the owner gave is a decision the owner did not make, and
+            // the entry above is the one with a physical early-load PASS behind it
+            // (boot 099b44dd). This entry has none, which is what every entry in this
+            // list means: permission to ATTEMPT, never evidence of safety.
+            artefactKey(
+                    "samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys",
+                    "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e04937545439db"));
 
     private EarlyRootPolicy() {}
 
