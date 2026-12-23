@@ -201,7 +201,20 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
          * rebooted the device and left nothing behind.
          */
         if (refuseWithoutTrace(context, bootId, "PROBE_ENTER")) return
-        val probe = transport.runAsRoot("id", RootTransport.PROBE_TIMEOUT_MS)
+        /*
+         * One grant, every reading this receiver needs. The three separate
+         * invocations this replaces cost 461 ms on boot b347f619 (2026-12-23),
+         * almost all of it the per-invocation fork, supercall and grant rather
+         * than the hashing itself - see RootTransport.probeAndHashAsRoot. The
+         * candidate digests are taken here, inside the same shell that proves
+         * the grant, and consumed below; the bytes that finally run are hashed
+         * again by execPinnedDaemon from the descriptor it execs, so nothing
+         * about the binding to bytes changes (AGENTS.md 3.5.1).
+         */
+        val readings = transport.probeAndHashAsRoot(
+            CANDIDATE_PATHS, RootTransport.PROBE_TIMEOUT_MS
+        )
+        val probe = readings.outcome
         AutoRootStore.traceSoftReboot(bootId, "PROBE_RETURNED rc=${probe.rc}")
         if (probe.rc == RootTransport.RC_NO_TRANSPORT) {
             Log.e(TAG, "[DFR][SOFT_REBOOT] NO_ROOT_TRANSPORT ${probe.output}")
@@ -213,7 +226,7 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
             )
             return
         }
-        if (!probe.ran || !probe.output.contains("uid=0")) {
+        if (!probe.ran || readings.id?.contains("uid=0") != true) {
             Log.e(TAG, "[DFR][SOFT_REBOOT] NOT_ROOT rc=${probe.rc} ${probe.output}")
             RootNotifier.notifySoftReboot(
                 context, context.getString(R.string.notif_soft_reboot_refused),
@@ -226,18 +239,9 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
             return
         }
 
-        /*
-         * Preference order, but the DIGEST decides. /data/adb/ksud comes first now
-         * because that is where the chain's own staging contract puts the daemon:
-         * stage1.S calls stage_daemon_from("/data/system/dfreroot-ksud") and ksud
-         * installs it there, so after a successful run the staged path does not
-         * exist. It is still offered second in case a future change stops consuming
-         * it. Neither path is trusted on its own - /data/adb/ksud has been observed
-         * holding the root manager's own build as well as the pinned daemon.
-         */
-        for (path in arrayOf(ADB_KSUD, KsudStage.DEST)) {
+        for (path in CANDIDATE_PATHS) {
             inputs.candidates.add(
-                SoftRebootPolicy.Candidate(path, transport.sha256AsRoot(path))
+                SoftRebootPolicy.Candidate(path, readings.sha256(path))
             )
         }
 
@@ -500,6 +504,23 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
 
         /** KernelSU's own daemon path, offered as a candidate but never trusted. */
         const val ADB_KSUD = "/data/adb/ksud"
+
+        /*
+         * Preference order, but the DIGEST decides. /data/adb/ksud comes first
+         * because that is where the chain's own staging contract puts the
+         * daemon: stage1.S calls stage_daemon_from("/data/system/dfreroot-ksud")
+         * and ksud installs it there, so after a successful run the staged path
+         * does not exist. It is still offered second in case a future change
+         * stops consuming it. Neither path is trusted on its own -
+         * /data/adb/ksud has been observed holding the root manager's own build
+         * as well as the pinned daemon.
+         *
+         * Declared ONCE because two lists would be two places this order can
+         * drift: the batched reading asks for exactly these paths and the
+         * comparison below consumes exactly these paths, so a path added to one
+         * and not the other cannot happen.
+         */
+        val CANDIDATE_PATHS: List<String> = listOf(ADB_KSUD, KsudStage.DEST)
 
         /**
          * Short on purpose. A successful dispatch daemonises and then kills this

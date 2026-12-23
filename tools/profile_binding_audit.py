@@ -1017,12 +1017,28 @@ def audit(json_mode=False):
     su_jni_code = sources["dfr_su_jni.c"]
     verified_exec_code = sources["dfr_verified_exec_core.c"]
 
-    if "fun sha256AsRoot(path: String): String? {" not in transport_code \
+    # The readings are batched into ONE grant (measured: three invocations cost
+    # 461 ms on boot b347f619, almost all of it per-invocation overhead). What the
+    # batching may not change is WHERE the digest comes from: uid 1000 cannot
+    # traverse /data/adb, so a digest taken in this process is no digest at all.
+    if "fun probeAndHashAsRoot(paths: List<String>, timeoutMs: Long)" \
+            not in transport_code \
             or "sha256sum '" not in transport_code \
-            or 'val prefix = "DFR_SHA256="' not in transport_code:
-        fail("RootTransport no longer takes the candidate digest through the root "
-             "shell; the installed daemon is under /data/adb, which uid 1000 cannot "
-             "traverse")
+            or '"DFR_SHA256="' not in transport_code \
+            or '"DFR_ID="' not in transport_code:
+        fail("RootTransport no longer takes the candidate digests through the root "
+             "shell in one tagged batch; the installed daemon is under /data/adb, "
+             "which uid 1000 cannot traverse")
+    # A path the shell never answered for must read as unreadable, not vanish: an
+    # absent key would drop that candidate from the comparison instead of recording
+    # that the reader could not read it (AGENTS.md 3.7).
+    if "if (!digests.containsKey(path)) digests[path] = null" not in transport_code:
+        fail("RootTransport no longer fills an unanswered candidate as unreadable; "
+             "an absent key silently drops a candidate from the comparison")
+    # A path carrying shell metacharacters is refused, never escaped on a guess.
+    if "unquotable candidate path" not in transport_code:
+        fail("RootTransport no longer refuses a candidate path it cannot quote "
+             "safely into a privileged command")
     for signal in ('KsudStage.stageFromAssets(context)',
                    'stageLog.contains("KSUD_STAGED_VERIFY=PASS")',
                    'actual != KsudStage.pinnedKsudSha256()',
@@ -1419,11 +1435,28 @@ def audit(json_mode=False):
     if "RC_DIGEST_CHANGED" not in transport_code:
         fail("RootTransport no longer maps the bound-digest refusal to a "
              "distinct outcome")
-    if "token.length != 64" not in transport_code:
+    if "token.length == 64" not in transport_code \
+            or '"0123456789abcdefABCDEF"' not in transport_code:
         fail("RootTransport no longer validates the sha256sum output; anything that "
-             "is not exactly one 64-character digest must read as 'could not tell'")
-    if "transport.sha256AsRoot(path)" not in soft_receiver_code:
+             "is not exactly one 64-character hex digest must read as 'could not "
+             "tell', never as a digest that merely differs")
+    if "readings.sha256(path)" not in soft_receiver_code \
+            or "transport.probeAndHashAsRoot(" not in soft_receiver_code:
         fail("DfrSoftRebootReceiver no longer hashes the candidates through root")
+    # One list, used by both the batched request and the comparison. Two lists are
+    # two places the candidate set can drift, and a path asked for in one but not
+    # the other is exactly the silent gap this whole file exists to prevent.
+    if "val CANDIDATE_PATHS: List<String> = listOf(ADB_KSUD, KsudStage.DEST)" \
+            not in soft_receiver_code \
+            or soft_receiver_code.count("CANDIDATE_PATHS") < 3:
+        fail("DfrSoftRebootReceiver no longer derives the batched request and the "
+             "candidate comparison from one declared path list")
+    # "the shell ran" and "the shell ran as root" are different facts (AGENTS.md
+    # 3.7): a build that read uid=0 out of the batch's whole output would accept it
+    # from a digest line rather than from id's own answer.
+    if 'readings.id?.contains("uid=0") != true' not in soft_receiver_code:
+        fail("DfrSoftRebootReceiver no longer checks uid=0 against id's own line; "
+             "reading it from the batch output at large collapses two facts")
     if "sha256File" in soft_receiver_code:
         fail("DfrSoftRebootReceiver hashes a candidate from this process again; every "
              "candidate is unreadable to uid 1000 after a successful run")
@@ -1456,7 +1489,7 @@ def audit(json_mode=False):
     if "NO_ROOT_TRANSPORT" not in soft_receiver_code \
             or "DIGEST_CHANGED at" not in soft_receiver_code \
             or "NOT_ROOT rc=" not in soft_receiver_code \
-            or 'probe.output.contains("uid=0")' not in soft_receiver_code:
+            or 'readings.id?.contains("uid=0") != true' not in soft_receiver_code:
         fail("DfrSoftRebootReceiver collapses transport absence, daemon identity "
              "drift or a refused grant into one outcome")
     if "KernelSU Manager grant for uid" not in soft_receiver_code \
@@ -1521,7 +1554,7 @@ def audit(json_mode=False):
                  "a teardown would again leave nothing to read" % phase)
     probe_trace = soft_receiver_code.find(
         'refuseWithoutTrace(context, bootId, "PROBE_ENTER")')
-    probe_call = soft_receiver_code.find('transport.runAsRoot("id"')
+    probe_call = soft_receiver_code.find('transport.probeAndHashAsRoot(')
     if probe_trace < 0 or probe_call < 0 or probe_trace > probe_call:
         fail("the soft-reboot trace is written after the first privileged call; "
              "it exists to survive that call, so it must precede it")
@@ -5176,7 +5209,18 @@ def audit(json_mode=False):
         fail("RootTransport.libraryLoaded is no longer a function, so a caller "
              "cannot get a fresh attempt after the one that failed")
     load_fn = transport_src[transport_src.find("private fun libraryLoaded("):]
-    load_fn = load_fn[:load_fn.find("\n    private fun ", 1)] or load_fn
+    # Bound the slice at the function's OWN closing brace. It used to run to the
+    # next `private fun` at object indent, which is ~290 lines further down and
+    # swept up every class between: the Thread.sleep/while/for checks below then
+    # answered for code they do not govern, and passed only because none of it
+    # happened to loop. A guard that proves something other than what it claims is
+    # the defect this file exists to catch.
+    load_fn_end = load_fn.find("\n    }\n")
+    if load_fn_end < 0:
+        fail("RootTransport.libraryLoaded has no recognisable end; the loop and "
+             "sleep checks below would silently scan the rest of the file")
+    else:
+        load_fn = load_fn[:load_fn_end]
     if "if (libraryLoadedOnce) return true" not in load_fn:
         fail("RootTransport re-walks the loader after a SUCCESSFUL load; the "
              "success is the half that must be remembered")

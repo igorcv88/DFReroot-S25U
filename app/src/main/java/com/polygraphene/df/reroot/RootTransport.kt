@@ -124,6 +124,25 @@ object RootTransport {
         val ran: Boolean get() = rc == 0
     }
 
+    /** Tag of the line carrying `id`'s answer in a batched reading. */
+    private const val ID_PREFIX = "DFR_ID="
+
+    /** Tag of each line carrying one candidate's digest. */
+    private const val DIGEST_PREFIX = "DFR_SHA256="
+
+    /**
+     * One batched root reading: the verdict of the shell that produced it, the
+     * `id` line that says the grant worked, and one entry per path asked for.
+     */
+    class RootReadings internal constructor(
+        val outcome: Outcome,
+        val id: String?,
+        private val digests: Map<String, String?>,
+    ) {
+        /** null when this batch could not tell; never "no such key". */
+        fun sha256(path: String): String? = digests[path]
+    }
+
     class Preparation internal constructor(
         val transport: Prepared?,
         val detail: String,
@@ -188,27 +207,101 @@ object RootTransport {
          */
         fun stagedHelperPath(): String = stagedHelperPath
 
-        fun sha256AsRoot(path: String): String? {
-            val outcome = runAsRoot(
-                "sha256sum '" + path + "' 2>/dev/null | cut -d' ' -f1 | " +
-                    "sed 's/^/DFR_SHA256=/'",
-                PROBE_TIMEOUT_MS,
-            )
+        /**
+         * Every reading the precheck needs, obtained in ONE grant.
+         *
+         * Measured on boot b347f619 (2026-12-23): 461 ms passed between the
+         * transport becoming ready and SOFT_REBOOT_PRECHECK, spread over three
+         * separate `dfr-fork-grant` invocations of ~110 ms each. Hashing a
+         * 5.8 MB daemon is the minor part of that; the cost is the fork, the
+         * supercall and the grant, paid once per invocation. One shell answers
+         * all of them.
+         *
+         * What batching deliberately does NOT change: the digests still come
+         * from the proven root shell rather than from uid 1000, which cannot
+         * traverse /data/adb at all (AGENTS.md 3.5.1, "check that the reader
+         * can read"); SoftRebootPolicy still compares each one against the
+         * pinned value; and the claim is still bound to bytes by
+         * execPinnedDaemon, which hashes the very descriptor it execs. This
+         * moves WHEN a reading is taken, never whether it is required.
+         *
+         * `id` leads the script because it is the single reading that says the
+         * grant worked, and it is returned separately from the digests: "the
+         * shell ran" and "the shell ran as root" are different facts, and a
+         * caller that collapsed them would accept a transport returning 0
+         * without a grant (AGENTS.md 3.7).
+         */
+        fun probeAndHashAsRoot(paths: List<String>, timeoutMs: Long): RootReadings {
+            /*
+             * Every caller passes a compile-time constant, so a quote, a
+             * backslash or a newline here means the caller changed. Escaping a
+             * guess would place shell metacharacters inside a privileged
+             * command; refusing is the only fail-closed answer, and it refuses
+             * for every path rather than for the offending one.
+             */
+            for (path in paths) {
+                if (path.isEmpty() ||
+                    path.any { it == '\'' || it == '\n' || it == '\\' }
+                ) {
+                    Log.e(TAG, "[DFR][SOFT_REBOOT] unquotable candidate path")
+                    return RootReadings(
+                        Outcome(RC_NO_TRANSPORT, "unquotable candidate path"),
+                        null,
+                        paths.associateWith { null },
+                    )
+                }
+            }
+            val script = StringBuilder("id | sed 's/^/DFR_ID=/'\n")
+            for (path in paths) {
+                script.append("h=\$(sha256sum '").append(path)
+                    .append("' 2>/dev/null | cut -d' ' -f1)\n")
+                    .append("[ -n \"\$h\" ] || h=UNREADABLE\n")
+                    .append("echo \"DFR_SHA256=").append(path).append(" \$h\"\n")
+            }
+            val outcome = runAsRoot(script.toString(), timeoutMs)
+            val digests = HashMap<String, String?>()
+            var id: String? = null
             if (!outcome.ran) {
-                Log.i(TAG, "[DFR][SOFT_REBOOT] cannot hash $path as root: rc=${outcome.rc}")
-                return null
+                Log.i(TAG, "[DFR][SOFT_REBOOT] batched root readings failed:"
+                    + " rc=${outcome.rc}")
+            } else {
+                for (raw in outcome.output.lineSequence()) {
+                    val line = raw.trim()
+                    if (line.startsWith(ID_PREFIX)) {
+                        id = line.removePrefix(ID_PREFIX)
+                        continue
+                    }
+                    if (!line.startsWith(DIGEST_PREFIX)) continue
+                    val body = line.removePrefix(DIGEST_PREFIX)
+                    val sep = body.lastIndexOf(' ')
+                    if (sep <= 0) continue
+                    val token = body.substring(sep + 1)
+                    /*
+                     * Anything that is not exactly one 64-character hex digest
+                     * reads as "could not tell", never as a digest that merely
+                     * differs: the first makes the candidate unreadable, the
+                     * second would claim a mismatch nobody measured.
+                     */
+                    digests[body.substring(0, sep)] =
+                        if (token.length == 64 &&
+                            token.all { it in "0123456789abcdefABCDEF" }
+                        ) {
+                            token.lowercase()
+                        } else {
+                            Log.i(TAG, "[DFR][SOFT_REBOOT] unparsable sha256sum"
+                                + " output for a candidate")
+                            null
+                        }
+                }
             }
-            val prefix = "DFR_SHA256="
-            val token = outcome.output.lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.startsWith(prefix) }
-                ?.removePrefix(prefix)
-                ?: return null
-            if (token.length != 64 || !token.all { it in "0123456789abcdefABCDEF" }) {
-                Log.i(TAG, "[DFR][SOFT_REBOOT] $path: unparsable sha256sum output")
-                return null
-            }
-            return token.lowercase()
+            /*
+             * A path the batch did not answer for is unreadable, never an
+             * absent key: a key the caller fails to find would silently drop
+             * that candidate from the comparison instead of recording it as
+             * one the reader could not read (AGENTS.md 3.7).
+             */
+            for (path in paths) if (!digests.containsKey(path)) digests[path] = null
+            return RootReadings(outcome, id, digests)
         }
 
         /**

@@ -1451,3 +1451,156 @@ restoration (`enforce_ms`).
   in the post-reboot re-run. Whether that is expected is unknown.
 - `zygisk_lsposed` has no `post-fs-data.sh` executed in the re-run while
   `zygisksu` does. Possibly it ships none; not checked.
+
+---
+
+## The post-root wait, MEASURED — boot `b347f619` (ci.107, 2026-12-23)
+
+The timing instrumentation built for this question reached the device and
+answered it. `/data/system/dfreroot-postroot` carries, for
+`boot_id=b347f619-f5e9-4102-8461-8aafb20f34e1`:
+
+```
+pre_closeout_ms=874
+enforce_ms=0
+total_ms=874
+```
+
+`transport_fix=kdp-cred-1`, `selinux=1`, `ksu_version=32601`,
+`runtime_mode=late-load` all intact.
+
+### The hypothesis this refutes
+
+The SELinux enforcing restore with its read-back was named here as one of two
+candidates for a meaningful share of the 1 028–1 334 ms wait. It costs **0 ms**,
+and the ksud log says exactly why: `SELINUX_RESTORE_ATTEMPT=ALREADY_ENFORCING`.
+The whole closeout — `dfr_verify_ksu_control()` before, the restore, the verify
+after, composing and publishing the record — runs in 2 ms. Every millisecond of
+the wait is before it.
+
+### The 874 ms, decomposed
+
+First boot in which the chain's own ksud run appears in the main logcat buffer
+(collected at 48.65 s uptime). Anchored to the trace by `PHASE=STAGE_KSUD`
+16:09:52.554 ↔ elapsed 14 125, cross-checked by `WAIT_POST_ROOT` 53.075 ↔
+14 646; boot t0 = 16:09:38.429.
+
+| from → to | ms | what |
+|---|---|---|
+| 53.078 → 53.119 | 41 | KMI detection, `DFR_PERSISTENT_*=SKIPPED` (transient) |
+| 53.119 → 53.564 | **445** | `insmod kernelsu.ko` |
+| 53.564 → 53.600 | 36 | `DFR_KO_LOADED` record, init mount-namespace switch |
+| 53.600 → 53.698 | 98 | `zygisksu` sepolicy batch (`20/22`) |
+| 53.704 → 53.800 | 96 | `zygisk_lsposed` sepolicy, feature init |
+| 53.800 → 53.831 | 31 | `late-load.d`, `post-mount.d`, `service.d` scripts |
+| 53.831 → 53.952 | **121** | no log line in this span |
+| 53.952 → 53.954 | 2 | the whole closeout |
+
+Sum ≈ 876 ms, which is `pre_closeout_ms=874` plus rounding.
+
+**Half of it is the module load**, and that is the kernel's own work on a 3.6 MB
+module — nothing in userspace reduces it. **194 ms is third-party module
+sepolicy** (`zygisksu` + `zygisk_lsposed`), which this repository does not own.
+The app-side `wait_ms=899` exceeds ksud's own 874 by 25 ms, so the polling
+granularity is not a cost worth attacking either.
+
+### The block that was never measured, and is ours
+
+`EARLY_ROOT_CHAIN_SOFT_REBOOT` at elapsed 15 594 is the **dispatch**, not the
+exec. Reading it as the end of the chain understated this run by ~800 ms. The
+actual `ksud::init_event: emulating soft_reboot!` is at 54.828 → elapsed 16 399.
+
+Between ksud publishing the record (53.954) and ksud being invoked for the soft
+reboot (54.818) there are **864 ms**, all of it this app's:
+
+| from → to | ms | what |
+|---|---|---|
+| 53.954 → 54.142 | 188 | the record observed, receiver entered |
+| 54.170 → 54.296 | 126 | `RootTransport.prepare` (re-stage + local hash of 5.8 MB) |
+| 54.296 → 54.395 | 99 | `dfr-fork-grant` #1 — `runAsRoot("id")` |
+| 54.395 → 54.519 | 124 | `dfr-fork-grant` #2 — `sha256AsRoot(/data/adb/ksud)` |
+| 54.519 → 54.620 | 101 | `dfr-fork-grant` #3 — `sha256AsRoot(dfreroot-ksud)` |
+| 54.644 → 54.818 | 174 | `PRE_EXEC`/`BEFORE_EXEC` to the daemon running |
+
+The rows sum to 853 of the 864; the remainder is two sub-25 ms gaps between the
+logged boundaries, not an unaccounted step.
+
+**The attribution matters and the first one written here was wrong.** This was
+initially read as "461 ms of `su` plus SHA-256 over 5.8 MB". It is four shell
+round trips at ~110 ms each, and the hashing is the minor part: the cost is the
+fork, the supercall and the grant, paid once per invocation.
+
+So the reduction is not "hash less", it is "hash in one grant" —
+`RootTransport.probeAndHashAsRoot`, the same move already made for the native
+helper's loop mode. The digests still come from the proven root shell (uid 1000
+cannot traverse `/data/adb` at all), `SoftRebootPolicy` still compares each
+against the pinned value, and `execPinnedDaemon` still binds the claim to the
+descriptor it `exec`s. Expected recovery ≈ 2 × 110 ms; **UNMEASURED** until a
+physical run says so.
+
+### Exposure, and what the keyguard markers say
+
+First capture in which the collection was early enough to hold them.
+
+```
+AMS ready                12 367
+KeyguardVisible: surfaceCreated / NotificationShade HAS_DRAWN   14 571
+first bootanimation reads service.bootanim.exit = 1             14 766
+SAMSUNG ANIMATION ENDED  14 823
+firmware bootcomplete    15 033
+soft reboot exec         16 399
+```
+
+The keyguard surface is created and drawn **before** the animation ends, so from
+14 823 it is what the panel shows. Exposure ≈ **1 576 ms**. A drawn surface is
+not proof of what the owner saw — a fade may follow — so this is a bound, not an
+observation of the screen.
+
+The animation window here (`SAMSUNG ANIMATION ENDED` − AMS ready) was
+**2 456 ms** against the 4 433 / 4 474 / 4 474 ms reference: this boot had ~2 s
+*less* cover than usual, not more.
+
+**Removing the whole 864 ms would not reach the animation.** 16 399 − 864 =
+15 535, still past 14 766. Closing the goal needs ~712 ms beyond that, and the
+three largest remaining items — `insmod`, third-party sepolicy, the unlogged
+121 ms — are not this repository's to cut.
+
+### The soft reboot restarts the boot animation, and it ends on its own
+
+Relevant to the owner's report of a run sticking on an animation when the
+teardown fired *during* one. In this boot, where it fired *after*
+`service.bootanim.exit=1`:
+
+- a second `bootanimation` (pid 6708) starts at elapsed 17 855 and loads
+  `/system/media/bootsamsung.qmg` + `bootsamsungloop.qmg` — the Samsung
+  animation, and the only two resources this log names;
+- it reads `service.bootanim.exit = 0` thirteen times at ~840 ms intervals;
+- it reads `1` at elapsed 28 690 and exits, 10.8 s after starting.
+
+**This refutes the one-shot hypothesis.** `SurfaceFlinger::bootFinished()` is
+guarded by `mBootFinished` and SurfaceFlinger is not restarted by a soft reboot,
+so it looked as though nothing could ever set `service.bootanim.exit=1` a second
+time. It was set a second time, in this boot, with no SurfaceFlinger restart —
+something else writes it, most likely an init rule keyed on
+`sys.boot_completed=1`, which ksud resets (`reset boot complete prop to 0`).
+
+**What this does NOT establish:** the owner's observation is of teardowns fired
+*during* the animation, and no capture exists for one. The mechanism that hangs
+those runs is unestablished, and a hang is not a refusal, so §3.6.1 governs
+reaching that window.
+
+### Everything else in this boot
+
+`phase=COMPLETE attempts=1 native_started=1`, no incident record, `native_ms=385`
+(lowest measured), gates `GK 13.0 / GL 12.6 / GX 9.8 ms`, loop helper `HL on=1`
+with `WC_o_us=802` one-time open, `TRIG_ok_i=0` in 60 ms, readiness
+`waited_ms=129 sweeps=1`. Boot health `POST_EXEC=PASS` with `process=REPLACED`,
+`platform_seen=1 dev_bootcomplete_seen=1 crash_seen=0`, verdict
+`BOOT_HEALTH_PENDING` throughout — diagnostic since the 2026-12-19 decision, not
+a gate.
+
+`sys.rescue_boot_count=2` / `crashrecovery.rescue_boot_count=2` with
+`sys.prev.rescue_boot_count=0` is **not attributable to this boot** from this
+evidence: the logcat holds no RescueParty activity, only `com.android.crashrecovery`
+APEX housekeeping and `PackageWatchdog: ... PASSED`. Recorded as a pre-existing
+counter, not as a finding.
