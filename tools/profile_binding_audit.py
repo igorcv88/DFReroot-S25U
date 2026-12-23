@@ -3615,6 +3615,56 @@ def audit(json_mode=False):
     # The CALL, not the name: the block comment above these lines documents
     # every one of them, so a presence check on the bare name passes happily
     # with the emit deleted. Found by deleting it.
+    # The descriptor-passing helper: one exec per patch instead of 1 648.
+    #
+    # Three properties, because losing any one of them silently restores the
+    # 1 648-exec path or, worse, keeps the fast path while the fallback rots:
+    #  - the helper is asked ONCE, outside the write loop. A call inside it is
+    #    the thing this replaced;
+    #  - the loop's flag is its own variable, so a refused `fd use` falls back to
+    #    byte-for-byte the proven path rather than a reinterpretation of the
+    #    caller's parameter;
+    #  - the fallback is a FALLBACK. helper_open_target may not refuse the
+    #    patch: whether crash_dump64 may pass a descriptor to this domain is not
+    #    knowable offline, and the bytes written are identical either way, so
+    #    this decides a cost and never a permission (AGENTS.md 2).
+    if 'execl(kCrashDump, "crashdump64", "fd", target_lib_path, NULL)' not in writecost_src:
+        fail("exp.c no longer invokes the helper in fd mode; that single exec is "
+             "what replaced 1 648 clone+execl+waitpid round trips, measured at "
+             "827 ms cool and 1 893 ms hot.")
+    if "int loop_helper = use_helper;" not in writecost_src:
+        fail("patch_file no longer keeps its own loop_helper; the write loop must "
+             "not reinterpret the caller's use_helper, or the fallback stops "
+             "being byte-for-byte the proven path.")
+    if "do_one_write(&ch, file_fd, off, spi, loop_helper, &cost)" not in writecost_src:
+        fail("the write loop no longer passes loop_helper; passing use_helper "
+             "there would exec per four bytes even after the descriptor arrived.")
+    helper_fn = writecost_src.split("static int helper_open_target(", 1)
+    if len(helper_fn) != 2:
+        fail("exp.c no longer defines helper_open_target.")
+    else:
+        body = helper_fn[1].split("\nstatic ", 1)[0]
+        if "return -1;" not in body:
+            fail("helper_open_target no longer returns -1; every failure in it "
+                 "must mean 'use the per-write exec', never a refusal.")
+        # `_exit` is deliberately NOT banned here: the cloned child must call
+        # it rather than return, because CLONE_VM means a return would run the
+        # parent's code in the child. An earlier draft of this guard banned it
+        # across the whole function and failed on that correct code.
+        for word in ("abort(", "REFUS", "_exit(0)"):
+            if word in body:
+                fail("helper_open_target references %r. It decides a cost, not a "
+                     "permission: fd use between crash_dump64 and this domain is "
+                     "not knowable offline, so a failure there falls back to the "
+                     "proven path (AGENTS.md 2)." % (word,))
+    # A test nothing runs is not a gate, and dfr_scm.h claims this one runs.
+    suite = open(os.path.join(ROOT, "tools", "tests", "run_tests.sh")).read()
+    for t in ("tools/tests/splice_syntax_check.sh", "tools/tests/test_dfr_scm.c"):
+        if t not in suite:
+            fail("run_tests.sh no longer runs %s. Both of these existed, passed "
+                 "and were called by nothing; dfr_scm.h states in its own comment "
+                 "that the round trip is tested." % (t,))
+
     # The backoff's two numbers are the only thing that distinguishes "the
     # kernel needed a second trigger" from "the kernel needed more time", and
     # those readings send the next change to opposite places (AGENTS.md 3.7).

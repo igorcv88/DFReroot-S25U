@@ -61,3 +61,20 @@ python3 tools/tests/test_dzif_preflight_static.py
 python3 tools/tests/test_companion_attest_script.py
 # Refuse missing build identities before importing the transient DFR candidate.
 python3 tools/tests/test_dfr_transient_import.py
+
+# The descriptor-passing helper. Both of these existed, passed, and were called
+# by nothing - which is the same defect as a gate enforced in one entry point
+# (AGENTS.md 3.2) wearing a test's clothes, and worse here because dfr_scm.h
+# claims in its own comment that the round trip is tested.
+#
+# The syntax pass compiles splicehelper.c for aarch64 against declaration-only
+# stubs: the helper is freestanding, runs inside crash_dump64, and a typo in it
+# is a silent fallback to the slow path rather than a build failure.
+sh tools/tests/splice_syntax_check.sh
+# A real socketpair round trip over the exact byte layout the helper sends, plus
+# one negative case per way a control message can be malformed. A misplaced
+# field does not fail to compile - it delivers no descriptor and the chain takes
+# the slow path forever while looking healthy.
+cc -I app/src/main/jni -o "${TMPDIR:-/tmp}/dfr_scm_test.$$" tools/tests/test_dfr_scm.c
+"${TMPDIR:-/tmp}/dfr_scm_test.$$"
+rm -f "${TMPDIR:-/tmp}/dfr_scm_test.$$"
