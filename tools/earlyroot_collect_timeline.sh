@@ -154,7 +154,12 @@ awk -v pkg='com.polygraphene.df.reroot' '
     /^Pending queue:/ { flush(); inreg = 0; inpend = 1; print; next }
     /^Active jobs:/   { inpend = 0 }
     inpend { print; next }
-    inreg && /^  JOB #/ { flush(); blk = $0 "\n"; next }
+    # BOTH header shapes. JobSchedulerService prints `JOB ` then the unique
+    # id: `JOB #u0a211/999:` without a namespace, but ours is namespaced -
+    # `JOB dfr-early-root:1000/1145459282:` - with no `#`. Matching `JOB #`
+    # alone drops our block or glues it to the block of the job before it, which is the
+    # exact defect tools/tests/test_job_probe_extractor.sh already records.
+    inreg && /^[[:space:]]*JOB[[:space:]]/ { flush(); blk = $0 "\n"; next }
     inreg && /^[A-Za-z]/ { flush(); inreg = 0; next }
     inreg { if (blk != "") blk = blk $0 "\n"; next }
     function flush() { if (blk != "" && index(blk, pkg)) { printf "%s", blk; ours++ } blk = "" }
