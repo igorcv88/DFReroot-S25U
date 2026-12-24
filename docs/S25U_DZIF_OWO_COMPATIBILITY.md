@@ -1551,19 +1551,30 @@ firmware bootcomplete    15 033
 soft reboot exec         16 399
 ```
 
-The keyguard surface is created and drawn **before** the animation ends, so from
-14 823 it is what the panel shows. Exposure ≈ **1 576 ms**. A drawn surface is
-not proof of what the owner saw — a fade may follow — so this is a bound, not an
-observation of the screen.
+The keyguard surface is created and drawn **before** the animation ends. It does
+not follow that the owner saw it, and the first version of this entry said it
+did: it reported "exposure ≈ 1 576 ms" by treating `SAMSUNG ANIMATION ENDED` as
+the visibility deadline.
+
+**That is wrong, and this file's own collector says so in the same breath it
+prints the marker:** `wm_boot_animation_done` is WindowManager's marker, not the
+instant the lock screen is seen, and on this firmware a further Android/Google
+sequence of about 3–4 s follows it (visual observation, 2026-12-22). So the
+deadline that matters is `SAMSUNG ANIMATION ENDED + 3–4 s`, which here is
+17 823–18 823.
+
+The soft reboot executed at 16 399, **1 424–2 424 ms before the lock screen could
+appear**. The owner reported no lock screen for this boot, which is what that
+arithmetic predicts. Corrected verdict: **no exposure**.
 
 The animation window here (`SAMSUNG ANIMATION ENDED` − AMS ready) was
 **2 456 ms** against the 4 433 / 4 474 / 4 474 ms reference: this boot had ~2 s
-*less* cover than usual, not more.
+*less* cover than usual, not more — and still cleared the real deadline.
 
-**Removing the whole 864 ms would not reach the animation.** 16 399 − 864 =
-15 535, still past 14 766. Closing the goal needs ~712 ms beyond that, and the
-three largest remaining items — `insmod`, third-party sepolicy, the unlogged
-121 ms — are not this repository's to cut.
+The claim this correction retires is the one that followed from it: that closing
+the goal needed ~712 ms beyond the whole 864 ms receiver block. That deficit was
+computed against the animation marker. Against the deadline the owner actually
+perceives, this boot had already closed it.
 
 ### The soft reboot restarts the boot animation, and it ends on its own
 
@@ -1604,3 +1615,86 @@ a gate.
 evidence: the logcat holds no RescueParty activity, only `com.android.crashrecovery`
 APEX housekeeping and `PackageWatchdog: ... PASSED`. Recorded as a pre-existing
 counter, not as a finding.
+
+---
+
+## The batch works and cost more than it saved — boot `6e59c831` (ci.108, 2026-12-23)
+
+First physical run of `RootTransport.probeAndHashAsRoot`. Anchored by the
+`LOCKED_BOOT_COMPLETED` broadcast at 22:48:01.932 (pid 2669, this boot's
+system_server) against trace elapsed 20 031, so boot t0 = 22:47:41.90.
+
+### Functionally: exactly as designed
+
+Exactly **one** `dfr-fork-grant` between `PINNED_TRANSPORT_READY=PASS` and
+`SOFT_REBOOT_PRECHECK=PASS` where there were three. `PRECHECK=PASS using
+/data/system/dfreroot-ksud`, no `unquotable candidate path`, no `batched root
+readings failed`, `phase=COMPLETE attempts=1 native_started=1`, no incident. The
+second grant at 04.337 is `execPinnedDaemon` running the daemon, as expected.
+
+### And slower, on a boot that cannot answer the question
+
+| | `b347f619` (ci.107) | `6e59c831` (ci.108) |
+|---|---|---|
+| dispatch → exec | 805 ms | 3 394 ms |
+| dispatch → `PINNED_TRANSPORT_READY` | 267 ms | **2 103 ms** |
+| `READY` → grant returns | 99 ms | 1 063 ms |
+| grants inside the precheck | 3 | **1** |
+| `native_ms` | 385 | 685 |
+| helper `WC_h_us` | 106 817 | 207 714 |
+| `GX_gt_us` | 9 754 | 21 676 |
+| thermal status | 0 | **1** (SKIN 40.2–41.7 °C) |
+
+The largest blow-up is `dispatch → PINNED_TRANSPORT_READY`, 7.9×, and it is
+`RootTransport.prepare` — writing 5.8 MB of asset and hashing it locally, a path
+the batching change does not touch. Every other untouched path moved with it.
+So this boot's I/O was roughly 8× slower and a cross-boot comparison of the
+batch against its predecessor is not evidence about the batch.
+
+### But there is a within-boot signal, and it convicts the design
+
+`execPinnedDaemon` hashes the staged daemon **and** `execveat`s it in 216 ms, in
+this same boot. The batch hashes 5.8 MB more and takes 1 063 ms. The difference
+is which file: the staged copy is hot in the page cache because `prepare` just
+wrote it, while `/data/adb/ksud` is cold.
+
+**And in this profile it is a cold read that cannot match.** The preference order
+puts `/data/adb/ksud` first because "that is where the chain's own staging
+contract puts the daemon" — but this run logs
+`DFR_PERSISTENT_INSTALL=SKIPPED transient late-load`. The transient daemon is
+never installed there, so the first candidate, hashed cold on every dispatch, is
+a binary that cannot be the answer, and the second one is.
+
+Three separate invocations at least left short-circuiting possible. Batching
+removed it by construction: one shell hashes every path it is given. So the
+change traded ~220 ms of grant overhead for a cold read worth up to ~1 s on a
+degraded boot. That is a design error, not the weather.
+
+### Exposure: the method used for the previous two entries was wrong
+
+The owner reports **under one second of lock screen, "literally a blink"**, for
+this boot.
+
+```
+AMS ready                14 808
+SAMSUNG ANIMATION ENDED  18 374   (window 3 566 ms)
+firmware bootcomplete    18 742
+soft reboot exec         22 422
+```
+
+Measured against `SAMSUNG ANIMATION ENDED` that reads as 4 048 ms, which
+contradicts the observation. Measured against the deadline this file's own
+collector states — that marker **plus** the further Android/Google sequence of
+about 3–4 s — the band is 21 374–22 374, and the exec at 22 422 lands
+**48 ms to 1 048 ms** past it. That is the blink.
+
+**The durable rule: `SAMSUNG ANIMATION ENDED` is not the visibility deadline, and
+nothing may be reported as exposure measured from it.** The collector prints the
+warning directly beneath the marker; two consecutive entries here quoted that
+warning and then used the marker anyway. The deadline is the marker plus the
+3–4 s sequence, and until that sequence is timed from keyguard lines rather than
+observed by eye, an exposure figure is a band, not a number.
+
+The restarted animation started at 05.751 and read
+`service.bootanim.exit = 1` at 18.518, ending on its own after 12.8 s —
+consistent with the 10.8 s of the previous boot.

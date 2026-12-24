@@ -1039,6 +1039,35 @@ def audit(json_mode=False):
     if "unquotable candidate path" not in transport_code:
         fail("RootTransport no longer refuses a candidate path it cannot quote "
              "safely into a privileged command")
+    # Hashing stops at the pin. Boot 6e59c831 measured what the version without
+    # this cost: /data/adb/ksud read cold on every dispatch, ~1 s on slow storage,
+    # for a path a transient profile can never match.
+    # Scoped to the batched function's own body: pinnedKsudSha256() also appears
+    # in execPinnedDaemon, so a whole-file check would be satisfied by that one
+    # while the batch compared against nothing.
+    batch_fn = transport_code[transport_code.find("fun probeAndHashAsRoot("):]
+    batch_fn_end = batch_fn.find("\n        }\n")
+    if batch_fn_end < 0:
+        fail("RootTransport.probeAndHashAsRoot has no recognisable end; the "
+             "short-circuit checks below would answer for other code")
+    else:
+        batch_fn = batch_fn[:batch_fn_end]
+    if "KsudStage.pinnedKsudSha256()" not in batch_fn \
+            or 'script.append("m=0' not in batch_fn \
+            or '" ] && m=1' not in batch_fn \
+            or ".append(SKIPPED)" not in batch_fn:
+        fail("RootTransport no longer stops hashing candidates once one matches "
+             "the pinned digest; the trailing ones are read cold for nothing")
+    # And the stop is keyed on a pin that EXISTS. A blank or short pin must hash
+    # everything rather than compare against nothing.
+    if "pin != null && pin.length == 64" not in batch_fn:
+        fail("RootTransport short-circuits on a pin it has not length-checked; a "
+             "blank pin must hash every candidate, not skip them")
+    # A path an earlier match made moot is reported as skipped, not as a digest.
+    if 'private const val SKIPPED = "SKIPPED"' not in transport_code \
+            or "if (token == SKIPPED) {" not in transport_code:
+        fail("RootTransport no longer distinguishes a candidate it did not hash "
+             "from one it hashed and could not read")
     for signal in ('KsudStage.stageFromAssets(context)',
                    'stageLog.contains("KSUD_STAGED_VERIFY=PASS")',
                    'actual != KsudStage.pinnedKsudSha256()',
@@ -1446,7 +1475,10 @@ def audit(json_mode=False):
     # One list, used by both the batched request and the comparison. Two lists are
     # two places the candidate set can drift, and a path asked for in one but not
     # the other is exactly the silent gap this whole file exists to prevent.
-    if "val CANDIDATE_PATHS: List<String> = listOf(ADB_KSUD, KsudStage.DEST)" \
+    # Order is load-bearing now that hashing stops at the first match: the staged
+    # copy leads because every shipped profile is transient and keeps it, and
+    # /data/adb/ksud holds a foreign daemon this chain must not read for nothing.
+    if "val CANDIDATE_PATHS: List<String> = listOf(KsudStage.DEST, ADB_KSUD)" \
             not in soft_receiver_code \
             or soft_receiver_code.count("CANDIDATE_PATHS") < 3:
         fail("DfrSoftRebootReceiver no longer derives the batched request and the "

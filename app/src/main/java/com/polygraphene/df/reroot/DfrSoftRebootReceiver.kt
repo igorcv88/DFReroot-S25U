@@ -506,21 +506,28 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         const val ADB_KSUD = "/data/adb/ksud"
 
         /*
-         * Preference order, but the DIGEST decides. /data/adb/ksud comes first
-         * because that is where the chain's own staging contract puts the
-         * daemon: stage1.S calls stage_daemon_from("/data/system/dfreroot-ksud")
-         * and ksud installs it there, so after a successful run the staged path
-         * does not exist. It is still offered second in case a future change
-         * stops consuming it. Neither path is trusted on its own -
-         * /data/adb/ksud has been observed holding the root manager's own build
-         * as well as the pinned daemon.
+         * Preference order, but the DIGEST decides: neither path is trusted on
+         * its own, and /data/adb/ksud has been observed holding the root
+         * manager's own build as well as the pinned daemon.
+         *
+         * The staged path leads, and that ordering is now measured rather than
+         * assumed. /data/adb/ksud used to lead on the reasoning that the staging
+         * contract installs the daemon there - stage1.S calls
+         * stage_daemon_from("/data/system/dfreroot-ksud") and ksud installs it,
+         * so after a successful run the staged path would not exist. Every
+         * profile that ships today is transient: boot 6e59c831 logged
+         * DFR_PERSISTENT_INSTALL=SKIPPED, the staged copy survived, and
+         * PRECHECK matched it - after hashing the 4.9 MB foreign daemon at
+         * /data/adb/ksud cold first, for nothing. It stays as the second
+         * candidate for the case the leading reasoning describes, should a
+         * future change stop consuming the staged path.
          *
          * Declared ONCE because two lists would be two places this order can
-         * drift: the batched reading asks for exactly these paths and the
-         * comparison below consumes exactly these paths, so a path added to one
-         * and not the other cannot happen.
+         * drift: the batched reading asks for exactly these paths, in this
+         * order, and the comparison below consumes exactly these paths, so a
+         * path added to one and not the other cannot happen.
          */
-        val CANDIDATE_PATHS: List<String> = listOf(ADB_KSUD, KsudStage.DEST)
+        val CANDIDATE_PATHS: List<String> = listOf(KsudStage.DEST, ADB_KSUD)
 
         /**
          * Short on purpose. A successful dispatch daemonises and then kills this

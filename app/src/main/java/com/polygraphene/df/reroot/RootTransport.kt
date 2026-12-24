@@ -130,6 +130,9 @@ object RootTransport {
     /** Tag of each line carrying one candidate's digest. */
     private const val DIGEST_PREFIX = "DFR_SHA256="
 
+    /** Stands where a digest would be for a path an earlier match made moot. */
+    private const val SKIPPED = "SKIPPED"
+
     /**
      * One batched root reading: the verdict of the shell that produced it, the
      * `id` line that says the grant worked, and one entry per path asked for.
@@ -251,12 +254,39 @@ object RootTransport {
                     )
                 }
             }
+            /*
+             * Stop hashing once a path matches the pin. Boot 6e59c831 paid for
+             * the version that did not: hashing every candidate in one shell
+             * reads /data/adb/ksud cold on every dispatch, and in a transient
+             * profile that path cannot be the answer - ksud logs
+             * DFR_PERSISTENT_INSTALL=SKIPPED and never installs there. On a
+             * boot with slow storage that cold read cost ~1 s, against the
+             * ~220 ms of grant overhead batching saves. Three separate
+             * invocations at least left this possible; one shell has to be told.
+             *
+             * With no pin there is nothing to stop at, so every path is hashed:
+             * SoftRebootPolicy refuses a blank pin anyway, and guessing a
+             * sentinel that matches nothing would be the same thing by a longer
+             * route.
+             */
+            val pin = KsudStage.pinnedKsudSha256()?.trim()?.lowercase()
+            val shortCircuit = pin != null && pin.length == 64
             val script = StringBuilder("id | sed 's/^/DFR_ID=/'\n")
+            if (shortCircuit) script.append("m=0\n")
             for (path in paths) {
+                if (shortCircuit) script.append("if [ \"\$m\" = 0 ]; then\n")
                 script.append("h=\$(sha256sum '").append(path)
                     .append("' 2>/dev/null | cut -d' ' -f1)\n")
                     .append("[ -n \"\$h\" ] || h=UNREADABLE\n")
-                    .append("echo \"DFR_SHA256=").append(path).append(" \$h\"\n")
+                if (shortCircuit) {
+                    script.append("[ \"\$h\" = \"").append(pin)
+                        .append("\" ] && m=1\n")
+                }
+                script.append("echo \"DFR_SHA256=").append(path).append(" \$h\"\n")
+                if (shortCircuit) {
+                    script.append("else\necho \"DFR_SHA256=").append(path)
+                        .append(" ").append(SKIPPED).append("\"\nfi\n")
+                }
             }
             val outcome = runAsRoot(script.toString(), timeoutMs)
             val digests = HashMap<String, String?>()
@@ -276,6 +306,23 @@ object RootTransport {
                     val sep = body.lastIndexOf(' ')
                     if (sep <= 0) continue
                     val token = body.substring(sep + 1)
+                    if (token == SKIPPED) {
+                        /*
+                         * Not asked, because an earlier path already matched the
+                         * pin. Recorded as null like an unreadable one, and that
+                         * is sound for one specific reason: a path is only ever
+                         * skipped when a path before it matched, so
+                         * SoftRebootPolicy returns PASS on that earlier path and
+                         * never reads this entry. The refusal diagnostic, which
+                         * is the only consumer of a non-matching digest, is
+                         * reached only when nothing matched - and then nothing
+                         * was skipped and every path carries a real reading.
+                         */
+                        Log.i(TAG, "[DFR][SOFT_REBOOT] candidate not hashed:"
+                            + " an earlier one already matched the pin")
+                        digests[body.substring(0, sep)] = null
+                        continue
+                    }
                     /*
                      * Anything that is not exactly one 64-character hex digest
                      * reads as "could not tell", never as a digest that merely
