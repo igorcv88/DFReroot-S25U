@@ -1811,3 +1811,90 @@ baseline. Gate hashing and the helper write path did not move together, so
 "degradation" is not one quantity and a single multiplier must not be quoted for
 a boot. `Thermal Status: 2` here with the fastest dispatch yet is the same
 caution from the other direction.
+
+## The phase split in production, and the gap to the animation — boot `1cbfb001` (ci.111, 2026-12-24 00:19)
+
+First physical run of `6e44454`. `TRIG ok polls=` exists only in that commit, so
+the line below is also what identifies the build.
+
+```text
+*_trying_to_trigger_(0)
+[DFR][MARKER]_df=1_helper=1_...
+TRIG ok i=0   TRIG ok t_ms=60   TRIG ok polls=0
+```
+
+The first firing round took everything at 60 ms of cumulative settle and the poll
+phase was never entered. That is the property the split was required to preserve
+and had not been shown to preserve: **the cool path is untouched**. It says
+nothing yet about the poll phase, which by construction only runs on a device
+that needs it.
+
+### Reproducibility against `f8ccd848`
+
+Two consecutive early dispatches, independently armed, land within tens of
+milliseconds of each other at every boundary:
+
+| step (elapsed ms) | `f8ccd848` | `1cbfb001` |
+|---|---|---|
+| job entered | 16 655 | 16 781 |
+| readiness pass | 16 947 | 16 985 |
+| dispatched | 16 953 | 16 996 |
+| transaction 5 issued | 17 381 | 17 361 |
+| native returned | 18 157 | 18 047 |
+| post-root complete | 18 951 | 19 003 |
+| soft reboot dispatched | 18 966 | 19 020 |
+| `post_root total_ms` | 858 | 859 |
+| `native_ms` | 775 | 683 |
+
+`readiness waited_ms` 226 against 122; `Thermal Status` 2 against 1 (SKIN 42.0
+against 39.5). Both converged: `POST_EXEC=PASS … process=REPLACED` then
+`post=BOOT_HEALTH_CONVERGED`, no incident, `phase=COMPLETE attempts=1`.
+
+Note `WC h_us` 204 414 then 220 100 - the two highest on record - beside
+near-baseline gate hashing. The two still do not move together, so the caution
+recorded for `f8ccd848` stands: "degradation" is not one quantity.
+
+### How far the chain is from running entirely inside the animation
+
+`service.bootanim.exit` flips 0 -> 1 between 18 047 and 18 998 in **both** boots,
+so the animation's exit flag is set at roughly 18.5 s while the soft reboot is
+dispatched at 19 020 and, at `f8ccd848`'s measured 761 ms, the exec returns near
+19.8 s. That leaves roughly **1.3 s** in which the lock screen is drawable.
+
+**The owner saw it flash in this boot**, and that is the firm observation of the
+pair. The first draft of this paragraph said "about 2.5-3.5 s before a lock
+screen could be seen" by applying the collector's 3-4 s warning - which is about
+the distance between `SAMSUNG ANIMATION ENDED` and the visibility instant - to
+`service.bootanim.exit`. They are different markers and that transfer was
+unjustified; it is the same conflation that produced the retracted exposure
+figure for `b347f619`, made once more against a different pair of markers.
+
+The `f8ccd848` reading of "no exposure" is therefore withdrawn as evidence. The
+owner's report for that boot was explicitly uncertain ("I was not paying
+attention"), so it was never an observation, and the measurement that appeared to
+corroborate it rested on the transfer above. Both boots are consistent with a
+brief flash; one of them was watched and had one.
+
+So the stated end goal - the whole chain inside the animation - is not met, and
+is about 500 ms short of the exit flag rather than comfortably inside it.
+
+The remaining 500 ms, decomposed on `1cbfb001`:
+
+| block | ms |
+|---|---|
+| job entered -> dispatched (readiness 122 of it) | 215 |
+| dispatched -> transaction 5 | 365 |
+| native | 686 |
+| native returned -> post-root complete | **956** |
+| post-root -> soft reboot dispatched | 17 |
+
+The largest block is the post-root wait, of which 859 ms is ksud's own
+`late_load::run()` - already decomposed for boot `b347f619` as 445 ms of
+`insmod kernelsu.ko`, ~194 ms of per-module sepolicy and the rest handover, none
+of it this repository's to cut.
+
+And the runway is short at the other end: the job enters at 16 781 and
+`NETWORKSTACK_READY` is first observed at 16 849, so the chain **cannot** start
+earlier than the hop's own prerequisites, leaving about 1.7 s between first
+possible start and the animation's exit flag. Closing the gap by starting
+earlier is therefore bounded by networkstack, not by policy.
