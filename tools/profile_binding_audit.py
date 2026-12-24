@@ -3807,20 +3807,33 @@ def audit(json_mode=False):
     post_root = open(os.path.join(
         ROOT, "app", "src", "main", "java", "com", "polygraphene", "df",
         "reroot", "PostRootStatus.java")).read()
-    if 'Set.of("pre_closeout_ms", "enforce_ms", "total_ms")' not in post_root:
+    # Whitespace-collapsed because the set now spans two source lines. The
+    # literal is still pinned exactly: ksud writes these keys and the parser
+    # refuses an unknown one, so a RENAME here makes every dispatch refuse until
+    # ksud is rebuilt. Adding a key is the safe direction and is why
+    # kallsyms_ms/init_module_ms could land before ksud emits them.
+    post_root_flat = " ".join(post_root.split())
+    if ('Set.of("pre_closeout_ms", "enforce_ms", "total_ms", "kallsyms_ms", '
+            '"init_module_ms")') not in post_root_flat:
         fail("the post-root timing contract changed. ksud writes exactly these "
              "keys and the parser refuses an unknown one, so a rename here "
              "makes every dispatch refuse until ksud is rebuilt to match.")
-    if "optional.addAll(TIMING_KEYS)" not in post_root:
+    # Comments stripped: a substring check passed a commented-out call, proved
+    # by negative test on 2026-12-24. A guard that a `//` defeats is not a guard.
+    if "optional.addAll(TIMING_KEYS)" not in " ".join(
+            re.sub(r"//[^\n]*", "",
+                   re.sub(r"/\*.*?\*/", "", post_root, flags=re.S)).split()):
         fail("the timing keys are no longer optional. A record from a ksud "
              "that predates them would then be refused, which breaks the "
              "chain on every device that has not rebuilt - the mistake "
              "transport_fix exists to document.")
-    for key in ("pre_closeout_ms", "enforce_ms", "total_ms"):
+    for key in ("pre_closeout_ms", "enforce_ms", "total_ms",
+                "kallsyms_ms", "init_module_ms"):
         # A read that is not the key set itself is a read that could decide.
         for shape in ('values.get("%s")' % key, 'get("%s")' % key):
-            if shape in post_root.replace(
-                    'Set.of("pre_closeout_ms", "enforce_ms", "total_ms")', ""):
+            if shape in post_root_flat.replace(
+                    'Set.of("pre_closeout_ms", "enforce_ms", "total_ms", '
+                    '"kallsyms_ms", "init_module_ms")', ""):
                 fail("PostRootStatus reads %s. A verdict that consults a "
                      "duration depends on how fast the device is, which is "
                      "not a verdict (AGENTS.md 2)." % key)

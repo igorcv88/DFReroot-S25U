@@ -71,9 +71,24 @@ public final class PostRootStatus {
      * (AGENTS.md 2). They exist to be printed in a collection and nothing
      * else; profile_binding_audit.py fails if one of them reaches a
      * comparison.
+     *
+     * kallsyms_ms and init_module_ms split the window this set could not see.
+     * Boot 81578ec8's ksud log puts 439 ms between "Reading kernel log from
+     * /dev/kmsg" and "kernelsu.ko loaded successfully!" - the largest single
+     * step of a 1 546 ms post-root phase - and that window holds TWO things:
+     * the SHN_ABS relocation that reads /proc/kallsyms, and the init_module
+     * call itself. Which of them owns the 439 ms decides whether the pinned
+     * 64-symbol offset table is relevant to it at all, and nothing printed
+     * today can tell them apart.
+     *
+     * They are added here and emitted by ksud later, in that order, for the
+     * reason stated above: tolerating a key this app has never seen is the safe
+     * direction, writing one it does not know is not. So this commit measures
+     * NOTHING on its own - it is the half that has to ship first.
      */
     public static final Set<String> TIMING_KEYS =
-            Set.of("pre_closeout_ms", "enforce_ms", "total_ms");
+            Set.of("pre_closeout_ms", "enforce_ms", "total_ms",
+                   "kallsyms_ms", "init_module_ms");
 
     private static final Set<String> OPTIONAL_KEYS;
     static {
