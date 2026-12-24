@@ -232,6 +232,22 @@ def audit(json_mode=False):
         fail("cannot read %s: %s" % (rel(EXP_C), ex))
         exp_src_holder = [""]
 
+    # A verdict may not print a reading it did not take. The 2026-12-24 physical
+    # FAIL printed "(df=1 helper=0 ns=0 bind=0 exec_fail=0)" as a literal while
+    # the marker lines above it read "df=1 helper=1": the branch tested the mutex
+    # only and described its case in prose shaped like measurement, so the log
+    # contradicted itself and named the wrong half of the chain. Comments may
+    # quote such a string - that history is worth keeping - so they are stripped
+    # before the check, which then looks only at code.
+    exp_no_comments = re.sub(r"/\*.*?\*/", "", exp_src_holder[0], flags=re.S)
+    exp_no_comments = re.sub(r"//[^\n]*", "", exp_no_comments)
+    literal_marker = re.search(r"\b(df|helper|ns|bind|exec_fail)=\d", exp_no_comments)
+    if literal_marker:
+        fail("exp.c prints a marker reading as a literal (%r); every verdict must "
+             "format the values it actually read, or it can state numbers that "
+             "contradict its own marker lines"
+             % literal_marker.group(0))
+
     # --- the section 39 invariant -------------------------------------------
     verified = c.get("ko_verified")
     ko_sha = c.get("ko_sha256")

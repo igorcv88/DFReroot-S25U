@@ -2438,13 +2438,63 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
                  " outcome", mark, mark1, mark2, mark3, mark4);
         return 5;
     }
+    /*
+     * The mutex alone was not enough either, and a physical FAIL on 2026-12-24
+     * is why. That run printed "stage 2 never ran (df=1 helper=0 ns=0 bind=0
+     * exec_fail=0)" while the marker lines directly above it read
+     * "df=1 helper=1" - the parenthesised values were a LITERAL describing the
+     * case, not the readings, so the verdict stated numbers it had not read and
+     * contradicted its own log. Worse, the branch tested the mutex only, so it
+     * announced "stage 2 never ran" about a run in which stage 2 demonstrably
+     * ran: dfm1 is created by STAGE 2, after finit_module returns the expected
+     * -E2BIG, so helper=1 is positive proof that the page-cache write, the
+     * clone, the exec into vendor_modprobe and the module load all worked.
+     *
+     * Every verdict below formats the readings it actually took, and the three
+     * places stage 2 can die are three verdicts, because the owner's next step
+     * differs (AGENTS.md 3.7). The mutex is held for the rest of the boot in all
+     * of them, so the recovery boundary does not change - what changes is what
+     * to investigate, and telling someone the exec died when it succeeded sends
+     * them to the wrong half of the chain.
+     *
+     * Naming the window is the whole value here, and with DEBUG_LOG compiled out
+     * of the shipped payload the markers are the ONLY evidence: stage1.S exits
+     * silently on both syscalls between dfm1 and dfm2.
+     */
+    if (mark == 1 && mark1 == 1 && mark2 == 1) {
+        REPORTLN("[DFR][BOOTSTRAP] FAIL stage 2 reached a private namespace and"
+                 " never completed the bind (df=%d helper=%d ns=%d bind=%d"
+                 " exec_fail=%d). The helper load and the namespace are proven;"
+                 " what did not finish is the bind mount of the daemon between"
+                 " dfm2 and dfm3. The mutex is held for the rest of this boot:"
+                 " a HARD REBOOT is the recovery boundary.",
+                 mark, mark1, mark2, mark3, mark4);
+        return 6;
+    }
+    if (mark == 1 && mark1 == 1) {
+        REPORTLN("[DFR][BOOTSTRAP] FAIL stage 2 ran and died in the namespace"
+                 " step (df=%d helper=%d ns=%d bind=%d exec_fail=%d). dfm1 is"
+                 " created only after finit_module returned the expected -E2BIG,"
+                 " so the page-cache write, the clone, the exec into"
+                 " vendor_modprobe and the module load ALL worked. Exactly two"
+                 " syscalls sit between dfm1 and dfm2:"
+                 " unshare(CLONE_NEWNS) and"
+                 " mount(NULL, \"/\", NULL, MS_REC|MS_PRIVATE, NULL)."
+                 " Both exit silently, and DEBUG_LOG is compiled out of the"
+                 " shipped payload, so which of the two refused cannot be told"
+                 " from this run. The mutex is held for the rest of this boot:"
+                 " a HARD REBOOT is the recovery boundary.",
+                 mark, mark1, mark2, mark3, mark4);
+        return 7;
+    }
     if (mark == 1) {
         REPORTLN("[DFR][BOOTSTRAP] FAIL stage 1 claimed /dev/df and stage 2 never"
-                 " ran (df=1 helper=0 ns=0 bind=0 exec_fail=0). The page-cache"
-                 " write took effect and the handoff died between the mutex and"
-                 " the vendor_modprobe exec. The mutex is held for the rest of"
-                 " this boot, so no further attempt can reach stage 2: a HARD"
-                 " REBOOT is the recovery boundary.");
+                 " ran (df=%d helper=%d ns=%d bind=%d exec_fail=%d). The"
+                 " page-cache write took effect and the handoff died between the"
+                 " mutex and the vendor_modprobe exec. The mutex is held for the"
+                 " rest of this boot, so no further attempt can reach stage 2:"
+                 " a HARD REBOOT is the recovery boundary.",
+                 mark, mark1, mark2, mark3, mark4);
         return 4;
     }
     REPORTLN("[DFR][BOOTSTRAP] FAIL stage 1 never ran (/dev/df absent): nothing"
