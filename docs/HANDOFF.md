@@ -2794,16 +2794,31 @@ Same files, same boot, 3× apart, and run 2 is the **more complete** one: it
 executes `zygisksu/post-fs-data.sh`, which run 1 never reaches. Why run 2 is
 faster is **unexplained** — page cache is a candidate, not a cause.
 
-Three things are unsettled, and the owner was asked about the second when the
-session ended:
+**The owner authorised all three of the following on 2026-12-24**, as work to
+be done. Read the boundary at the end of this subsection: settling them produces
+the evidence, and shipping the deferral is a separate decision he has not made.
+
+Three things are unsettled:
 
 1. `POST_ROOT_COMPLETE` asserts every stage ran. A shorter run needs a record
    that honestly asserts the smaller thing, not the old claim over less work.
 2. **Nothing has established that the interval between `late_load` and the soft
    reboot needs no module sepolicy.** Plausible is not measured. The failure
-   shape is a soft reboot running without a policy it needed. *This was the
-   proposed next step and the owner did not answer it.*
-3. 530 ms and 177 ms are each one observation.
+   shape is a soft reboot running without a policy it needed. **This is the
+   authorised next step** - read what `ksud soft-reboot` touches between the two
+   runs, from the source, not from where its log lines fall. That inference is
+   what produced both of this session's retractions (section 9).
+3. 530 ms and 177 ms are each one observation. **Authorised: collect more
+   boots.** The second-run figure needs at least one more sample before the
+   3x gap is treated as a property rather than a coincidence, and the reason it
+   is faster stays unexplained until something explains it.
+
+**The boundary, stated so it is not assumed either way.** "Settle item 1" means
+work out what a record over a shorter run can honestly assert, and write that
+down. It is **not** approval to change what `POST_ROOT_COMPLETE` asserts, nor to
+ship the deferral. That touches the fail-closed contract at its centre, and the
+owner approved the investigation, not the change. Bring him the three answers and
+a proposal; let him decide.
 
 The change belongs to **RMGLabs-Payloads** (clone at `/home/user/rmglabs-payloads`,
 branch `claude/post-root-timing-1798045410`, PR #35 open, CI green), not to this
@@ -2827,8 +2842,11 @@ because Early Root was on — encouraged by the refusal text now removed. **Both
 triggers enabled is the arrangement that survives a lost race**, and it is not a
 double run: `AutoRootPolicy` refuses when the Early Root journal names the
 current boot and reached a phase, and a refused dispatch writes no journal
-(`2f419930`: cycle `BOUND`, `claim_elapsed_ms=-1`). Recommending this was the
-last concrete advice given and the owner has not said whether he acted on it.
+(`2f419930`: cycle `BOUND`, `claim_elapsed_ms=-1`). **The owner agreed to re-enable Auto Root on 2026-12-24.** That is an action on
+the device, not in this tree, so nothing here proves it happened: confirm it in
+the next collection, where `10_logcat.txt` must stop carrying
+`[DFR][AUTOROOT] no automatic attempt: OPTED_OUT`. Until a capture shows that,
+treat the device as still opted out.
 
 The owner's section 13 list stands: do not touch the Early Root architecture,
 the JobScheduler/readiness mechanism beyond the priority line, firmware/artefact
