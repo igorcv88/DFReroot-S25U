@@ -1970,3 +1970,92 @@ Boot `2f419930` wrote **no journal** (`cycle state=EARLY_ROOT_CYCLE_BOUND`,
 Auto Root was therefore permitted in that boot and was opted out. Both triggers
 enabled is the arrangement that survives a lost race; it is not a double run,
 and the per-boot journal is what makes that true (AGENTS.md 3.11).
+
+## Boot `81578ec8` (2026-12-24 17:46): a PASS that still showed ~3 s of lock screen
+
+The chain ran and completed - `cycle CLAIMED`, `journal phase=COMPLETE`,
+`attempts=1`, `native_started=1`, `ROOT_RESULT=SUCCESS`, SELinux Enforcing - and
+the owner reported "boot ruim, quase 3 segundos de lockscreen". Both are true:
+nothing refused, and the chain finished well past the animation.
+
+| boundary | ms | note |
+|---|---|---|
+| `JOB_ENTERED` | 17 127 | **latest arrival on record** |
+| `READINESS_PASS` | 17 257 | 130 ms |
+| `BEFORE_NATIVE` | 17 624 | |
+| `NATIVE_RETURNED` | 18 403 | native 779 ms; `TRIG ok i=1 t_ms=180 polls=0` |
+| `/proc/boot_stat` bootcomplete | **19 004** | the window closes here |
+| `LOCKED_BOOT_OBSERVED` | 19 404 | `bootanim_exit` already 1 |
+| `POST_ROOT_COMPLETE` | 20 089 | |
+| `CHAIN_SOFT_REBOOT` | 20 130 | **1 126 ms after boot completion** |
+
+`GK gh_us=19570`, `WC h_us=197367`.
+
+The loss decomposes into two independent parts, and the post-root half is the
+larger: the callback arrived 346 ms later than `1cbfb001`'s, and the post-root
+phase cost 730 ms more (1 686 ms against 956). `bootcomplete` itself was
+unchanged (19 004 against 19 045), so the window did not move - the chain
+arrived late into it.
+
+### Where the post-root 1 546 ms went
+
+Measured from ksud's own log, 17:46:54.951 (`command: LateLoad`) to 17:46:56.497
+(`POST_ROOT_COMPLETE=PASS`). The app read `pending: stale boot_id` at .027 and
+saw the record at .517, so it blocked for 1 490 ms of it.
+
+| window | ms | step |
+|---|---|---|
+| .952 → 55.016 | 64 | KMI detection |
+| 55.016 → .147 | 131 | ksuinit opens `/dev/kmsg` |
+| **55.147 → .586** | **439** | **insmod** - kallsyms relocation + `init_module` |
+| 55.586 → .717 | 131 | to `DFR_KO_LOADED` |
+| 55.717 → .736 | 19 | init mount-namespace switch |
+| **55.736 → 56.070** | **334** | **`zygisksu` sepolicy** (`batch partially succeeded: 20/22`) |
+| **56.070 → .266** | **196** | **`zygisk_lsposed` sepolicy** |
+| 56.269 → .326+ | 57+ | `service.d`: `.zn_cleanup.sh`, `zygisksu`, `zygisk_lsposed` |
+| → 56.497 | ~170 | tail to the published record |
+
+So **~760 ms of the 1 546 is KernelSU module-lifecycle work**, 530 ms of it
+sepolicy for two modules the owner installed, and only 439 ms is the insmod.
+
+The equivalent breakdown for `1cbfb001` is **not recoverable**: four `KernelSU`
+lines survived in that archive's logcat, the buffer having rotated before
+collection. Its 859 ms is the trace aggregate and nothing more, so which
+sub-step inflated here is **unmeasured**. Do not read the table above as a
+regression against a baseline; it is one sample, decomposed.
+
+### Publishing the record earlier is refused by design, not by convenience
+
+The obvious move - publish `POST_ROOT_COMPLETE` once the module is loaded and
+the control channel verified, and let the module lifecycle finish afterwards -
+is already answered in `apply-v330-staged-daemon-hotfix.py`:
+
+> that marker is published only after EVERY stage - install, modules, mounts,
+> boot-completed - has run. [...] Shortcutting to `dfr_complete_post_root()` on
+> it would publish POST_ROOT_COMPLETE for a boot whose mounts and module
+> lifecycle never happened, and the closeout cannot see that: it checks the
+> control channel and SELinux, neither of which `finish_install` touches.
+
+The record asserts "every stage ran", and the closeout cannot detect a module
+stage that did not. Moving it earlier makes it assert what it cannot verify.
+
+### What the arrival spread now costs, and the one lever taken
+
+Five recorded arrivals: 14 470, 16 655, 16 730, 16 781, 17 127 ms - a 2 657 ms
+spread. Boot completion: 16 348-19 045 ms. The ranges overlap, which is the
+whole defect; `2f419930` lost by 382 ms and this boot won by 601 and still
+finished 1 126 ms late.
+
+`DfrEarlyRoot.arm()` now asks for `JobInfo.PRIORITY_HIGH`, guarded by
+`SDK_INT >= 33` because minSdk is 32. 628 persisted jobs were registered at boot
+on this device, which is the most likely home of the spread. **No boot has been
+recorded with it**, so it is a hypothesis with a mechanism, not evidence:
+promote nothing on it.
+
+`setExpedited` is refused twice over and is not an option -
+`JobInfo.enforceValidity()` throws "An expedited job cannot have a time delay"
+on the minimum latency and "An expedited job cannot have a deadline" on the
+override deadline, and both bounds are load-bearing. `DfrEarlyBootProbe`
+deliberately keeps the default priority: it is an instrument whose series is
+only comparable to itself, and it was never priority-matched to the dispatching
+job anyway, carrying no deadline. Five audit guards hold all of this.

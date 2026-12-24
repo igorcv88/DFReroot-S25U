@@ -359,6 +359,52 @@ object DfrEarlyRoot {
                 .setPersisted(true)
                 .setMinimumLatency(MINIMUM_LATENCY_MS)
                 .setOverrideDeadline(OVERRIDE_DEADLINE_MS)
+                .apply {
+                    /*
+                     * Queue position, and the one JobInfo lever this job can
+                     * legally pull. Measured arrival across five recorded boots:
+                     * 14 470, 16 655, 16 730, 16 781 and 17 127 ms - a 2 657 ms
+                     * spread against a firmware that completes its boot anywhere
+                     * in 16 348-19 045 ms, so the ranges overlap and boot
+                     * 2f419930 lost by 382 ms. That device had 628 persisted
+                     * jobs registered at boot (`dumpsys jobscheduler`), which is
+                     * the most likely home of the spread.
+                     *
+                     * PRIORITY_HIGH and not expedited, because expedited is
+                     * refused twice over here. AOSP's JobInfo.enforceValidity():
+                     *
+                     *   if (isExpedited) {
+                     *       if (hasEarlyConstraint) throw ..."An expedited job
+                     *           cannot have a time delay";
+                     *       if (hasLateConstraint)  throw ..."An expedited job
+                     *           cannot have a deadline";
+                     *
+                     * This job carries both - setMinimumLatency is the floor the
+                     * RTC-restore reasoning above needs, setOverrideDeadline the
+                     * ceiling 2026-10-13 bought - so setExpedited(true) would
+                     * throw, and buying it means giving both of those up.
+                     * PRIORITY_HIGH's own rules exclude only prefetch and
+                     * periodic jobs; this is neither.
+                     *
+                     * It is a HINT and not a guarantee, exactly like the deadline
+                     * documented above, and it is not evidence of anything: no
+                     * boot has yet been recorded with it. Do not promote a gate,
+                     * a dossier row or a doc claim on the strength of this line.
+                     *
+                     * Guarded because minSdk is 32 and setPriority arrived in 33.
+                     * On 32 the job keeps PRIORITY_DEFAULT, which is what every
+                     * recorded boot above already measured.
+                     *
+                     * DfrEarlyBootProbe deliberately does NOT get this. It is an
+                     * instrument, its series is only comparable to itself, and it
+                     * was never a priority-matched proxy for this job anyway -
+                     * it carries no deadline, so its arrival is governed
+                     * differently from the first JobStore read onwards.
+                     */
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        setPriority(JobInfo.PRIORITY_HIGH)
+                    }
+                }
                 .setExtras(PersistableBundle().apply {
                     putString(EarlyRootPolicy.EXTRA_GENERATION, generation)
                 })

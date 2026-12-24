@@ -4782,6 +4782,37 @@ def audit(json_mode=False):
                  "per boot by construction and Auto Root's trigger owns the budget "
                  "for the rest of the boot" % forbidden)
 
+    # Queue position, and the one JobInfo lever this job can legally pull. The
+    # callback's measured arrival spread 14 470-17 127 ms across five boots while
+    # the firmware completed its boot in 16 348-19 045 ms, so the ranges overlap
+    # and 2f419930 lost by 382 ms. 628 persisted jobs were registered at boot.
+    #
+    # It must stay a priority and never become setExpedited: AOSP's
+    # JobInfo.enforceValidity() throws "An expedited job cannot have a time delay"
+    # on the minimum latency AND "An expedited job cannot have a deadline" on the
+    # override deadline, so the call would throw at arm time and the catch would
+    # report EARLY_ROOT_NOT_ARMED - the floor and the ceiling are both load-bearing
+    # and are not for sale.
+    if "setPriority(JobInfo.PRIORITY_HIGH)" not in code_only(early_root_arm_src):
+        fail("the early-root dispatching job no longer asks for PRIORITY_HIGH; it "
+             "competes with hundreds of persisted jobs for a window measured in "
+             "hundreds of milliseconds")
+    if "Build.VERSION.SDK_INT >= 33" not in code_only(early_root_arm_src):
+        fail("setPriority is API 33 and minSdk is 32; the early-root arming must "
+             "keep its version guard or arming throws on an older platform")
+    for src_name in ("DfrEarlyRoot.kt", "DfrEarlyBootProbe.kt"):
+        if "setExpedited" in code_only(dfr_source(src_name)):
+            fail("%s calls setExpedited; with a minimum latency and an override "
+                 "deadline AOSP refuses that JobInfo twice over, so arming would "
+                 "fail outright" % src_name)
+    # The probe is an instrument. Its series is only comparable to itself, and it
+    # was never a priority-matched proxy for the dispatching job anyway - it
+    # carries no deadline. Giving it the same priority would silently rebase the
+    # measurement that found the early window.
+    if "setPriority" in code_only(dfr_source("DfrEarlyBootProbe.kt")):
+        fail("DfrEarlyBootProbe sets a job priority; the probe measures arrival "
+             "and must not have its own arrival moved (AGENTS.md 3.11)")
+
     # Arming: one cycle at a time, bound to the component and to this build.
     for required in ("setPersisted(true)", "setMinimumLatency(MINIMUM_LATENCY_MS)",
                      "forNamespace(NAMESPACE)", "getPendingJob(JOB_ID)",
