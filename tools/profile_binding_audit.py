@@ -248,6 +248,33 @@ def audit(json_mode=False):
              "contradict its own marker lines"
              % literal_marker.group(0))
 
+    # No shipped source may tell the owner that Auto Root covers a boot. The
+    # early policy reads autoRootJournalRecord - what Auto Root DID - and nothing
+    # about its opt-in, so coverage is a claim the code cannot support. Boot
+    # 2f419930 refused with that consolation in the same logcat that carried
+    # `[DFR][AUTOROOT] no automatic attempt: OPTED_OUT`: no root, and a refusal
+    # that said otherwise.
+    for _dirpath, _dirnames, _filenames in os.walk(
+            os.path.join(ROOT, "app", "src", "main")):
+        for _name in _filenames:
+            if not _name.endswith((".java", ".kt")):
+                continue
+            _p = os.path.join(_dirpath, _name)
+            try:
+                with open(_p, encoding="utf-8") as _f:
+                    _body = _f.read()
+            except OSError:
+                continue
+            # Line comments stripped as well as block ones, matching the exp.c
+            # marker-literal guard: a comment explaining why the phrase is gone
+            # must not fail the check that it is gone.
+            _code = re.sub(r"/\*.*?\*/", "", _body, flags=re.S)
+            _code = re.sub(r"//[^\n]*", "", _code)
+            if "trigger covers" in _code:
+                fail("%s tells the owner Auto Root covers a boot; no policy here "
+                     "reads its opt-in, so that is a consolation nobody verified"
+                     % rel(_p))
+
     # --- the section 39 invariant -------------------------------------------
     verified = c.get("ko_verified")
     ko_sha = c.get("ko_sha256")

@@ -1898,3 +1898,75 @@ And the runway is short at the other end: the job enters at 16 781 and
 earlier than the hop's own prerequisites, leaving about 1.7 s between first
 possible start and the animation's exit flag. Closing the gap by starting
 earlier is therefore bounded by networkstack, not by policy.
+
+## The early window is a race between two variable quantities — boot `2f419930` (2026-12-24 16:35)
+
+The owner reported "every boot is disarming Early Root; it cannot be a degraded
+boot any more". Correct on both counts, and the arming is not what failed.
+
+```text
+EARLY_ROOT_LAST_REARM=ARMED  action=ACTION_SHUTDOWN  via=registered
+state=EARLY_ROOT_ARMED  armed_boot_id=69b64fad  minimum_latency_ms=10000
+EARLY_ROOT_TRIGGER_ENTERED  16730  sys_boot_completed=1  bootanim_exit=1
+EARLY_ROOT_REFUSED          16750  detail=EARLY_ROOT_BOOT_ALREADY_COMPLETED
+```
+
+The shutdown re-arm worked, `via=registered` (so the runtime registration added
+for the `ACTION_SHUTDOWN` restriction is delivering). What failed is the
+**dispatch**, and correctly: the boot had already completed.
+
+| boot | job entered (ms) | `/proc/boot_stat` bootcomplete | margin | result |
+|---|---|---|---|---|
+| `69b64fad` | **14 470** | - | - | PASS; whole chain done at 16 456, `bootanim_exit=0` throughout |
+| `f8ccd848` | 16 655 | - | - | PASS |
+| `1cbfb001` | 16 781 | 19 045 | **+2 264** | PASS |
+| `2f419930` | 16 730 | **16 348** | **-382** | REFUSED |
+
+Two variable quantities, and their ranges overlap: the persisted callback arrives
+anywhere in 14 470-16 781 ms, and this firmware completes its boot anywhere in
+16 348-19 045 ms. Nothing in the chain is degraded; the callback simply lost by
+382 ms. Calling this a slow or degraded boot is the opposite of what happened -
+**the boot was 2 697 ms faster** than the one before it.
+
+`69b64fad` is worth naming separately: the callback arrived 2.3 s early, and the
+entire chain - dispatch, hop, native, post-root, soft-reboot dispatch - completed
+at 16 456 ms with `bootanim_exit=0` at every single step. The stated end goal has
+therefore been met once, by the callback happening to arrive early, not by
+anything the chain does.
+
+### The refusal told the owner a fallback had the boot, and it did not
+
+Both `PAST_WINDOW` and `BOOT_ALREADY_COMPLETED` ended "Auto Root's own trigger
+covers this boot". `EarlyRootPolicy`'s Inputs carry `autoRootJournalRecord` -
+what Auto Root DID - and **nothing about its opt-in**, so coverage was a claim the
+code could not support. The same logcat carried:
+
+```text
+[DFR][AUTOROOT] no automatic attempt: OPTED_OUT
+```
+
+The owner had turned Auto Root off *because* Early Root was on, which that very
+sentence encourages. So the boot got no root at all while the refusal reassured
+him. Both claims are removed rather than fixed by threading the opt-in in: a
+refusal states what it observed, and a consolation nobody verified is
+absence-as-permission wearing a reassuring face. `tools/profile_binding_audit.py`
+fails on the phrase in any shipped Java or Kotlin source.
+
+### The two triggers together do not double-run
+
+Worth stating because the removed sentence made the opposite arrangement look
+sensible. `AutoRootPolicy` reads the Early Root journal and refuses when it names
+the current boot and reached a phase:
+
+```java
+if (!PHASE_PREFLIGHT.equals(phase) || "1".equals(nativeStarted)) {
+    return refuse("Early Integrated Root already reached phase " + phase
+            + " in this boot; a hard reboot is the recovery boundary");
+}
+```
+
+Boot `2f419930` wrote **no journal** (`cycle state=EARLY_ROOT_CYCLE_BOUND`,
+`claim_elapsed_ms=-1`), because the dispatch refused before claiming an attempt.
+Auto Root was therefore permitted in that boot and was opted out. Both triggers
+enabled is the arrangement that survives a lost race; it is not a double run,
+and the per-boot journal is what makes that true (AGENTS.md 3.11).

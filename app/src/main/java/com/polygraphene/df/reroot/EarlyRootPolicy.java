@@ -3031,8 +3031,10 @@ public final class EarlyRootPolicy {
         if (in.callbackElapsedMs > EARLY_WINDOW_MS) {
             return refuse(PAST_WINDOW, "the callback arrived "
                     + (in.callbackElapsedMs / 1000) + "s after kernel boot, past the "
-                    + (EARLY_WINDOW_MS / 1000) + "s early window; Auto Root's own"
-                    + " trigger covers this boot");
+                    + (EARLY_WINDOW_MS / 1000) + "s early window. Whether Auto Root"
+                    + " then covers this boot depends on its opt-in, which this"
+                    + " policy does not read: this refusal is not a promise that the"
+                    + " boot gets root");
         }
         /*
          * Inside the window is not the same as before boot completion. See
@@ -3041,11 +3043,26 @@ public final class EarlyRootPolicy {
          * 30 s passes the first and must fail the second. An unrecognised
          * value refuses rather than falling through, like every other enum
          * here.
+         *
+         * NEITHER of these two refusals may say Auto Root "covers" the boot,
+         * and both used to. This policy's Inputs carry autoRootJournalRecord -
+         * what Auto Root DID - and nothing about its opt-in, so coverage is a
+         * claim the code cannot support. Boot 2f419930 on 2026-12-24 is what
+         * that cost: the callback arrived at 16 730 ms against a boot that
+         * completed at 16 348, this refusal fired, and the same logcat carried
+         * `[DFR][AUTOROOT] no automatic attempt: OPTED_OUT`. The boot got no
+         * root at all while the refusal told its owner a fallback had it.
+         *
+         * The fix is to stop asserting, not to thread the opt-in in: a refusal
+         * states what it observed, and a consolation nobody verified is the
+         * absence-as-permission shape of AGENTS.md 2 wearing a reassuring face.
          */
         if (BOOT_COMPLETED.equals(in.bootCompletedState)) {
             return refuse(BOOT_ALREADY_COMPLETED, "sys.boot_completed is already 1 at "
                     + (in.callbackElapsedMs / 1000) + "s; this boot is no longer the"
-                    + " early window and Auto Root's own trigger covers it");
+                    + " early window. Whether Auto Root then covers it depends on its"
+                    + " opt-in, which this policy does not read: this refusal is not a"
+                    + " promise that the boot gets root");
         }
         if (!BOOT_NOT_COMPLETED.equals(in.bootCompletedState)) {
             return refuse(BOOT_STATE_UNKNOWN, "whether this boot has completed could"
