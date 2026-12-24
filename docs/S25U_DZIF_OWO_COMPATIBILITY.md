@@ -2147,3 +2147,62 @@ settled here:
 So this is recorded as a measured answer to a question the code already asked,
 and as the strongest remaining candidate for the post-root half - not as an
 approved change. It belongs to RMGLabs-Payloads, not to this repository.
+
+## Boot `e8146b67` (2026-12-24 18:37): first boot on `PRIORITY_HIGH`, ~3 s of lock screen
+
+Build `2.0.46-dzif-ci.117` (CI run 117, head `ac38b39`, which contains
+`17293fd`, so the dispatching job asked for `PRIORITY_HIGH`). Chain complete:
+`cycle CLAIMED`, `journal phase=COMPLETE`, `attempts=1`, `native_started=1`,
+`POST_ROOT_COMPLETE`, `transport_fix=kdp-cred-1`, SELinux Enforcing. The owner
+reported ~3 s of lock screen.
+
+Clock mapping: the restarted framework logged `LOCKED_BOOT_COMPLETED`
+`elapsed_ms=37714` at wall 18:38:18.028, so ktime 0 = 18:37:40.314. Wall-clock
+rows below are converted with that one anchor (a few ms of error).
+
+| boundary | ktime ms | source |
+|---|---|---|
+| AMS ready | 15 272 | `enhanced_boot_stat` |
+| `JOB_ENTERED` | **17 139** | trace — later than every prior arrival (14 470 – 17 127) |
+| `NATIVE_RETURNED` | 18 330 | trace; native 615 ms, `TRIG ok i=0 t_ms=60` |
+| `wm_boot_animation_done` | 18 635 | `enhanced_boot_stat` |
+| firmware bootcomplete | 19 102 | `enhanced_boot_stat` |
+| `POST_ROOT_COMPLETE` | 19 690 | trace; `pre_closeout_ms=1287`, app waited 1 315 |
+| `CHAIN_SOFT_REBOOT` | 19 728 | trace |
+| first receiver log line (`DFR_SU_STEP=OK`) | ~20 273 | logcat 18:38:00.587 |
+| ksud `command: SoftReboot` | ~20 607 | logcat 18:38:00.921 |
+| `EXEC_OUTCOME=RETURNED` | ~20 642 | logcat 18:38:00.956 |
+| `zygisk_lsposed/emulated-soft-reboot.sh` exec | ~20 658 | logcat 18:38:00.972 |
+| ksud `init_event: stop` (framework teardown) | ~21 123 | logcat 18:38:01.437 |
+
+Readings, measured:
+
+- **Arrival.** `PRIORITY_HIGH` did not produce an early callback in this boot.
+  Relative to AMS ready the entry was 1 867 ms, against 2 042 and 1 968 in the
+  earlier reference boots, so the absolute lateness here is mostly a late AMS
+  ready. One boot; the prior spread already covers it. Nothing is promoted.
+- **Post-root, 1 287 ms**, against 1 546 in `81578ec8`. Its run-1 module
+  sepolicy timings are **not recoverable**: the main logcat buffer in this
+  capture begins at 18:38:00.567, after the late-load run.
+- **Run 2 module sepolicy, second sample:** `zygisksu` 01.724→01.811 = 87 ms,
+  `zygisk_lsposed` 01.812→01.895 = 83 ms, **170 ms** total, against 177 ms in
+  `81578ec8`. Two samples now agree for run 2. Run 1 still has one (530 ms), so
+  the 3x gap is still not a property.
+- **Dispatch to teardown, ~1 395 ms — not decomposed in any earlier record.**
+  From `CHAIN_SOFT_REBOOT` to ksud's `stop`:
+  - ~545 ms from the dispatch to the receiver's first log line (the broadcast
+    hand-off and the first root transport). The main-buffer lines that would
+    split it fell before 18:38:00.567 and are gone, and the soft-reboot trace
+    is single-slot. **Unattributed.**
+  - ~334 ms from that line to ksud's `SoftReboot` command: precheck/digest,
+    the pre-exec boot-health record, the second transport.
+  - ~516 ms inside ksud before `stop`, of which ≤ 465 ms lies between the exec
+    of `zygisk_lsposed/emulated-soft-reboot.sh` and `stop`. Whether that script
+    is the cost or only the last line before it has **not been read**.
+
+What this changes about the plan, stated as a hypothesis: the deferral
+candidate above attacks ≤ 530 ms of post-root; this interval is ~1.4 s and sits
+on the same visible path, after the chain has finished. It has one sample and
+its largest part is unattributed. The next step is to make it attributable — a
+durable multi-phase timing record across the receiver, or a capture that keeps
+those main-buffer lines — not to change it.
