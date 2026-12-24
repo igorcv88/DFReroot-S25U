@@ -2007,7 +2007,7 @@ saw the record at .517, so it blocked for 1 490 ms of it.
 |---|---|---|
 | .952 → 55.016 | 64 | KMI detection |
 | 55.016 → .147 | 131 | ksuinit opens `/dev/kmsg` |
-| **55.147 → .586** | **439** | **insmod** - kallsyms relocation + `init_module` |
+| **55.147 → .586** | **439** | **`init_module` alone** - see the correction below |
 | 55.586 → .717 | 131 | to `DFR_KO_LOADED` |
 | 55.717 → .736 | 19 | init mount-namespace switch |
 | **55.736 → 56.070** | **334** | **`zygisksu` sepolicy** (`batch partially succeeded: 20/22`) |
@@ -2016,7 +2016,44 @@ saw the record at .517, so it blocked for 1 490 ms of it.
 | → 56.497 | ~170 | tail to the published record |
 
 So **~760 ms of the 1 546 is KernelSU module-lifecycle work**, 530 ms of it
-sepolicy for two modules the owner installed, and only 439 ms is the insmod.
+sepolicy for two modules the owner installed.
+
+#### The 439 ms is the kernel's, not the relocation's - a correction
+
+This table first attributed the 439 ms to "insmod - kallsyms relocation +
+`init_module`", and named the pinned 64-symbol offset table as its lever. **That
+was wrong, and reading `ksuinit` is what corrected it.** In upstream
+`userspace/ksuinit/src/lib.rs`, `load_module()` runs in this order:
+
+1. read the `.ko`, parse the ELF, collect undefined symbols;
+2. `for_each_kernel_symbols(...)` - the whole `/proc/kallsyms` pass, with an
+   early exit once every symbol is resolved;
+3. `open_kmsg_at_end()`, **which is where `log::info!("Reading kernel log from
+   {path}")` is emitted**;
+4. `init_module(&buffer, params)`.
+
+The kmsg line therefore falls *after* the relocation and immediately *before*
+the syscall. So the two windows read:
+
+| window | ms | what it actually contains |
+|---|---|---|
+| "Loading kernelsu.ko for KMI" → "Reading kernel log" | **131** | `.ko` read, ELF parse, symbol collection **and the entire kallsyms pass** |
+| "Reading kernel log" → "loaded successfully!" | **439** | **`init_module` on its own** |
+
+None of `apply-v330-dfr-marker-binds-module.py`,
+`apply-v330-secure-late-load.py` or `apply-v330-staged-daemon-hotfix.py`
+references `open_kmsg_at_end`, `for_each_kernel_symbols` or that log line, so the
+built binary keeps upstream's ordering and the reading holds for the shipped
+ksud.
+
+The consequence is the opposite of what was planned: **the 439 ms is the kernel's
+own module loader, which no userspace change shortens**, and the pinned offset
+table could address at most part of the 131 ms - from which the file read and the
+ELF parse must still be subtracted. Attacking "the insmod" is not available. The
+instrumentation keys were added before this was read; they now serve to confirm
+the split on the device rather than to find it, which is still worth having (a
+vendored ksuinit could differ from the upstream read above) but is no longer a
+search for an optimisation.
 
 The equivalent breakdown for `1cbfb001` is **not recoverable**: four `KernelSU`
 lines survived in that archive's logcat, the buffer having rotated before

@@ -130,9 +130,11 @@ public final class PostRootStatusTest {
         /*
          * The split added on 2026-12-24. Boot 81578ec8 put 439 ms between
          * ksuinit opening /dev/kmsg and "kernelsu.ko loaded successfully!" -
-         * the largest step of a 1 546 ms post-root phase - and that window
-         * holds both the /proc/kallsyms SHN_ABS relocation and init_module.
-         * Nothing emitted today separates them.
+         * the largest step of a 1 546 ms post-root phase. Reading ksuinit then
+         * showed that window is init_module alone: the kallsyms pass completes
+         * before open_kmsg_at_end(), the function that logs that line. These
+         * keys therefore confirm on the device what the source says, which is
+         * not the same evidence.
          *
          * Each is asserted ALONE as well as together, because ksud will gain
          * them in one commit and could emit one and not the other if a store
