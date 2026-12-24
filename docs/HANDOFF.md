@@ -1,5 +1,37 @@
 # DFReroot S25U / ZZIC — handoff
 
+> **Where to pick up, 2026-12-21: two more Early Root boots, no build change.**
+>
+> Early Integrated Root with the chained pre-unlock soft reboot reached a
+> **functional pass on its first physical boot** on 2026-12-19
+> (`2.0.46-dzif-preview`, boot `099b44dd`): one native attempt, post-root at
+> 23.289 s with `user_unlocked=0`, SELinux Enforcing, the teardown dispatched
+> 2 ms later over `BOOT_HEALTH_PENDING`, the framework restarted under the same
+> `boot_id`, `BOOT_HEALTH_CONVERGED`, no `_KP` and no new rollback through 860 s.
+> The owner saw one continuous animation and a system already rooted with Zygisk
+> Next and LSPosed live. Full capture:
+> `docs/S25U_DZIF_OWO_COMPATIBILITY.md`; what is still owed:
+> `docs/S25U_DZIF_OWO_PHYSICAL_QUALIFICATION.md`.
+>
+> **The next thing is two more boots of the same build**, and the collection in
+> the boot after the third. `REPRODUCIBILITY=PENDING` is the only thing between
+> `FUNCTIONAL_PASS` and `PHYSICAL_PASS`.
+>
+> **Three facts not to misread.**
+> `EARLY_ROOT_POST_ROOT_BEFORE_FIRST_BOOTANIM_EXIT` is **NOT MET** (18.994 s vs
+> 23.289 s) and is recorded as such — the product goal was met and the temporal
+> one was not, and §11 of `docs/EARLY_ROOT.md` shows no trigger change reaches it.
+> The converged handshake is **evidence against** the `bootchecker` rollback
+> hypothesis and not a refutation: the two rollback runs have no post-restart
+> property record. And the APK has **not** been bound to a CI commit, so the
+> result names the version pair only.
+>
+> **Owner decision, 2026-12-19: Early Root arming is now persistent.** The
+> device re-arms itself at shutdown until disarmed; a changed build, daemon
+> digest or firmware, or an unresolved incident, removes the standing
+> authorisation. `AGENTS.md` §3.11 and `docs/EARLY_ROOT.md` §6a carry the rule
+> and the measured reason the re-arm is at shutdown rather than at boot.
+
 > **Owner decision, 2026-11-12: the acquisition route refuses on evidence
 > AGAINST it, not on the absence of evidence for it.**
 >
@@ -2631,3 +2663,214 @@ floor.
   loop's 1000 ms of `usleep` are 5537 of the 8971 ms after dispatch, and they
   are where the remaining deficit has to come from. Changing the page-cache
   write profile is not an agent's call.
+
+---
+
+# Handoff — 2026-12-24, end of the PRIORITY_HIGH / insmod session
+
+Pick up here. Branch `ccr-12374860-opnz49`, PR #108, `mergeable=true`, `clean`,
+36 commits, 0 unresolved threads. CI green on the head commit. **Do not merge,
+do not publish a release, do not run a hardware operation without the owner
+asking for it in their own words.**
+
+The owner ended this session because he feared it was going in circles. That
+fear is worth taking seriously and is addressed at the bottom: **two causal
+claims in this session were wrong and were retracted after the fact, both times
+because something was reasoned out before it was read.** Read "How this session
+went wrong" before trusting any inference below that is not a measurement.
+
+## 1. The actual problem, in one paragraph
+
+The end goal is for the whole chain to finish inside the boot animation, so no
+lock screen is ever drawn. It is a race between two variable quantities whose
+ranges OVERLAP, which is the entire defect:
+
+| quantity | observed range |
+|---|---|
+| when the persisted callback arrives | 14 470 – 17 127 ms (5 boots) |
+| when the firmware completes its boot | 16 348 – 19 045 ms |
+
+Boot `2f419930` lost by 382 ms (refused, `EARLY_ROOT_BOOT_ALREADY_COMPLETED`).
+Boot `81578ec8` won by 601 ms, ran to completion, and still dispatched its soft
+reboot 1 126 ms after boot completion — the owner saw ~3 s of lock screen. Boot
+`69b64fad` is the only one that met the goal: the callback arrived at 14 470 and
+the whole chain finished at 16 456 with `bootanim_exit=0` at every step. It did
+so by luck of scheduling, not by anything the chain does.
+
+So there are two independent halves, and both matter:
+
+- **arrival** — a 2 657 ms spread in when JobScheduler runs the callback;
+- **post-root duration** — 1 546 ms on `81578ec8`, of which only part is ours.
+
+## 2. What this session changed (all pushed, all CI-green)
+
+| commit | what |
+|---|---|
+| `e658b25` | Removed the claim "Auto Root's own trigger covers this boot" from `PAST_WINDOW` and `BOOT_ALREADY_COMPLETED`. `EarlyRootPolicy` carries `autoRootJournalRecord` (what Auto Root DID) and **nothing about its opt-in**, so coverage was unsupportable. Boot `2f419930` refused with that consolation in the same logcat that carried `[DFR][AUTOROOT] no automatic attempt: OPTED_OUT`: no root at all, and a refusal that said otherwise. Audit guard, negative-tested in two files. |
+| `17293fd` | `DfrEarlyRoot.arm()` asks for `JobInfo.PRIORITY_HIGH`, guarded by `SDK_INT >= 33` (minSdk 32). Five audit guards, each negative-tested. |
+| `40f2b02` | `kallsyms_ms` and `init_module_ms` added to `PostRootStatus.TIMING_KEYS`. Consumer-first, as the file's own contract requires. Also fixed two guard defects found by negative test. |
+| `ac38b39` | **Correction** of `40f2b02`'s and the compat doc's attribution of the 439 ms. |
+| `ecd1479` | Measured the double module lifecycle; **retracted** the suggestion to uninstall the Zygisk modules. |
+
+**The only behavioural change on the device is `PRIORITY_HIGH`.** The timing keys
+do nothing until ksud emits them, which it does not. Everything else is
+documentary or a refusal message.
+
+## 3. Dead ends, each closed with evidence — do not reopen
+
+- **`setExpedited` on the dispatch job.** AOSP `JobInfo.enforceValidity()`:
+  `"An expedited job cannot have a time delay"` on `setMinimumLatency` and
+  `"An expedited job cannot have a deadline"` on `setOverrideDeadline`. The job
+  carries both and both are load-bearing. An audit guard now fails on it.
+- **A broadcast instead of the job.** `LOCKED_BOOT_COMPLETED` reached the app at
+  16 730, 19 404 and 32 649 ms in three boots, against callback arrivals of
+  16 730, 17 127 and 14 470. The broadcast was never earlier and was once 18 s
+  later. JobScheduler is already the earliest thing available.
+- **`do_not_force_rush_execution_at_boot`.** Already `false` on this device —
+  the platform is already rushing jobs at boot. Nothing to flip.
+- **Publishing `POST_ROOT_COMPLETE` before the module lifecycle.** Refused by
+  design in `apply-v330-staged-daemon-hotfix.py`: the marker asserts that every
+  stage ran, and the closeout checks only the control channel and SELinux, so it
+  cannot see a module stage that did not happen.
+- **Optimising the insmod.** There is no insmod to optimise; see §5.
+- **Uninstalling `zygisksu` / `zygisk_lsposed`.** The soft reboot exists to
+  restart zygote and *apply* those modules. Removing them removes the reason for
+  the operation whose cost is being reduced.
+
+## 4. Where the 1 546 ms post-root actually goes (boot `81578ec8`)
+
+From ksud's own log, `command: LateLoad` 17:46:54.951 → `POST_ROOT_COMPLETE`
+.497. The app read `pending: stale boot_id` at .027 and the record at .517, so it
+blocked for 1 490 ms of it.
+
+```
+  64 ms  KMI detection
+ 131 ms  .ko read + ELF parse + symbol collection + the ENTIRE kallsyms pass
+ 439 ms  init_module alone                      <- the kernel's, not ours
+  19 ms  init mount-namespace switch
+ 334 ms  zygisksu sepolicy      (batch partially succeeded: 20/22)
+ 196 ms  zygisk_lsposed sepolicy
+  57 ms+ service.d: .zn_cleanup.sh, zygisksu, zygisk_lsposed
+~170 ms  tail to the published record
+```
+
+The equivalent breakdown for the other good boot (`1cbfb001`, 859 ms aggregate)
+is **not recoverable** — four `KernelSU` lines survived its logcat. So this is
+one decomposed sample, not a regression against a baseline.
+
+## 5. The 439 ms belongs to the kernel — read this before planning anything
+
+An earlier version of the table above called that window "insmod — kallsyms
+relocation + `init_module`" and named the pinned 64-symbol offset table as its
+lever. **Wrong.** In `userspace/ksuinit/src/lib.rs`, `load_module()` runs:
+
+1. read the `.ko`, parse the ELF, collect undefined symbols;
+2. `for_each_kernel_symbols(...)` — the whole `/proc/kallsyms` pass, early-exit;
+3. `open_kmsg_at_end()`, **which is where `log::info!("Reading kernel log from
+   {path}")` is emitted**;
+4. `init_module(&buffer, params)`.
+
+The kmsg line falls *after* the relocation and immediately *before* the syscall.
+So the relocation is inside the 131 ms, and the 439 ms is the kernel's module
+loader. No userspace change shortens it. None of the three patches that touch
+ksuinit references that log line, `open_kmsg_at_end` or
+`for_each_kernel_symbols`, so this holds for the shipped binary.
+
+`kallsyms_ms`/`init_module_ms` were added before this was read. They now confirm
+the split on the device rather than find it — a weaker reason than the one they
+landed under, and the true one.
+
+## 6. The one open candidate, and what it still needs
+
+**Defer the module stages in the `late_load` run, because the soft reboot
+performs them anyway.** Measured in boot `81578ec8`:
+
+| run | `zygisksu` | `zygisk_lsposed` | total |
+|---|---|---|---|
+| 1 — in `late_load`, critical path | 334 ms | 196 ms | **530 ms** |
+| 2 — after the soft reboot, `post-fs-data` | 87 ms | 90 ms | **177 ms** |
+
+Same files, same boot, 3× apart, and run 2 is the **more complete** one: it
+executes `zygisksu/post-fs-data.sh`, which run 1 never reaches. Why run 2 is
+faster is **unexplained** — page cache is a candidate, not a cause.
+
+**The owner authorised all three of the following on 2026-12-24**, as work to
+be done. Read the boundary at the end of this subsection: settling them produces
+the evidence, and shipping the deferral is a separate decision he has not made.
+
+Three things are unsettled:
+
+1. `POST_ROOT_COMPLETE` asserts every stage ran. A shorter run needs a record
+   that honestly asserts the smaller thing, not the old claim over less work.
+2. **Nothing has established that the interval between `late_load` and the soft
+   reboot needs no module sepolicy.** Plausible is not measured. The failure
+   shape is a soft reboot running without a policy it needed. **This is the
+   authorised next step** - read what `ksud soft-reboot` touches between the two
+   runs, from the source, not from where its log lines fall. That inference is
+   what produced both of this session's retractions (section 9).
+3. 530 ms and 177 ms are each one observation. **Authorised: collect more
+   boots.** The second-run figure needs at least one more sample before the
+   3x gap is treated as a property rather than a coincidence, and the reason it
+   is faster stays unexplained until something explains it.
+
+**The boundary, stated so it is not assumed either way.** "Settle item 1" means
+work out what a record over a shorter run can honestly assert, and write that
+down. It is **not** approval to change what `POST_ROOT_COMPLETE` asserts, nor to
+ship the deferral. That touches the fail-closed contract at its centre, and the
+owner approved the investigation, not the change. Bring him the three answers and
+a proposal; let him decide.
+
+The change belongs to **RMGLabs-Payloads** (clone at `/home/user/rmglabs-payloads`,
+branch `claude/post-root-timing-1798045410`, PR #35 open, CI green), not to this
+repository.
+
+## 7. What the next physical boot should be read for
+
+The next armed boot is the first datum on `PRIORITY_HIGH`. Read
+`EARLY_ROOT_JOB_ENTERED` in `40_trace.txt`. Prior range 14 470–17 127 ms. **One
+boot decides nothing** — the 2 657 ms spread existed without the change, so a
+single low arrival is inside the old distribution. No gate, dossier row or doc
+claim may be promoted on it.
+
+Also still unobserved: a capture of a soft reboot that **hangs** on an animation
+(the "Powered By Android" regime the owner has reported).
+
+## 8. Standing constraints that did not change
+
+Auto Root is currently `OPTED_OUT` on the device and the owner turned it off
+because Early Root was on — encouraged by the refusal text now removed. **Both
+triggers enabled is the arrangement that survives a lost race**, and it is not a
+double run: `AutoRootPolicy` refuses when the Early Root journal names the
+current boot and reached a phase, and a refused dispatch writes no journal
+(`2f419930`: cycle `BOUND`, `claim_elapsed_ms=-1`). **The owner agreed to re-enable Auto Root on 2026-12-24.** That is an action on
+the device, not in this tree, so nothing here proves it happened: confirm it in
+the next collection, where `10_logcat.txt` must stop carrying
+`[DFR][AUTOROOT] no automatic attempt: OPTED_OUT`. Until a capture shows that,
+treat the device as still opted out.
+
+The owner's section 13 list stands: do not touch the Early Root architecture,
+the JobScheduler/readiness mechanism beyond the priority line, firmware/artefact
+binding, duplicate-execution protections, the privileged transport, SELinux
+Enforcing, the immediate chaining after post-root, or BootChecker; do not
+reintroduce boot health as a dispatch precondition; do not hold the UI to
+satisfy the old temporal criterion.
+
+## 9. How this session went wrong — read before inferring anything
+
+Two retractions, same shape both times: **a conclusion drawn from where
+something sits in a log, before reading the source that puts it there.**
+
+- The 439 ms was attributed to the kallsyms relocation for most of the session,
+  and an optimisation was planned and approved on that basis. Reading 50 lines
+  of `ksuinit` refuted it. The owner had already approved attacking it.
+- Uninstalling the Zygisk modules was proposed to recover 530 ms. The owner
+  refuted it in one line — it removes the reason the soft reboot exists. That
+  needed no measurement, only thinking it through, and it was not thought
+  through.
+
+Both were caught, both are corrected in the tree, and neither reached the
+device. But the pattern is the one AGENTS.md 3.6.1 documents three times
+already, and the honest reading of this session is that it produced **one
+behavioural change (a hint, unproven), two useful measurements, two corrections
+of its own errors, and a lot of prose**. Anything below a measurement in this
+document should be treated as a hypothesis with a mechanism, nothing more.

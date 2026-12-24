@@ -116,6 +116,27 @@ show "early-job probe" cat /data/system/dfreroot-early-job-probe
 show "early-job arm" cat /data/system/dfreroot-early-job-arm
 show "early-job callback" cat /data/system/dfreroot-early-job-callback
 show "locked-boot marker" cat /data/system/dfreroot-locked-boot-marker
+# The standing enablement (2026-12-19 owner decision), and the cycle it
+# archived.
+#
+# Two things this answers that nothing else can. First, whether the device is
+# re-arming itself at all: with a standing enablement the arm record above was
+# written by the previous SHUTDOWN rather than by the owner, so "armed" no
+# longer implies "somebody pressed a button before this boot".
+#
+# Second, where the previous cycle's evidence went. A re-arm archives the cycle
+# it replaces, so after a shutdown re-arm the journal and trace of the boot that
+# just ran are at <path>.prev - and reading only the live paths in the NEXT boot
+# would report an absence that is a rename. That is the same defect the
+# -early-boot-probe path name produced on 2026-10-13, which is why both are read
+# here rather than inferred.
+show "early-root standing enablement" cat /data/system/dfreroot-early-root-enable
+show "early-root journal (previous cycle)" \
+    cat /data/system/dfreroot-early-root-journal.prev
+show "early-root trace (previous cycle)" \
+    cat /data/system/dfreroot-early-root-trace.prev
+show "early-root cycle (previous cycle)" \
+    cat /data/system/dfreroot-early-root-cycle.prev
 
 # --- who tore userspace down, if anybody in THIS app did ------------------
 # The 2026-10-13 PASS boot had both boot broadcasts re-delivered 66.3 min in,
@@ -140,12 +161,29 @@ say "sys.boot_completed=$(getprop sys.boot_completed)"
 say "service.bootanim.exit=$(getprop service.bootanim.exit)"
 say ""
 
-# 4. The AGENTS.md 3.6.2 baseline: a boot where nothing restarted userspace.
-say "=== boot-health properties (3.6.2 baseline, no userspace teardown) ==="
+# 4. The firmware's boot-health handshake, read LIVE at collection time.
+#
+# The header used to say "3.6.2 baseline, no userspace teardown", which was
+# true when the early chain could not reach the soft reboot and became false
+# the moment it could. On 2026-12-19 it printed over a boot whose userspace HAD
+# been torn down and rebuilt 37 s in - so the one line telling the reader what
+# these properties mean was asserting the opposite of what had happened.
+#
+# What they are: the CURRENT values, whatever this boot did. A boot with a
+# chained soft reboot has its before/after pair in the soft-reboot health
+# record above (pre_* and post_*, written by two different pids); these are
+# neither half of that pair. Read them as "where the handshake stands now".
+say "=== boot-health properties (live at collection; see soft-reboot health" \
+    "above for the pre/post pair when this boot tore userspace down) ==="
 say "dev.bootcomplete=$(getprop dev.bootcomplete)"
 say "dev.platform_bootcomplete=$(getprop dev.platform_bootcomplete)"
 say "init.svc.zygote=$(getprop init.svc.zygote)"
 say "init.svc.bootchecker=$(getprop init.svc.bootchecker)"
+# Both bootchecker services, not one. AGENTS.md 3.6.2 records that the rc
+# action restarts `bootchecker` while the rule keyed on dev.bootcomplete=1
+# starts `bootchecker-bootc`, and that the direct read of BOTH early in a boot
+# is still owed. Printing one of the two is what made that read owed.
+say "init.svc.bootchecker-bootc=$(getprop init.svc.bootchecker-bootc)"
 say "sys.bootstat.first_boot_completed=$(getprop sys.bootstat.first_boot_completed)"
 show "bootchecker.rc (the rules that key on these)" cat /system/etc/init/bootchecker.rc
 show "rollback timeline (CrashRecovery's own view)" dumpsys rollback

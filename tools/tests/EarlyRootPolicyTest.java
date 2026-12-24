@@ -762,6 +762,44 @@ public class EarlyRootPolicyTest {
                         && !EarlyRootPolicy.earlyLoadAuthorized(OWO_FP,
                                 "f680f959472e994110eb1281d6aa47ed3cd934ae5775f5e9e378a2e946ae69e3"),
                 "OWO does not inherit an OXM daemon or the panicked pair");
+        // Owner decision 2026-12-23: the same OWO pair rebuilt to publish the
+        // post-root timing fields (RMGLabs run 51395669856, source 3826ea63).
+        final String OWO_TIMED_KSUD =
+                "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e04937545439db";
+        check(EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_TIMED_KSUD),
+                "the timed OWO transient pair may be armed");
+        // BOTH, because the entry was added beside the previous pair rather than
+        // replacing it: withdrawing an authorization the owner gave is a
+        // decision the owner did not make, and the earlier entry is the one with
+        // a physical early-load PASS behind it (boot 099b44dd).
+        check(EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_KSUD)
+                        && EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_TIMED_KSUD),
+                "authorizing the timed pair did not withdraw the previous one");
+        // And the list still answers about ONE pair at a time. Two entries for a
+        // firmware are not a choice: the digest comes from
+        // KsudStage.pinnedKsudSha256(), which is one value per build, so the
+        // installed APK decides which entry can match and the list never selects.
+        check(!EarlyRootPolicy.earlyLoadAuthorized(DZIF_FP, OWO_TIMED_KSUD)
+                        && !EarlyRootPolicy.earlyLoadAuthorized(OWO_FP,
+                                OWO_TIMED_KSUD.substring(0, 63) + "0")
+                        && !EarlyRootPolicy.earlyLoadAuthorized(OWO_FP,
+                                OWO_TIMED_KSUD.toUpperCase(java.util.Locale.ROOT)),
+                "the timed digest is exact, case-sensitive and bound to OWO alone");
+        in = ready();
+        in.deviceFingerprint = OWO_FP;
+        in.ksudSha256 = OWO_TIMED_KSUD;
+        in.armRecord = EarlyRootPolicy.formatArm(ARMED_BOOT,
+                EarlyRootPolicy.EXPECTED_JOB_ID, NS, 15_000L, 1, CODE, NAME,
+                OWO_TIMED_KSUD, OWO_FP, 300_000L, 1759000000000L, GEN);
+        in.qualificationRecord = AutoRootPolicy.formatQualification(CODE, NAME,
+                OWO_TIMED_KSUD, OWO_FP, QUAL_BOOT, 1759000000000L, false, QUAL_BOOT);
+        check(EarlyRootPolicy.evaluate(in).allow,
+                "the timed OWO pair dispatches end to end");
+        // A record armed under one digest must not dispatch under the other.
+        in.ksudSha256 = OWO_KSUD;
+        check(!EarlyRootPolicy.evaluate(in).allow,
+                "an arm record from the timed pair refuses a dispatch carrying"
+                        + " the previous daemon");
         in = ready();
         in.deviceFingerprint = OWO_FP;
         in.ksudSha256 = OWO_KSUD;
@@ -1645,19 +1683,34 @@ public class EarlyRootPolicyTest {
         check(EarlyRootPolicy.THERMAL_RESTRICTED.equals(
                         EarlyRootPolicy.evaluateArmingThermal(3, Float.NaN).code),
                 "above MODERATE refuses with the same code");
-        check(EarlyRootPolicy.evaluateArmingThermal(1, 0.5f).allow,
-                "LIGHT (1) with margin allows: at LIGHT only MIN/LOW are restricted");
+        // LIGHT (1) now REFUSES. Measured on 2026-12-22: two armings at status 1
+        // / headroom 0.8367 produced a job the scheduler held with
+        // `Restricted due to: thermal`, while one at status 0 / 0.563 ran the
+        // chain. The band between LIGHT and MODERATE is one reboot wide.
+        check(!EarlyRootPolicy.evaluateArmingThermal(1, 0.5f).allow,
+                "LIGHT (1) refuses even with headroom margin: a reboot from LIGHT "
+                        + "was measured to reach MODERATE, where the job is held");
+        check(EarlyRootPolicy.THERMAL_RESTRICTED.equals(
+                        EarlyRootPolicy.evaluateArmingThermal(1, 0.5f).code),
+                "and refuses as RESTRICTED, the status branch, not NO_MARGIN");
         check(EarlyRootPolicy.evaluateArmingThermal(0, 0.1f).allow,
                 "NONE (0) allows");
-        // The margin the owner asked for: below the blocking line, because the
-        // reboot itself heats the device.
-        check(!EarlyRootPolicy.evaluateArmingThermal(1, 0.85f).allow,
+        check(EarlyRootPolicy.evaluateArmingThermal(0, 0.56f).allow,
+                "NONE (0) at the headroom of the arming that WORKED still allows: "
+                        + "the tightening must not refuse the measured good case");
+        // The headroom branch is now this firmware's own LIGHT boundary. It is
+        // still reachable on its own, because a status of 0 with a headroom at
+        // or past the boundary is a device about to cross it.
+        check(!EarlyRootPolicy.evaluateArmingThermal(0, 0.8333333f).allow,
                 "at the headroom limit refuses: a reboot restarts every process "
                         + "and there is no margin left");
         check(EarlyRootPolicy.THERMAL_NO_MARGIN.equals(
-                        EarlyRootPolicy.evaluateArmingThermal(1, 0.9f).code),
+                        EarlyRootPolicy.evaluateArmingThermal(0, 0.9f).code),
                 "past the limit refuses for lack of margin, not as RESTRICTED");
-        check(EarlyRootPolicy.evaluateArmingThermal(1, 0.8499f).allow,
+        check(!EarlyRootPolicy.evaluateArmingThermal(0, 0.8367f).allow,
+                "the exact headroom of the two armings that FAILED is refused, "
+                        + "which is the whole point of moving the limit");
+        check(EarlyRootPolicy.evaluateArmingThermal(0, 0.8332f).allow,
                 "just under the limit still allows");
         // THE ASYMMETRY. This gate protects a reboot, not the device, so an
         // unobtainable reading must not withhold the capability - that would be
@@ -1669,12 +1722,14 @@ public class EarlyRootPolicyTest {
         check(EarlyRootPolicy.THERMAL_UNREADABLE.equals(blind.code),
                 "and says so, so nobody reads it back as a measured pass");
         // NaN must never behave like a low reading.
-        check(EarlyRootPolicy.evaluateArmingThermal(1, Float.NaN).allow,
+        check(EarlyRootPolicy.evaluateArmingThermal(0, Float.NaN).allow,
                 "a readable status with NaN headroom is judged on the status alone");
         check(!EarlyRootPolicy.evaluateArmingThermal(2, Float.NaN).allow,
                 "NaN headroom does not rescue a MODERATE status");
+        check(!EarlyRootPolicy.evaluateArmingThermal(1, Float.NaN).allow,
+                "nor a LIGHT one, now that LIGHT is the refusing level");
         check(EarlyRootPolicy.THERMAL_OK.equals(
-                        EarlyRootPolicy.evaluateArmingThermal(1, Float.NaN).code),
+                        EarlyRootPolicy.evaluateArmingThermal(0, Float.NaN).code),
                 "a status-only pass is OK, not UNREADABLE: one reading is a "
                         + "measurement");
         // The record's own formatting: a failed reading is the token, never a
@@ -2114,8 +2169,302 @@ public class EarlyRootPolicyTest {
             }
         }
 
+        standingEnablement();
+
         System.out.println("EarlyRootPolicyTest: " + pass + "/" + (pass + fail)
                 + " passed");
         if (fail != 0) System.exit(1);
+    }
+
+    /**
+     * The standing enablement (2026-12-19 owner decision), element by element.
+     *
+     * Each of the three suspensions costs something real to reach on hardware -
+     * an app update, a repinned daemon, a firmware flash - and the fourth, the
+     * incident latch, costs a kernel panic. A gate that cannot fail is not a
+     * gate (AGENTS.md 5), so each gets its own case here, and so does the
+     * distinction the device cannot show: which refusals VOID the enablement and
+     * which merely decline one re-arm.
+     */
+    private static void standingEnablement() {
+        System.out.println("-- standing enablement --");
+        final String ENABLED_BOOT = "99999999-dddd-eeee-ffff-000000000000";
+        String enabled = EarlyRootPolicy.formatPersistent(
+                ENABLED_BOOT, CODE, NAME, KSUD, FP, true, 1797709334274L);
+
+        EarlyRootPolicy.Rearm ok = EarlyRootPolicy.evaluateRearm(
+                enabled, null, CODE, NAME, KSUD, FP);
+        check(ok.allow && EarlyRootPolicy.REARM_ALLOW.equals(ok.code) && !ok.withdraw,
+                "the exact triple it was enabled for may re-arm");
+        check(EarlyRootPolicy.parsePersistent(enabled) != null
+                        && EarlyRootPolicy.parsePersistent(enabled).softReboot
+                        && ENABLED_BOOT.equals(
+                                EarlyRootPolicy.parsePersistent(enabled).enabledBootId),
+                "the enablement round-trips, soft-reboot choice included");
+        check(EarlyRootPolicy.parsePersistent(EarlyRootPolicy.formatPersistent(
+                        ENABLED_BOOT, CODE, NAME, KSUD, FP, false, 0L)) != null
+                        && !EarlyRootPolicy.parsePersistent(
+                                EarlyRootPolicy.formatPersistent(ENABLED_BOOT, CODE,
+                                        NAME, KSUD, FP, false, 0L)).softReboot,
+                "an unticked soft reboot round-trips as false, not as absent");
+
+        /*
+         * Absence is the DEFAULT, and it is not a failure. This is the case
+         * every device that has not been enabled takes, every shutdown.
+         */
+        EarlyRootPolicy.Rearm off = EarlyRootPolicy.evaluateRearm(
+                null, null, CODE, NAME, KSUD, FP);
+        check(!off.allow && EarlyRootPolicy.REARM_NOT_ENABLED.equals(off.code)
+                        && !off.withdraw,
+                "no enablement declines the re-arm and voids nothing");
+        check(EarlyRootPolicy.REARM_NOT_ENABLED.equals(
+                        EarlyRootPolicy.evaluateRearm("", null, CODE, NAME, KSUD, FP)
+                                .code),
+                "an empty record reads as not enabled, not as malformed");
+
+        /*
+         * Missing evidence refuses the ACTION and keeps the DECISION. A read
+         * that failed is not the owner withdrawing anything (2), so an
+         * unreadable record must not destroy a standing authorisation - the
+         * device simply does not re-arm while that is true.
+         */
+        EarlyRootPolicy.Rearm unreadable = EarlyRootPolicy.evaluateRearm(
+                AutoRootPolicy.RECORD_UNREADABLE, null, CODE, NAME, KSUD, FP);
+        check(!unreadable.allow && !unreadable.withdraw
+                        && EarlyRootPolicy.REARM_UNREADABLE.equals(unreadable.code),
+                "an unreadable enablement refuses the re-arm and keeps the record");
+
+        EarlyRootPolicy.Rearm malformed = EarlyRootPolicy.evaluateRearm(
+                "state=EARLY_ROOT_PERSISTENT_ENABLED\nversion_code=8\n",
+                null, CODE, NAME, KSUD, FP);
+        check(!malformed.allow && malformed.withdraw
+                        && EarlyRootPolicy.REARM_MALFORMED.equals(malformed.code),
+                "a record that does not parse is removed rather than read as a"
+                        + " subset of itself");
+
+        // The three the owner chose, one per element, each terminal.
+        EarlyRootPolicy.Rearm build = EarlyRootPolicy.evaluateRearm(
+                enabled, null, CODE + 1, NAME, KSUD, FP);
+        check(!build.allow && build.withdraw
+                        && EarlyRootPolicy.REARM_BUILD_CHANGED.equals(build.code),
+                "a versionCode bump voids the standing enablement");
+        check(EarlyRootPolicy.REARM_BUILD_CHANGED.equals(
+                        EarlyRootPolicy.evaluateRearm(enabled, null, CODE,
+                                NAME + "-ci", KSUD, FP).code),
+                "a versionName change voids it too: the pair is what is bound");
+        EarlyRootPolicy.Rearm artefact = EarlyRootPolicy.evaluateRearm(
+                enabled, null, CODE, NAME, KSUD.replace('d', 'e'), FP);
+        check(!artefact.allow && artefact.withdraw
+                        && EarlyRootPolicy.REARM_ARTEFACT_CHANGED.equals(artefact.code),
+                "a repinned daemon/module digest voids it - a corrected module is"
+                        + " a NEW pair whose early load nobody has authorised (3.5)");
+        EarlyRootPolicy.Rearm firmware = EarlyRootPolicy.evaluateRearm(
+                enabled, null, CODE, NAME, KSUD, FP.replace("ZZIC", "DZIF"));
+        check(!firmware.allow && firmware.withdraw
+                        && EarlyRootPolicy.REARM_FIRMWARE_CHANGED.equals(firmware.code),
+                "a firmware change voids it");
+
+        /*
+         * And each refusal NAMES the element, because "not re-armed" with no
+         * value printed is what makes a shutdown log unreadable at the one
+         * moment it matters - the next boot, when nothing ran.
+         */
+        check(build.reason.contains(NAME) && artefact.reason.contains(KSUD)
+                        && firmware.reason.contains(FP),
+                "each identity refusal prints the value it was enabled for");
+
+        // The incident latch: suspends, while an unreadable log only declines.
+        EarlyRootPolicy.Incident dead = EarlyRootPolicy.detectIncident(
+                EarlyRootPolicy.formatJournal("11111111-aaaa-bbbb-cccc-222222222222",
+                        AutoRootPolicy.PHASE_STARTED, 1, true),
+                arm(), BOOT, BOOT, 1759000000000L);
+        EarlyRootPolicy.Rearm incident = EarlyRootPolicy.evaluateRearm(
+                enabled, EarlyRootPolicy.formatIncident(dead), CODE, NAME, KSUD, FP);
+        check(!incident.allow && incident.withdraw
+                        && EarlyRootPolicy.REARM_INCIDENT_SUSPENDED.equals(
+                                incident.code),
+                "an unresolved incident against this artefact suspends automatic"
+                        + " arming outright, not just this one re-arm");
+        EarlyRootPolicy.Rearm incidentUnreadable = EarlyRootPolicy.evaluateRearm(
+                enabled, AutoRootPolicy.RECORD_UNREADABLE, CODE, NAME, KSUD, FP);
+        check(!incidentUnreadable.allow && !incidentUnreadable.withdraw
+                        && EarlyRootPolicy.REARM_INCIDENT_UNREADABLE.equals(
+                                incidentUnreadable.code),
+                "an unreadable incident log declines the re-arm without voiding"
+                        + " the owner's decision");
+        EarlyRootPolicy.Rearm incidentMalformed = EarlyRootPolicy.evaluateRearm(
+                enabled, "boot_id=only\n", CODE, NAME, KSUD, FP);
+        check(!incidentMalformed.allow && !incidentMalformed.withdraw
+                        && EarlyRootPolicy.REARM_INCIDENT_MALFORMED.equals(
+                                incidentMalformed.code),
+                "an incident log this build cannot account for declines without"
+                        + " voiding");
+
+        /*
+         * Identity is weighed BEFORE the incident log, and that order is the
+         * fail-closed one: an incident recorded against the OLD artefact must
+         * not be what reports a changed artefact, or the owner reads "a previous
+         * boot died" when the fact is "you updated the app".
+         */
+        check(EarlyRootPolicy.REARM_BUILD_CHANGED.equals(
+                        EarlyRootPolicy.evaluateRearm(enabled,
+                                EarlyRootPolicy.formatIncident(dead), CODE + 1, NAME,
+                                KSUD, FP).code),
+                "an identity change is reported as itself even when an incident is"
+                        + " also on record");
+
+        // Strict parse, one element spoiled at a time. No optional keys at all
+        // here: an unexpected key is a NEWER build's record, and reading it as a
+        // subset would drop an element the owner meant to bind.
+        check(EarlyRootPolicy.parsePersistent(
+                        enabled + "future_key=1\n") == null,
+                "an unknown key refuses the enablement rather than being ignored");
+        check(EarlyRootPolicy.parsePersistent(
+                        enabled.replace("soft_reboot=1", "soft_reboot=yes")) == null,
+                "soft_reboot=yes refuses rather than reading as false or true");
+        check(EarlyRootPolicy.parsePersistent(
+                        enabled.replace("state=EARLY_ROOT_PERSISTENT_ENABLED",
+                                "state=EARLY_ROOT_ARMED")) == null,
+                "the arm record's own state line is not an enablement");
+        check(EarlyRootPolicy.parsePersistent(
+                        enabled.replace("device_fingerprint=" + FP,
+                                "device_fingerprint=")) == null,
+                "a blank fingerprint refuses: there is nothing to bind to");
+        check(EarlyRootPolicy.parsePersistent(
+                        enabled.replace("version_code=" + CODE, "version_code=x"))
+                        == null,
+                "a non-numeric version code refuses");
+        check(EarlyRootPolicy.parsePersistent(
+                        enabled + "soft_reboot=1\n") == null,
+                "a duplicate key refuses");
+        check(EarlyRootPolicy.parsePersistent(
+                        AutoRootPolicy.RECORD_UNREADABLE) == null,
+                "the unreadable sentinel is never parsed as a record");
+
+        /*
+         * The enablement cannot reach the RUN. It is read on the way to an
+         * arming and by nothing in the dispatch, so a device holding one and no
+         * valid arm record is simply not armed - asserted here because that is
+         * the property a future refactor is most likely to erode.
+         */
+        EarlyRootPolicy.Inputs in = ready();
+        in.armRecord = null;
+        check(!EarlyRootPolicy.evaluate(in).allow
+                        && EarlyRootPolicy.ARM_NO_RECORD.equals(
+                                EarlyRootPolicy.evaluate(in).code),
+                "no arm record is still EARLY_ROOT_NOT_ARMED: a standing"
+                        + " enablement authorises arming, never running");
+
+        rearmRecord();
+    }
+
+    /*
+     * The re-arm attempt record.
+     *
+     * It exists because the re-arm reported its outcome through Log.i alone,
+     * and on 2026-12-23 that made a non-dispatch unattributable: nothing on
+     * disk could separate "arm() refused this attempt" from "this attempt never
+     * happened", and those two have opposite fixes. One negative case per
+     * element, because a parser that accepts a record missing the field the
+     * diagnosis rests on is worse than one that refuses.
+     */
+    private static void rearmRecord() {
+        String ok = EarlyRootPolicy.formatRearmAttempt(
+                "boot-1", "android.intent.action.SHUTDOWN", "registered",
+                EarlyRootPolicy.ATTEMPT_ARMED, 1234, "");
+        EarlyRootPolicy.RearmAttempt r = EarlyRootPolicy.parseRearmAttempt(ok);
+        check(r != null, "a well-formed re-arm record parses");
+        check(r != null && "boot-1".equals(r.rearmBootId), "it keeps the boot id");
+        check(r != null && "registered".equals(r.delivery),
+                "and the delivery, which is the measurement the runtime"
+                        + " registration owes");
+        check(r != null && r.armed() && !r.pending(),
+                "ARMED is armed and is not pending");
+        check(r != null && r.elapsedMs == 1234, "and the shutdown timestamp");
+
+        EarlyRootPolicy.RearmAttempt pending = EarlyRootPolicy.parseRearmAttempt(
+                EarlyRootPolicy.formatRearmAttempt("boot-1", "a", "manifest",
+                        EarlyRootPolicy.ATTEMPT_PENDING, 0, ""));
+        check(pending != null && pending.pending() && !pending.armed(),
+                "PENDING parses and is not armed: the attempt began and its"
+                        + " outcome was never written");
+
+        /*
+         * arm() returns a MULTI-LINE human report, and this record is parsed
+         * key-per-line. A newline inside the detail would make every line after
+         * it read as a key, so the record would not parse at all - losing the
+         * diagnosis at exactly the moment it is needed.
+         */
+        EarlyRootPolicy.RearmAttempt multi = EarlyRootPolicy.parseRearmAttempt(
+                EarlyRootPolicy.formatRearmAttempt("boot-1", "a", "registered",
+                        EarlyRootPolicy.ATTEMPT_REFUSED, 7,
+                        "[x] EARLY_ROOT_NOT_QUALIFIED\nversion mismatch"));
+        check(multi != null, "a multi-line detail still produces a record");
+        check(multi != null && multi.detail.indexOf('\n') < 0,
+                "with its newlines flattened");
+        check(multi != null
+                        && multi.detail.contains("EARLY_ROOT_NOT_QUALIFIED")
+                        && multi.detail.contains("version mismatch"),
+                "and both halves of the reason retained");
+
+        check(EarlyRootPolicy.parseRearmAttempt(null) == null, "absent refuses");
+        check(EarlyRootPolicy.parseRearmAttempt("") == null, "empty refuses");
+        check(EarlyRootPolicy.parseRearmAttempt(AutoRootPolicy.RECORD_UNREADABLE) == null,
+                "the unreadable sentinel is never parsed as a record");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=\naction=a\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=1\ndetail=\n") == null,
+                "a blank boot id refuses: a record that cannot say WHICH boot"
+                        + " attempted the re-arm answers nothing");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=1\ndetail=\n") == null,
+                "a blank action refuses");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=a\ndelivery=\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=1\ndetail=\n") == null,
+                "a blank delivery refuses: registered-versus-manifest is the"
+                        + " fact this record was added to settle");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=a\ndelivery=registered"
+                                + "\noutcome=SOMETHING_ELSE"
+                                + "\nelapsed_ms=1\ndetail=\n") == null,
+                "an outcome this build does not know refuses, rather than"
+                        + " reading as a state");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=a\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=-1\ndetail=\n") == null,
+                "a negative timestamp refuses: a reader that discards the line"
+                        + " would leave the writer believing it had a record");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=a\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=later\ndetail=\n") == null,
+                "a non-numeric timestamp refuses rather than throwing");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\naction=a\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\ndetail=\n") == null,
+                "a missing key refuses");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        "rearm_boot_id=b\nrearm_boot_id=c\naction=a"
+                                + "\ndelivery=registered\noutcome="
+                                + EarlyRootPolicy.ATTEMPT_ARMED
+                                + "\nelapsed_ms=1\ndetail=\n") == null,
+                "a duplicate key refuses");
+        /*
+         * An EMPTY detail is accepted on purpose: an ARMED attempt has nothing
+         * to explain, and requiring it would refuse the record of a re-arm that
+         * worked - the same shape as PostRootStatus accepting a record with no
+         * transport_fix line (AGENTS.md 3.6.1).
+         */
+        check(EarlyRootPolicy.parseRearmAttempt(ok) != null
+                        && EarlyRootPolicy.parseRearmAttempt(ok).detail.isEmpty(),
+                "an empty detail is accepted: a successful attempt has nothing"
+                        + " to explain, and requiring one would refuse it");
     }
 }

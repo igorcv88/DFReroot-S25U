@@ -366,23 +366,142 @@ firmware's own flag for "the animation has been asked to leave", which is the
 closest observable this path has to the requirement, and the requirement itself
 is answered by the owner looking at the device (§8).
 
-## 6. Arming is one-shot, and that is the point
+## 6. One arming authorises one boot — and who performs the arming
 
-The owner taps **Arm Early Integrated Root (one boot)**, then starts a full
-reboot within ~10 s. The next boot needs a new arming.
+The owner taps **Arm Early Integrated Root**, then starts a full reboot within
+~10 s. That arming authorises exactly one boot, and it always has.
 
-**What enforces that is now §4b, not the scheduler.** It used to be a property
+**What enforces that is §4b, not the scheduler.** It used to be a property
 of `JobScheduler` consuming the job, and the broadcast trigger would have
 quietly removed it - a broadcast arrives in every boot. The cycle record binds
 one arming to one boot and allows one claim, so the guarantee is the same one
 and it is now written down.
 
-There is no persistent switch, and AGENTS.md 3.6.1 is why: an operation whose
-worst outcome is not a refusal needs an operation's evidence, not a
-diagnostic's casual reach. The page-cache writes here land while Samsung's own
-boot watchdog is still deciding whether this boot completed, and **nobody has
-observed what that costs.** A persistent form is a promotion for after the first
-runs come back clean, decided in the open by the repository owner.
+### 6a. The standing enablement (owner decision, 2026-12-19)
+
+This section used to say "there is no persistent switch", and AGENTS.md 3.6.1
+was the reason: an operation whose worst outcome is not a refusal needs an
+operation's evidence, and nobody had observed what the early window costs. Boot
+`099b44dd` observed it - one native attempt, post-root at 23.289 s before the
+first unlock, SELinux Enforcing, the chained soft reboot, boot health converged,
+no panic and no new rollback through 860 s. The owner then took the decision
+3.6.1 reserved for them.
+
+Ticking **"Keep it armed: re-arm automatically for every boot"** in the arming
+dialog writes a standing record at
+`/data/system/dfreroot-early-root-enable`, and from then on the device arms
+itself at each shutdown until **Disarm / stop re-arming** is pressed.
+
+What the decision moved is **who presses Arm**, and nothing else:
+
+- a re-arm calls `DfrEarlyRoot.arm()` - the same function the button calls, with
+  qualification, the early-load allowlist, the thermal gate, the
+  unresolved-incident latch and the archive-before-write ordering all intact.
+  There is no second arming path, because a second one is a second place every
+  gate has to be remembered (AGENTS.md 3.2);
+- one run per boot is still the cycle record's job. The standing record means
+  "an arm record may be written again", never "run again". No dispatch source
+  reads it, and `tools/profile_binding_audit.py` fails if one starts to;
+- the soft-reboot choice rides the standing record, because an arming minted at
+  shutdown has no owner present to tick a box. Each re-arm copies it into the arm
+  record it writes, so `chainSoftReboot` still reads exactly the field it read
+  before.
+
+#### What suspends it
+
+Four refusals, three of them terminal. A terminal one **removes** the standing
+record: a standing authorisation for a triple nobody authorised must not sit on
+disk waiting for the artefact to change back.
+
+| Reading | Code | Terminal |
+|---|---|---|
+| `versionCode`/`versionName` moved | `EARLY_ROOT_REARM_BUILD_CHANGED` | yes |
+| pinned daemon/module digest moved | `EARLY_ROOT_REARM_ARTEFACT_CHANGED` | yes |
+| firmware fingerprint moved | `EARLY_ROOT_REARM_FIRMWARE_CHANGED` | yes |
+| unresolved incident on record | `EARLY_ROOT_REARM_INCIDENT_SUSPENDED` | yes |
+| standing record unreadable | `EARLY_ROOT_REARM_UNREADABLE` | no |
+| incident log unreadable/malformed | `EARLY_ROOT_REARM_INCIDENT_*` | no |
+| no standing record | `EARLY_ROOT_REARM_NOT_ENABLED` | n/a — the default |
+
+The last three rows are the §2 direction: a read that failed is missing evidence
+about whether an incident exists, not the owner withdrawing a decision, so it
+refuses the **action** and keeps the **decision**.
+
+A boot-health verdict that did not converge deliberately does **not** appear
+here. The owner removed boot health as a dispatch precondition in the same
+decision; reintroducing it as a re-arm condition would be that refusal returning
+under another name.
+
+#### Why shutdown, and what happens when shutdown does not run
+
+`setMinimumLatency` is persisted by the JobStore as an RTC bound and restored as
+`nowElapsed + max(storedRtc - nowWallclock, 0)`, so the time between arming and
+reboot is consumed from it. That is what the manual flow's "reboot within 10 s"
+instruction approximates. An arming refreshed at `BOOT_COMPLETED` would have its
+latency spent by however long the device then stays up, and the next boot's
+callback would land outside the early window — the 2026-10-13 failure, on
+purpose. So the re-arm happens at `ACTION_SHUTDOWN`/`REBOOT` and nowhere else.
+
+A panic, or any other power loss that runs no orderly shutdown, ends a boot
+without a re-arm. A discharge to the battery cutoff is **not** one of those: see
+the next subsection. The next boot then finds an arm record whose cycle that boot already
+claimed, and every trigger refuses with `EARLY_ROOT_ARM_ALREADY_CLAIMED`. **The
+degradation is "no early run", never "an early run nobody authorised."**
+
+#### Which shutdown broadcast actually arrives, and how it is received
+
+Corrected 2026-12-21, after an automated review of PR #108 raised it and the
+`Intent` API reference was read rather than recalled. The earlier text here
+called this "unmeasured"; half of it is documented, and the documented half is
+the half that matters.
+
+| Action | What the `Intent` reference says | Consequence |
+|---|---|---|
+| `ACTION_SHUTDOWN` | "As of `Build.VERSION_CODES.P` this broadcast is only sent to receivers registered through `Context.registerReceiver`" | The **manifest** entry does not fire on this API 36 firmware. Covered by the runtime registration below |
+| `ACTION_REBOOT` | "Have the device reboot. This is only for use by system code." No registered-only restriction stated. | The manifest entry may serve it. Whether this platform broadcasts it at all is **unverified** |
+
+`DfrBootReceiver.ensureShutdownReceiverRegistered` registers **the same class**
+through `Context.registerReceiver`, from the boot path, for both actions. Both
+deliveries therefore arrive at one handler behind one once-per-shutdown guard,
+and the handler logs `REARM_TRIGGER action=… via=registered|manifest`, so the
+next physical shutdown and the next physical reboot each measure their own half.
+`tools/profile_binding_audit.py` fails if the registration, its call site, its
+filter actions, its identity as an instance of that class, or the guard goes
+away.
+
+**Why this is not the permanent component §3.11 excludes.** The first answer to
+the review declined it, reasoning that a runtime registration only helps while a
+process of this app is alive at shutdown and that guaranteeing this means a
+long-lived component — which the owner's handoff excluded in as many words
+("não criar um serviço de monitoramento permanente"). The premise was false and
+unread: `AndroidManifest.xml` declares `android:process="system"`, so this code
+runs inside `system_server`, a process the platform keeps for the whole boot.
+What the registration adds is one `BroadcastReceiver` object and one
+`IntentFilter`. No service, no thread, no wakelock, no polling.
+
+**A discharge is an orderly shutdown, not a power loss.** This is the case the
+registration exists for, and the reason the gap was not cosmetic. When the
+battery reaches its cutoff the platform runs its ordinary shutdown sequence, so
+`ACTION_SHUTDOWN` is broadcast and the registered receiver gets it. On a device
+whose owner does not reboot, that is the **only** unattended shutdown there is —
+so with a manifest filter alone the standing enablement would have re-armed
+exactly and only in the controlled reboots taken to test it, which empties the
+2026-12-19 decision of its content.
+
+**What is still not covered, and cannot be.** A power loss with no orderly
+shutdown — a kernel panic, or a hardware cutoff a deep discharge did not get
+ahead of — broadcasts nothing. Nothing re-arms, and the next boot finds an arm
+record whose cycle it already claimed. Treat such a boot as the expected outcome
+rather than a defect, read `/data/system/dfreroot-early-root-arm` to see which
+boot last armed, and re-arm from the app. The degradation stays "no early run",
+never "an early run nobody authorised".
+
+#### Where the previous cycle's evidence goes
+
+A re-arm archives the cycle it replaces, so after a shutdown re-arm the journal,
+trace and cycle record of the boot that just ran are at `<path>.prev`. Both
+collectors read the live and the archived names; reading only the live ones
+would report an absence that is a rename.
 
 ### The arming is one operation, and the record says which one
 
@@ -547,11 +666,129 @@ sample settles nothing about its margin.
 
 ### Milestone 1 acceptance
 
-```text
-EARLY_ROOT_POST_ROOT_BEFORE_BOOT_COMPLETED=PHYSICAL_PASS
+#### The criteria are separate facts (owner decision, 2026-12-19)
+
+This used to be **one** composite criterion,
+`EARLY_ROOT_POST_ROOT_BEFORE_BOOT_COMPLETED=PHYSICAL_PASS`, and one of its
+elements was "every step at `bootanim_exit=0`". Boot `099b44dd` met the product
+goal — the owner saw a single continuous boot animation and reached a rooted
+system with Zygisk Next and LSPosed live — while **not** meeting that element:
+the first `bootanim_exit=1` was observed at 18.994 s and post-root completed at
+23.289 s, 5.800 s later.
+
+A composite criterion has to answer that either by failing a run that achieved
+what it exists to achieve, or by being quietly reinterpreted. Both are wrong, so
+the criterion is split. Each row is its own value, recorded separately
+(AGENTS.md 3.7):
+
+| Criterion | What it asserts | 2026-12-19, boot `099b44dd` |
+|---|---|---|
+| `EARLY_ROOT_DISPATCH_BEFORE_BOOT_COMPLETED` | transaction 5 was issued before `BOOT_COMPLETED` was observed | PASS (16.453 s vs 60.078 s) |
+| `EARLY_ROOT_POST_ROOT_BEFORE_USER_UNLOCK` | post-root completed with `user_unlocked=0` | PASS (23.289 s) |
+| `EARLY_ROOT_POST_ROOT_BEFORE_BOOT_COMPLETED` | post-root completed before `BOOT_COMPLETED` was observed | PASS |
+| `EARLY_ROOT_POST_ROOT_BEFORE_FIRST_BOOTANIM_EXIT` | post-root completed while the first animation was still up | **NOT MET** (18.994 s vs 23.289 s) |
+| `SINGLE_USER_VISIBLE_INITIALIZATION` | the owner saw the UI presented once | VISUAL PASS — owner observation |
+| `PRE_UNLOCK_SOFT_REBOOT` | the chained teardown was dispatched before the first unlock | PASS (23.291 s, `user_unlocked=0`) |
+| `POST_SOFT_REBOOT_BOOT_HEALTH` | the firmware's handshake converged after the restart | PASS (`BOOT_HEALTH_CONVERGED`) |
+
+**The temporal criterion is not promoted to PASS and is not retired.** On boot
+`099b44dd` it was recorded NOT MET, and §11's arithmetic said why no scheduling
+change reached it: AMS ready at 14.336 s, the first animation exit at 17.489 s
+(Samsung marker; `wm_boot_animation_done` at 17.484 s), and a chain needing
+7.396 s from job entry to verified root — so even a dispatch starting at AMS
+ready would have finished at 21.732 s. Closing it would take a faster native
+chain, not an earlier trigger.
+
+#### It was then met once and missed twice, which is its real status
+
+The native chain *was* made faster, by 6.2 s: the page-cache helper went from
+one `execve` per 4-byte write to one per patch serving writes over a pipe
+(1 579 ms → 99 ms over 1 648 writes), and the chain from job entry to the
+chained teardown went 7.396 s → 1.188 s.
+
+| boot | date | chain | first animation exit | criterion |
+|---|---|---|---|---|
+| `099b44dd` | 2026-12-19 | 7 396 ms | 18 994 ms | NOT MET by 5 800 ms |
+| `e237cff1` | 2026-12-23 | 2 465 ms | — | NOT MET by 883 ms |
+| `d0c8fe93` | 2026-12-23 | **1 188 ms** | not reached | **MET** |
+| `46d970cc` | 2026-12-23 | 2 353 ms | 18 016 ms | NOT MET by 941 ms |
+| `af3419ab` | 2026-12-23 | 2 174 ms | 18 485 ms | NOT MET by 594 ms |
+
+`d0c8fe93` is a real PASS and it is **one sample with two coincident minima**,
+which is why it promotes nothing. It had the earliest dispatch ever recorded
+(15 659 ms, `ams_ready` 14 521 ms) and the shortest post-root wait ever recorded
+(481 ms, against a measured range of 398–1 235 ms). The two runs three hours
+later, on the same build and the same artefacts, had every component inside its
+normal range and missed.
+
+So the criterion's status is **MET ON ONE BOOT, NOT REPRODUCED** — not PASS, not
+NOT MET. Recorded that way because collapsing it either direction loses the one
+fact that matters for planning: it is reachable and it is not reliable.
+
+**And it cannot be made reliable by widening the budget** — see §11's
+source-level finding on `SurfaceFlinger::bootFinished()`. What is left is
+~250–400 ms of chain cost the chain still controls, against a deficit of
+594–941 ms on an ordinary boot. The gap does not close.
+
+#### The visible deadline, SETTLED (source, 2026-12-23)
+
+Three successive readings named a deadline here and two were retracted. It is
+settled now, from `SurfaceFlinger.cpp` rather than from a marker's name:
+
+```cpp
+void SurfaceFlinger::bootFinished() {
+    if (mBootFinished == true) {
+        ALOGE("Extra call to bootFinished");
+        return;
+    }
+    ...
+    mWindowManager = defaultServiceManager()->waitForService(name);
+    ...
+    property_set("service.bootanim.exit", "1");   // line 767
 ```
 
-requires, in **each** of three consecutive full boots:
+So the deadline is `sf_stop_bootanim` / `wm_boot_animation_done`, which was the
+ORIGINAL anchor. `bootFinished()` is reached by binder through
+`SurfaceComposerAIDL::bootFinished()`, i.e. the decision belongs to
+WindowManagerService; the property is the consequence, not the cause.
+
+**The durable lesson, which is why the retraction is kept and the two readings
+are not:** a marker named for a visual event is not evidence of that event
+being visible. `mKeyguardDelegate.onDrawn` was read as "the keyguard became
+visible" and measured 103 ms before `sf_stop_bootanim` on boot `ddf044b1` and
+**1 063 ms** before it on `d401cfd1`. It is the keyguard being READY, with the
+animation composited on top of it until SF stops it. Check what is composited
+above a surface before treating its draw callback as a deadline.
+
+#### The deadline cannot be extended, and that is a source-level fact
+
+Asked on 2026-12-23 whether the budget could be widened instead of the chain
+shortened. It cannot, for three reasons in the code above:
+
+- `bootFinished()` is **one-shot per surfaceflinger process**. A second call
+  logs `Extra call to bootFinished` and returns.
+- Writing `service.bootanim.exit=0` afterwards does not bring the animation
+  back: `bootanimation` has already exited. The only `exit=0` in AOSP is in
+  `initBootProperties()`, which runs at SF startup and is paired with
+  `ctl.start bootanim`.
+- `ctl.start` carries the `ctl_bootanim_prop` label, and this domain's write
+  permission for it has never been established. The 2026-12-22 probe answered
+  for `service.bootanim.exit` alone.
+
+What remains possible is *restarting* the animation over the lock screen, which
+is not holding the animation - it is painting over the interface, which the
+owner's own constraint list forbids by motive and not by mechanism.
+
+**Consequence for the product goal.** "The whole chain inside the animation" is
+reachable only when the boot is fast and ksud's post-root record is early; it
+is not reachable by construction. Boot `d0c8fe93` met it with the earliest
+dispatch ever recorded (15 659 ms, `ams_ready` 14 521) and the shortest
+post-root wait ever recorded (481 ms against a measured range of 398-1 235 ms).
+Boots `46d970cc` and `af3419ab`, three hours later on the same build, missed it
+by 941 ms and 594 ms with every component inside its normal range. Shortening
+what the chain controls is worth doing and does not close that gap.
+
+#### What three consecutive boots must each satisfy
 
 - one `boot_id` across the whole trace;
 - `EARLY_ROOT_POST_ROOT_COMPLETE` and `EARLY_ROOT_SELINUX_ENFORCING` present,
@@ -563,16 +800,31 @@ requires, in **each** of three consecutive full boots:
   trigger, with `claim_elapsed_ms` recorded. Which trigger it was is data, not a
   pass condition: either is acceptable, and the three boots are what say whether
   the job is reliable enough to be relied on;
-- every step at `bootanim_exit=0`, and the owner's own observation that the
-  device presented its UI **once**. The property is the firmware's flag for "the
-  animation was asked to leave"; the requirement is what the owner saw, and no
-  log substitutes for it;
+- `user_unlocked=0` at the post-root step, and the owner's own observation that
+  the device presented its UI **once**. The second is what the milestone is for,
+  and no log substitutes for it;
 - no `_KP` DropBox entry and no `bootchecker`/`rollback` reboot reason in that
   boot or the one after it.
 
 A refusal in any boot is reported as a refusal with its code. Do not re-arm
 "to see if it works this time" before reading the trace — that is how a
 reproducible failure becomes an anecdote.
+
+#### Status
+
+```text
+DZIF_OWO_EARLY_ROOT=FUNCTIONAL_PASS        (1 boot of 3)
+IMMEDIATE_PRE_UNLOCK_SOFT_REBOOT=FUNCTIONAL_PASS
+MODULE_LIFECYCLE=FUNCTIONAL_PASS
+POST_SOFT_REBOOT_STABILITY=PASS_THIS_BOOT
+BOOT_HEALTH_SETTLED=PASS
+CONTINUOUS_BOOT_ANIMATION=VISUAL_PASS
+REPRODUCIBILITY=PENDING
+```
+
+`FUNCTIONAL_PASS` is one boot that did what was asked. It is not
+`PHYSICAL_PASS`, which needs three and the following boot's record. The
+authoritative capture is in `docs/S25U_DZIF_OWO_COMPATIBILITY.md`.
 
 ## 9. What comes after: the second half, and what it is gated on
 

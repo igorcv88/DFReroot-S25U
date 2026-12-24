@@ -55,5 +55,27 @@
             android:text="@string/early_root_confirm_soft_reboot_note"
             android:textSize="11sp"
             android:textColor="@color/textSecondary" />
+
+        <!--
+          The standing enablement (2026-12-19 owner decision). Unchecked by
+          default, and that default is the decision's shape rather than a
+          preference: an arming authorises one boot unless the owner says
+          otherwise, every boot, in the open.
+        -->
+        <CheckBox
+            android:id="@+id/armConfirmPersistent"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:checked="false"
+            android:text="@string/early_root_confirm_persistent" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="32dp"
+            android:text="@string/early_root_confirm_persistent_note"
+            android:textSize="11sp"
+            android:textColor="@color/textSecondary" />
     </LinearLayout>
 </ScrollView>

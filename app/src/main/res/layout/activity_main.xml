@@ -105,6 +105,21 @@
         android:layout_marginTop="12dp"
         android:text="@string/arm_early_root" />
 
+    <!--
+      The explicit withdrawal the standing enablement requires. A second button
+      next to the one the owner asked to simplify, deliberately: an automatic
+      capability that can only be turned on by a control and off by editing a
+      file in /data/system is not a capability the owner controls. It is also
+      safe to press at any time - it removes the standing record AND the live
+      arming, and an already-absent record is the postcondition, not an error.
+    -->
+    <Button
+        android:id="@+id/btnDisarmEarlyRoot"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="@string/disarm_early_root" />
+
     <TextView
         android:id="@+id/earlyRootState"
         android:layout_width="match_parent"

@@ -82,6 +82,56 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <!--
+                  The standing enablement's re-arm point (2026-12-19 owner
+                  decision). Both are protected broadcasts only the system may
+                  send, and neither authorises anything: onReceive hands them to
+                  DfrEarlyRoot.rearmForNextBoot, which refuses unless a standing
+                  record on disk names this exact build, firmware and artefact,
+                  and then performs the ORDINARY arming with all of its gates.
+
+                  Why shutdown and not BOOT_COMPLETED: JobScheduler persists a
+                  minimum latency as an RTC bound, so an arming refreshed early
+                  in the boot has its latency consumed by however long the device
+                  then stays up, and the next boot's callback lands outside the
+                  early window. That is the 2026-10-13 failure, and arming as
+                  late as possible is what the manual flow's "reboot within 10 s"
+                  instruction was approximating.
+
+                  ACTION_SHUTDOWN is NOT expected to reach a MANIFEST receiver
+                  here, and that is documented rather than guessed: the Intent
+                  reference states "As of Build.VERSION_CODES.P this broadcast is
+                  only sent to receivers registered through
+                  Context.registerReceiver". This is API 36. That is what
+                  DfrBootReceiver.ensureShutdownReceiverRegistered covers - the
+                  same class, registered at run time from the boot path, so both
+                  deliveries reach one handler with one guard.
+
+                  This filter stays all the same. ACTION_REBOOT carries no such
+                  restriction in the same reference - only "This is only for use
+                  by system code" - so the manifest entry may still serve it, and
+                  whether this platform broadcasts it at all is the part that
+                  remains unverified. Keeping both costs nothing and the handler
+                  logs which action and which delivery reached it, so the next
+                  physical shutdown MEASURES this instead of it being reasoned
+                  about again.
+
+                  Raised by an automated review of PR #108. The first answer to
+                  it declined the runtime registration on the premise that one
+                  needs a process alive at shutdown and therefore the permanent
+                  component the owner excluded. That premise is false for this
+                  app: android:process="system" above means this code runs inside
+                  system_server, which is alive for the whole boot by the
+                  platform's own construction.
+
+                  What is still NOT covered: a power loss with no orderly
+                  shutdown - a panic, or a cutoff a deep discharge did not get
+                  ahead of - broadcasts nothing. The next boot is then simply
+                  unarmed; see rearmForNextBoot's note on that degradation, which
+                  is a refusal and not a default-on.
+                -->
+                <action android:name="android.intent.action.ACTION_SHUTDOWN" />
+                <action android:name="android.intent.action.REBOOT" />
             </intent-filter>
         </receiver>
         <!--

@@ -201,3 +201,55 @@ The existing collection scripts are `tools/earlyroot_collect_timeline.sh` and
 su -c 'cat /proc/sys/kernel/random/boot_id; cat /data/system/dfreroot-post-root'
 logcat -d -v threadtime -s DFReroot:* > /sdcard/Download/DFR_early_softreboot.log
 ```
+
+## 2026-12-19 result, and what the next two boots are for
+
+The sequence above was executed and the chained variant reached a functional
+pass on its first boot. The capture, with every reading, is in
+`docs/S25U_DZIF_OWO_COMPATIBILITY.md` — **that file is authoritative** for what
+was observed; this one records only what the plan still requires.
+
+Boot `099b44dd`, build `2.0.46-dzif-preview` (20046): Early Root dispatched from
+the persisted job at 16.097 s, one native attempt, post-root at 23.289 s with
+`user_unlocked=0`, SELinux Enforcing, the chained soft reboot dispatched 2 ms
+later over `BOOT_HEALTH_PENDING`, the framework restarted under the same
+`boot_id` (`system_server` pid 2576 → 9117), `BOOT_HEALTH_CONVERGED` at 75.136 s,
+no `_KP` entry and no new rollback through 860 s of uptime. The owner observed a
+single continuous boot animation and a system that came up already rooted with
+Zygisk Next and LSPosed running.
+
+### What that does not settle
+
+- **Reproducibility.** One boot. Two more consecutive Early Root boots with the
+  chained option are required, plus the collection in the boot *following* the
+  third, to exclude a late incident attributable to it.
+- **The build identity.** The installed APK has not been bound to a CI run, so
+  the physical result names the version pair and not a commit. Record the run id
+  before promoting anything.
+- **The old incidents.** The 2026-10-01 and 2026-10-12 rollbacks have no
+  post-restart property record, so this converged run is *evidence against* the
+  `bootchecker` hypothesis and not a refutation of it. A non-deterministic
+  failure is free to take the hypothesised branch only on the runs where it
+  fails.
+- **`EARLY_ROOT_POST_ROOT_BEFORE_FIRST_BOOTANIM_EXIT`**, which is NOT MET and
+  stays recorded as such. See `docs/EARLY_ROOT.md` §8 for the split criteria and
+  §11 for why no scheduling change reaches it.
+
+### Collect in each of the two remaining boots
+
+The same two scripts, unchanged: `tools/earlyroot_collect_timeline.sh` then
+`tools/earlyroot_collect_pass.sh`. Both now also read the `.prev` cycle records
+and the standing-enablement record, so a boot whose arming was refreshed at
+shutdown is still auditable. Record, per boot:
+
+- the owner's own visual observation, written down before reading any log;
+- `phase=COMPLETE` / `attempts=1`, and that the native chain ran **once**;
+- `user_unlocked` at the post-root step;
+- SELinux Enforcing read independently, and `ksud --version`;
+- Zygisk Next and LSPosed initialised;
+- the soft-reboot health record's pre/post pair and the two pids;
+- `extra_info`, the DropBox listing (`_KP` vs `_RP`), and which of the `/proc`
+  pair existed;
+- that Auto Root declined rather than running a second chain.
+
+Do not change the build between these boots unless a concrete defect is found.

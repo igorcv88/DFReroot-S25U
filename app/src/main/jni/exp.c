@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <time.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <sched.h>
@@ -80,6 +81,8 @@ static void reportfmt(struct Reporter *reporter, const char *fmt, ...) {
     report(reporter, buf);
 }
 
+#include "dfr_scm.h"
+
 static const char kCrashDump[] = "/apex/com.android.runtime/bin/crash_dump64";
 
 static const char *target_lib_path = "/vendor/lib64/libstagefrighthw.so";
@@ -116,6 +119,9 @@ static int gate_target(struct Reporter *reporter, dfr_target_class *out_cls,
  * the whole chain pointless risk. Returns 0 to proceed, -1 to refuse.
  */
 static int gate_module_policy(struct Reporter *reporter, dfr_target_class cls);
+static void report_gate_cost(struct Reporter *reporter, const char *tag,
+                             unsigned long long target_ns,
+                             unsigned long long policy_ns);
 
 static void put_attr(struct nlmsghdr *nlh, int type, const void *data, size_t len) {
     struct rtattr *rta = (struct rtattr *) ((char *) nlh + NLMSG_ALIGN(nlh->nlmsg_len));
@@ -288,44 +294,325 @@ static int add_xfrm_sa(uint32_t spi, uint32_t patch_seqhi) {
 
 #define DEBUG_SPLICE_HELPER 0
 
-static int do_one_write(int file_fd, off_t offset, uint32_t spi, int use_helper) {
-    int ret = -1;
-    int sk_recv = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sk_recv < 0) {
+/*
+ * Where the native chain's time actually goes, split by phase.
+ *
+ * Boot ddf044b1 measured patch #2 at 2 326 ms for 1 648 four-byte writes -
+ * 1.41 ms each - and patch #1 at 1.10 ms each. 63% of a 3 846 ms native chain
+ * sits in one call site, and the owner's goal (finish before the keyguard is
+ * drawn, measured at 16 351 ms) turns entirely on which PART of that 1.41 ms
+ * is reducible.
+ *
+ * Three candidates, and only a measurement separates them: the two sockets,
+ * bind, two setsockopt, connect and pipe that do_one_write builds and tears
+ * down FOR EVERY FOUR BYTES and which are invariant across iterations; the
+ * clone+execl(crash_dump64)+waitpid that use_helper adds, once per four bytes;
+ * and the vmsplice/splice transfer, which is the primitive itself and is not
+ * ours to make faster.
+ *
+ * This records the split and changes nothing else. Four clock_gettime calls
+ * per write, a vDSO read of roughly 30 ns each, over 2 156 writes is under half
+ * a millisecond on a 3 846 ms chain - below the run-to-run spread it measures.
+ *
+ * It is a DIAGNOSTIC and it must stay one: nothing reads these numbers to
+ * decide anything, and a clock that fails leaves them at zero rather than
+ * failing a patch. AGENTS.md 3.6.1 - a probe whose worst outcome is anything
+ * but a useless reading is not a probe.
+ */
+struct WriteCost {
+    unsigned long long setup_ns;   /* sockets + pipe: what hoisting would remove */
+    unsigned long long helper_ns;  /* clone + execl(crash_dump64) + waitpid     */
+    /*
+     * The ONE-TIME descriptor-handoff attempt, kept apart from helper_ns.
+     *
+     * These were one field until 2026-12-23, seeded with the open and then
+     * added to per write, on the reasoning that "the one exec is still helper
+     * time, so WC h_us stays comparable with the boots that paid it 1 648
+     * times". That was right while both quantities scaled with the write
+     * count. Loop mode broke it: the open stayed constant while the per-write
+     * cost fell by an order of magnitude, so the sum read as a per-write cost
+     * that is mostly a fixed charge - and every "microseconds per round trip"
+     * figure derived from it, including the ones in this repo's own records,
+     * was inflated by it.
+     *
+     * Two facts, two values (AGENTS.md 3.7). The handoff is refused on this
+     * firmware every boot (`HF fd=0`), so this number is what that refusal
+     * costs, and nothing else measures it.
+     */
+    unsigned long long open_ns;
+    unsigned long long total_ns;   /* the whole call, teardown included          */
+    unsigned int n;                /* writes measured, so the mean is derivable  */
+};
+
+/* 0 when the clock cannot be read, which makes a lost measurement read as a
+ * lost measurement instead of as a fast one. */
+static unsigned long long dfr_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (unsigned long long) ts.tv_sec * 1000000000ULL
+            + (unsigned long long) ts.tv_nsec;
+}
+
+/* A span is only added when BOTH ends were read and did not go backwards. */
+static void dfr_add_span(unsigned long long *acc, unsigned long long a,
+                         unsigned long long b) {
+    if (a != 0 && b > a) *acc += b - a;
+}
+
+/*
+ * The invariant half of a write, opened once per patch instead of once per four
+ * bytes.
+ *
+ * Boot 1574619d measured 2 156 writes costing 4 035 ms, of which 1 541 ms was
+ * two sockets, a bind, two setsockopt, a connect, a pipe and their teardown -
+ * 38% of the chain's native time spent rebuilding, 2 156 times, something that
+ * depends on neither the offset nor the SPI. On the 1 648-write vendor patch it
+ * was 1 221 ms by itself.
+ *
+ * ## Why reusing the pipe is safe, which is the only real question here
+ *
+ * The original code closed and recreated the pipe every write, and that is what
+ * made a partial drain harmless: residue died with the pipe. Reused, residue
+ * would be prepended to the NEXT write's ESP header and corrupt a page.
+ *
+ * It cannot happen, and the reason is an invariant rather than a hope: exactly
+ * 24 + 16 bytes are ever put into this pipe per write, and the function returns
+ * 0 only when the closing splice moved exactly 40. A return of 0 therefore
+ * proves the pipe is empty. Every other outcome returns non-zero, and
+ * `patch_file` closes the file and returns -1 on the first non-zero write - so
+ * there is no "next write" after a short drain. The channel is torn down by its
+ * owner on that path.
+ *
+ * That invariant is load-bearing. Anything that lets patch_file CONTINUE past a
+ * failed write - a retry, a skip, a "log and carry on" - reintroduces the
+ * corruption this comment says cannot happen, and it would do so silently,
+ * because a poisoned page is not an error the write path can see.
+ */
+struct WriteChannel {
+    int sk_recv;
+    int sk_send;
+    int pfd[2];
+};
+
+static void channel_close(struct WriteChannel *ch) {
+    if (ch->pfd[0] >= 0) close(ch->pfd[0]);
+    if (ch->pfd[1] >= 0) close(ch->pfd[1]);
+    if (ch->sk_send >= 0) close(ch->sk_send);
+    if (ch->sk_recv >= 0) close(ch->sk_recv);
+    ch->sk_recv = ch->sk_send = ch->pfd[0] = ch->pfd[1] = -1;
+}
+
+static int channel_open(struct WriteChannel *ch) {
+    ch->sk_recv = ch->sk_send = ch->pfd[0] = ch->pfd[1] = -1;
+    ch->sk_recv = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ch->sk_recv < 0) {
         PLOGE("socket");
         return -1;
     }
     int one = 1;
-    setsockopt(sk_recv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(ch->sk_recv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in sa_d = {
         .sin_family = AF_INET,
         .sin_port   = htons(ENC_PORT),
         .sin_addr   = {inet_addr("127.0.0.1")},
     };
-    if (bind(sk_recv, (struct sockaddr *) &sa_d, sizeof(sa_d)) < 0) {
+    if (bind(ch->sk_recv, (struct sockaddr *) &sa_d, sizeof(sa_d)) < 0) {
         PLOGE("bind");
-        goto out_close_1;
+        goto fail;
     }
     int encap = UDP_ENCAP_ESPINUDP;
-    if (setsockopt(sk_recv, IPPROTO_UDP, UDP_ENCAP, &encap, sizeof(encap)) < 0) {
+    if (setsockopt(ch->sk_recv, IPPROTO_UDP, UDP_ENCAP, &encap, sizeof(encap)) < 0) {
         PLOGE("setsockopt");
-        goto out_close_1;
+        goto fail;
     }
-    int sk_send = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sk_send < 0) {
+    ch->sk_send = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ch->sk_send < 0) {
         PLOGE("socket2");
-        goto out_close_1;
+        goto fail;
     }
-    if (connect(sk_send, (struct sockaddr *) &sa_d, sizeof(sa_d)) < 0) {
+    if (connect(ch->sk_send, (struct sockaddr *) &sa_d, sizeof(sa_d)) < 0) {
         PLOGE("connect");
-        goto out_close_2;
+        goto fail;
+    }
+    if (pipe(ch->pfd) < 0) {
+        ch->pfd[0] = ch->pfd[1] = -1;
+        PLOGE("pipe");
+        goto fail;
+    }
+    return 0;
+fail:
+    channel_close(ch);
+    return -1;
+}
+
+/*
+ * A helper kept alive for the whole patch, served one write per round trip.
+ *
+ * WHY THIS EXISTS. The vendor file cannot be opened from this domain
+ * (AGENTS.md 3.3), so its words go through crash_dump64. That cost one
+ * clone+execl+waitpid per FOUR BYTES - 1 648 of them for the vendor patch, and
+ * it is the chain's dominant cost and, worse, its whole variance: 502 us per
+ * exec on a cool device (827 ms), 700 us (1 155 ms) and 1 298 us hot
+ * (2 140 ms, 81% of native_ms). No reduction elsewhere stabilises that while
+ * the execs are in the path.
+ *
+ * WHY NOT THE DESCRIPTOR HANDOFF. helper_open_target() asks for the descriptor
+ * itself, which would be cheaper still, and the target firmware REFUSES it:
+ * boots 9fad602e and 5ed57e98 both read `HF rm=0 st=256 cl=0`. An inherited
+ * pipe is not refused - splice mode has always used one - so this route needs
+ * no unix socket at all.
+ *
+ * THE ORDERING THE EXEC USED TO PROVIDE. waitpid(2) was what guaranteed the
+ * helper's 16 bytes were in the pipe before the parent spliced 40 out of it. A
+ * loop has no exit per write, so the helper answers one byte per write and the
+ * parent blocks on it. Nothing may drain the pipe without that byte: the
+ * alternative is a drain of 24 bytes plus however far the kernel had got,
+ * written into the page cache, reported as a success. That is the one failure
+ * this whole file is arranged to prevent (AGENTS.md 2, 3.4).
+ *
+ * LIFECYCLE. The helper exits when the parent closes ctrl_w, which it reads as
+ * EOF - so a parent that dies does not leave a process blocked on a read
+ * holding the vendor file open. For that to hold, the parent's own copies of
+ * the helper's ends must be closed before the loop begins, and the child's
+ * copies of the parent's ends before the exec.
+ */
+struct HelperLoop {
+    int pid;
+    int ctrl_w;  /* the parent writes an 8-byte offset here */
+    int ack_r;   /* and blocks for the helper's one-byte answer */
+};
+
+static void helper_loop_close(struct HelperLoop *hl) {
+    /* ctrl_w first and always: it is what ends the helper. Closing ack_r first
+     * would leave it blocked writing an answer nobody will read. */
+    if (hl->ctrl_w >= 0) {
+        close(hl->ctrl_w);
+        hl->ctrl_w = -1;
+    }
+    if (hl->ack_r >= 0) {
+        close(hl->ack_r);
+        hl->ack_r = -1;
+    }
+    if (hl->pid > 0) {
+        int status = 0;
+        TEMP_FAILURE_RETRY(waitpid(hl->pid, &status, 0));
+        hl->pid = -1;
+    }
+}
+
+/*
+ * Returns 0 with hl populated, or -1 to mean "use the per-write exec".
+ *
+ * Every failure is that and never a refusal, for helper_open_target()'s
+ * reason: the fallback is the proven path, the bytes written are identical
+ * either way, and this decides a cost rather than a permission (AGENTS.md 2).
+ */
+static int helper_loop_start(const struct WriteChannel *ch,
+                             struct HelperLoop *hl) {
+    hl->pid = -1;
+    hl->ctrl_w = hl->ack_r = -1;
+
+    int ctrl[2] = {-1, -1};
+    int ack[2] = {-1, -1};
+    if (pipe(ctrl) < 0) {
+        PLOGE("pipe for loop mode (ctrl)");
+        return -1;
+    }
+    if (pipe(ack) < 0) {
+        PLOGE("pipe for loop mode (ack)");
+        close(ctrl[0]);
+        close(ctrl[1]);
+        return -1;
     }
 
-    int pfd[2];
-    if (pipe(pfd) < 0) {
-        PLOGE("pipe");
-        goto out_close_2;
+    int pid = syscall(__NR_clone, SIGCHLD | CLONE_VFORK | CLONE_VM, 0, 0, 0, 0);
+    if (pid < 0) {
+        PLOGE("clone for loop mode");
+        close(ctrl[0]); close(ctrl[1]);
+        close(ack[0]); close(ack[1]);
+        return -1;
+    } else if (pid == 0) {
+        /*
+         * CLONE_VM shares memory, not the descriptor table, so every close
+         * here is the child's own and the parent keeps its ends. CLONE_VFORK
+         * suspends the parent until the exec, which is what makes using its
+         * stack safe - the same pattern the per-write path has always used.
+         *
+         * The parent's ends go FIRST. A copy of ctrl[1] left open in this
+         * table would be a writer on the control pipe, so the helper's read
+         * would never see EOF and it would outlive the patch holding the
+         * vendor file open.
+         */
+        close(ctrl[1]);
+        close(ack[0]);
+        /*
+         * Each source is moved clear of 0..2 before anything is duped down.
+         * A source that already sat in the target range would be clobbered by
+         * an earlier dup2 - unlikely here, since pipe(2) returns the lowest
+         * free descriptor and 0..2 are taken in this process, but an ordering
+         * bug in this spot writes to the wrong descriptor rather than failing.
+         */
+        int c0 = fcntl(ctrl[0], F_DUPFD, 10);
+        int c1 = fcntl(ch->pfd[1], F_DUPFD, 10);
+        int c2 = fcntl(ack[1], F_DUPFD, 10);
+        if (c0 < 0 || c1 < 0 || c2 < 0) {
+            _exit(1);
+        }
+        if (dup2(c0, 0) < 0 || dup2(c1, 1) < 0 || dup2(c2, 2) < 0) {
+            _exit(1);
+        }
+        execl(kCrashDump, "crashdump64", "loop", target_lib_path, NULL);
+        /* A return from execl in a CLONE_VM child must not fall through into
+         * the parent's code, which is why this is _exit and not a return. */
+        _exit(1);
     }
+
+    /*
+     * The parent's copies of the HELPER's ends, closed now. ack[1] especially:
+     * while the parent holds a writer on the acknowledgement pipe, a dead
+     * helper leaves the parent's read blocked instead of returning EOF, and a
+     * bounded failure is the entire point of reading it.
+     */
+    close(ctrl[0]);
+    close(ack[1]);
+    hl->pid = pid;
+    hl->ctrl_w = ctrl[1];
+    hl->ack_r = ack[0];
+    return 0;
+}
+
+/*
+ * One round trip: hand the offset over and wait to be told the 16 bytes landed.
+ *
+ * Returns 0 only on an explicit 'S'. A short write, a short read, an EOF (the
+ * helper died) or any other answer returns -1, and patch_file() turns that into
+ * an abort before the pipe is drained.
+ */
+static int helper_loop_write(const struct HelperLoop *hl, off_t offset) {
+    off64_t off = (off64_t) offset;
+    ssize_t w = TEMP_FAILURE_RETRY(write(hl->ctrl_w, &off, sizeof(off)));
+    if (w != (ssize_t) sizeof(off)) {
+        PLOGE("loop mode: ctrl write %zd", w);
+        return -1;
+    }
+    char ack = 0;
+    ssize_t r = TEMP_FAILURE_RETRY(read(hl->ack_r, &ack, 1));
+    if (r != 1) {
+        LOGE("loop mode: no acknowledgement (read=%zd)", r);
+        return -1;
+    }
+    if (ack != 'S') {
+        LOGE("loop mode: helper reported 0x%02x, not success", (unsigned) ack);
+        return -1;
+    }
+    return 0;
+}
+
+static int do_one_write_inner(const struct WriteChannel *ch,
+                              const struct HelperLoop *hl, int file_fd,
+                              off_t offset, uint32_t spi, int use_helper,
+                              struct WriteCost *cost) {
+    int ret = -1;
 
     uint8_t hdr[24];
     *(uint32_t *) (hdr + 0) = htonl(spi);
@@ -333,24 +620,43 @@ static int do_one_write(int file_fd, off_t offset, uint32_t spi, int use_helper)
     memset(hdr + 8, 0xCC, 16);
 
     struct iovec iov_h = {.iov_base = hdr, .iov_len = sizeof(hdr)};
-    if (vmsplice(pfd[1], &iov_h, 1, 0) != (ssize_t) sizeof(hdr)) {
+    if (vmsplice(ch->pfd[1], &iov_h, 1, 0) != (ssize_t) sizeof(hdr)) {
         PLOGE("vmsplice");
-        goto out_close_3;
+        goto out;
     }
     off_t off = offset;
     ssize_t s;
-    if (use_helper) {
+    /*
+     * A live loop helper DOMINATES use_helper. It is only ever non-NULL when
+     * the caller asked for the helper and the loop started, and in that state
+     * file_fd is -1 - so letting the exec branch or the direct splice run here
+     * would splice from a closed descriptor. use_helper is left untouched
+     * rather than cleared, so that if this ever runs with hl == NULL the
+     * proven exec path is still what happens.
+     */
+    if (hl) {
+        const unsigned long long t_helper = cost ? dfr_now_ns() : 0;
+        if (helper_loop_write(hl, off) < 0) {
+            LOGE("loop helper failed at off=0x%lx", (long) off);
+            goto out;
+        }
+        s = 16;
+        /* Counted in the same accumulator as the execs it replaces, so WC
+         * h_us stays comparable with the boots that paid 1 648 of them. */
+        if (cost) dfr_add_span(&cost->helper_ns, t_helper, dfr_now_ns());
+    } else if (use_helper) {
         s = -1;
 #if DEBUG_SPLICE_HELPER
         int logpipe[2] = {-1,-1};
         if (pipe(logpipe) < 0) {
             PLOGE("make log pipe");
-            goto out_close_3;
+            goto out;
         }
 #endif
         char buf2[18];
         snprintf(buf2, sizeof(buf2), "%lu", off);
 
+        const unsigned long long t_helper = cost ? dfr_now_ns() : 0;
         int pid = syscall(__NR_clone, SIGCHLD | CLONE_VFORK | CLONE_VM, 0, 0, 0, 0);
         if (pid < 0) {
             PLOGE("vfork");
@@ -363,7 +669,7 @@ static int do_one_write(int file_fd, off_t offset, uint32_t spi, int use_helper)
             }
             close(logpipe[1]);
 #endif
-            if (pfd[1] != 1 && dup2(pfd[1], 1) < 0) {
+            if (ch->pfd[1] != 1 && dup2(ch->pfd[1], 1) < 0) {
                 PLOGE("setfd");
                 _exit(1);
             }
@@ -415,6 +721,9 @@ static int do_one_write(int file_fd, off_t offset, uint32_t spi, int use_helper)
             }
         }
         s = 16;
+        /* Only the success path is accumulated: a failed helper aborts the
+         * whole patch, so its cost is not part of a chain's duration. */
+        if (cost) dfr_add_span(&cost->helper_ns, t_helper, dfr_now_ns());
 
         out_close_logpipe:
 #if DEBUG_SPLICE_HELPER
@@ -423,15 +732,15 @@ static int do_one_write(int file_fd, off_t offset, uint32_t spi, int use_helper)
 #endif
         if (s != 16) {
             LOGE("splicehelper error");
-            goto out_close_3;
+            goto out;
         }
     } else {
-        s = splice(file_fd, &off, pfd[1], NULL, 16, SPLICE_F_MOVE);
+        s = splice(file_fd, &off, ch->pfd[1], NULL, 16, SPLICE_F_MOVE);
         if (s != 16) {
             PLOGE("splice %zu", s);
         }
     }
-    s = splice(pfd[0], NULL, sk_send, NULL, 24 + 16, SPLICE_F_MOVE);
+    s = splice(ch->pfd[0], NULL, ch->sk_send, NULL, 24 + 16, SPLICE_F_MOVE);
     /* still proceed regardless of splice rc — kernel may have already
      * decrypted the page in the time between splice and recv */
     // we may not need this.
@@ -439,20 +748,144 @@ static int do_one_write(int file_fd, off_t offset, uint32_t spi, int use_helper)
 
     ret = s == 40 ? 0 : -1;
 
-out_close_3:
-    close(pfd[0]);
-    close(pfd[1]);
-out_close_2:
-    close(sk_send);
-out_close_1:
-    close(sk_recv);
+out:
+    /* Nothing to close: the channel outlives the write and its owner tears it
+     * down. See the invariant on struct WriteChannel for why a non-zero return
+     * must abort the patch rather than continue writing on this pipe. */
     return ret;
+}
+
+/*
+ * Times the whole call, including the teardown the labels above perform.
+ *
+ * A wrapper rather than an accumulate-at-every-label, because there are four
+ * exit paths and the one that matters is the success path: an edit that adds a
+ * fifth label would silently stop counting, which is the measurement-shaped
+ * version of a gate enforced in one entry point (AGENTS.md 3.2).
+ */
+static int do_one_write(const struct WriteChannel *ch,
+                        const struct HelperLoop *hl, int file_fd, off_t offset,
+                        uint32_t spi, int use_helper, struct WriteCost *cost) {
+    const unsigned long long t0 = cost ? dfr_now_ns() : 0;
+    int ret = do_one_write_inner(ch, hl, file_fd, offset, spi, use_helper, cost);
+    if (cost && ret == 0) {
+        dfr_add_span(&cost->total_ns, t0, dfr_now_ns());
+        cost->n++;
+    }
+    return ret;
+}
+
+/*
+ * Ask the helper, ONCE, to open the vendor file and hand the descriptor back.
+ *
+ * This replaces 1 648 clone+execl+waitpid round trips with one. See dfr_scm.h
+ * for the measurement that justified it (827 ms cool, 1 893 ms hot) and for why
+ * the descriptor is passed rather than the splices batched - the short version
+ * is that batching would have moved the exploit primitive into freestanding
+ * code nothing can execute offline, and this moves nothing.
+ *
+ * `target_lib_path` and not the caller's `path` on purpose: the only
+ * use_helper call passes the literal "[vendorfile]" as a label, because the
+ * helper has always opened the global itself. Taking `path` here would quietly
+ * change which file is opened the first time those two differ.
+ *
+ * Returns a descriptor, or -1 to mean "use the per-write exec". Every failure
+ * is that, never a refusal: the fallback is the proven path, the bytes written
+ * are identical either way, and `fd use` between crash_dump64 and this domain
+ * is not knowable from here (AGENTS.md 2 - this decides a cost, not a
+ * permission).
+ */
+static int helper_open_target(struct Reporter *reporter) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+        PLOGE("socketpair for fd mode");
+        return -1;
+    }
+    int pid = syscall(__NR_clone, SIGCHLD | CLONE_VFORK | CLONE_VM, 0, 0, 0, 0);
+    if (pid < 0) {
+        PLOGE("clone for fd mode");
+        close(sv[0]);
+        close(sv[1]);
+        return -1;
+    } else if (pid == 0) {
+        /* CLONE_VM shares memory, not the descriptor table, so this close is
+         * the child's own. CLONE_VFORK keeps the parent suspended until the
+         * exec, which is what makes using its stack here safe - the same
+         * pattern the per-write path has always used. */
+        close(sv[0]);
+        if (sv[1] != 1 && dup2(sv[1], 1) < 0) {
+            _exit(1);
+        }
+        execl(kCrashDump, "crashdump64", "fd", target_lib_path, NULL);
+        _exit(1);
+    }
+    close(sv[1]);
+    int status = 0;
+    TEMP_FAILURE_RETRY(waitpid(pid, &status, 0));
+
+    struct dfr_msghdr msg;
+    struct dfr_iovec iov;
+    __attribute__((aligned(8))) char cbuf[DFR_CMSG_SPACE];
+    char byte = 0;
+    memset(cbuf, 0, sizeof(cbuf));
+    memset(&msg, 0, sizeof(msg));
+    iov.iov_base = &byte;
+    iov.iov_len = 1;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = DFR_CMSG_SPACE;
+
+    long r = syscall(__NR_recvmsg, sv[0], &msg, 0);
+    int fd = -1;
+    if (r == 1) {
+        /* The descriptor arriving is the evidence, not the exit status: a
+         * helper that sent and then exited oddly still handed over a working
+         * descriptor, and one that exited 0 having sent nothing did not. */
+        fd = dfr_scm_extract(cbuf, msg.msg_controllen);
+    }
+    if (fd < 0) {
+        LOGW("fd mode got no descriptor: recvmsg=%ld status=%x controllen=%lu",
+             r, status, (unsigned long) msg.msg_controllen);
+        /*
+         * The same three numbers through the reporter, not only logcat.
+         *
+         * `HF fd=0` says the fast path was not taken and cannot say why, and
+         * the logcat of a boot collected two minutes later has usually rotated
+         * these lines out - which is how the WRITECOST numbers were lost once
+         * already. A fallback whose cause is unreadable is a fallback nobody
+         * can tell from a denied `fd use`.
+         */
+        REPORTLN("HF rm=%ld", r);
+        REPORTLN("HF st=%u", (unsigned) status);
+        REPORTLN("HF cl=%lu", (unsigned long) msg.msg_controllen);
+    }
+    close(sv[0]);
+    return fd;
 }
 
 static int patch_file(const char *path, char *addr, size_t len, size_t foff, int beginspi, int use_helper, struct Reporter *reporter) {
     int file_fd;
+    /*
+     * The loop's own notion of whether it must exec, which is NOT the caller's
+     * any more: a patch asked for with use_helper=1 runs the ordinary splice
+     * path once the helper has handed a descriptor over. Kept as a separate
+     * variable so the fallback is byte-for-byte the old behaviour rather than a
+     * reinterpretation of the parameter.
+     */
+    int loop_helper = use_helper;
+    unsigned long long helper_open_ns = 0;
     if (use_helper) {
-        file_fd = -1;
+        const unsigned long long t_open = dfr_now_ns();
+        file_fd = helper_open_target(reporter);
+        helper_open_ns = 0;
+        dfr_add_span(&helper_open_ns, t_open, dfr_now_ns());
+        if (file_fd >= 0) {
+            loop_helper = 0;
+            REPORTLN("HF fd=1");
+        } else {
+            REPORTLN("HF fd=0");
+        }
     } else {
         file_fd = open(path, O_RDONLY);
         if (file_fd < 0) {
@@ -481,12 +914,54 @@ static int patch_file(const char *path, char *addr, size_t len, size_t foff, int
     LOGD("patch at offset %zu", foff);
     //REPORTLN("patch at offset %zu", foff);
 
+    struct WriteCost cost = {0, 0, 0, 0, 0};
+    cost.open_ns = helper_open_ns;
+    /*
+     * Opened once, here, and still counted as setup so the WRITECOST report
+     * stays comparable with the boots that paid it per write: `s_us` is the
+     * same quantity measured in the same place, and it should now read in the
+     * low hundreds of microseconds rather than 1 221 ms.
+     */
+    struct WriteChannel ch;
+    const unsigned long long t_chan = dfr_now_ns();
+    if (channel_open(&ch) < 0) {
+        LOGE("channel_open failed");
+        if (file_fd >= 0) close(file_fd);
+        return -1;
+    }
+    dfr_add_span(&cost.setup_ns, t_chan, dfr_now_ns());
+    /*
+     * AFTER channel_open, because the helper is handed ch->pfd[1]; and only
+     * when the exec would otherwise run, so a patch that opened the file
+     * directly is untouched.
+     *
+     * `HL on=` is its own line rather than a reinterpretation of `WC h=`: h
+     * says the exec path was NEEDED and on says whether the loop served it, and
+     * a reader of a future boot must be able to tell "the loop ran" from "the
+     * loop never started and 1 648 execs did the work" (AGENTS.md 3.7).
+     */
+    struct HelperLoop hl = {-1, -1, -1};
+    const struct HelperLoop *hlp = NULL;
+    if (loop_helper) {
+        const unsigned long long t_loop = dfr_now_ns();
+        if (helper_loop_start(&ch, &hl) == 0) {
+            hlp = &hl;
+            REPORTLN("HL on=1");
+        } else {
+            REPORTLN("HL on=0");
+        }
+        dfr_add_span(&cost.setup_ns, t_loop, dfr_now_ns());
+    }
     for (int i = 0; i < len / 4; i++) {
         uint32_t spi = beginspi + i;
         off_t off = foff + i * 4;
-        if (do_one_write(file_fd, off, spi, use_helper) < 0) {
+        if (do_one_write(&ch, hlp, file_fd, off, spi, loop_helper, &cost) < 0) {
             LOGW("do_one_write #%d at off=0x%lx failed", i, (long) off);
-            close(file_fd);
+            /* The channel goes with the failure: its pipe may hold a partial
+             * drain, and nothing may write on it again (struct WriteChannel). */
+            helper_loop_close(&hl);
+            channel_close(&ch);
+            if (file_fd >= 0) close(file_fd);
             return -1;
         }
         //LOGD("do_one_write #%d at off=0x%lx", i, (long) off);
@@ -498,9 +973,53 @@ static int patch_file(const char *path, char *addr, size_t len, size_t foff, int
     LOGI("wrote %d bytes to %s starting at 0x%x", len, path, foff);
     //REPORTLN("\nwrote %d bytes to %s starting at 0x%x", len, path, foff);
     REPORTLN("patched %zu bytes", len);
+    /*
+     * ONE NUMBER PER LINE, and each line short enough to survive.
+     *
+     * The first version of this emitted a single rich line and lost every
+     * number to `DfrRootCoordinator.profileLabel`, which truncates each mark at
+     * 28 characters - so boot f8c1bb89 came back with
+     * `[DFR][WRITECOST]_n=208_helpe` and nothing else. The comment on that
+     * function says what the channel is for in its first sentence ("the
+     * profile's value is WHEN, not what"), sixty lines below the mark budget
+     * this project had just widened, and the payload went through it anyway.
+     *
+     * So the tag is short and every value gets its own REPORTLN, with names cut
+     * until the WIDEST value the format can render still fits - not until the
+     * values we expect fit. A %llu is twenty digits wide in the worst case, and
+     * sizing a diagnostic to the numbers it is predicted to print is how the
+     * prediction gets to decide whether the measurement survives.
+     *
+     *   WC n=N h=H   N writes measured, H is use_helper as 0 or 1
+     *   WC t_us=     total, the whole call including teardown
+     *   WC s_us=     setup: two sockets, bind, setsockopt x2, connect, pipe,
+     *                and their teardown - the hoisting candidate
+     *   WC h_us=     clone + execl(crash_dump64) + waitpid, use_helper only
+     *   WC r_us=     the rest: vmsplice/splice, the primitive itself
+     *   WC m_ns=     mean nanoseconds per write
+     *
+     * Microseconds because the marks are milliseconds and the per-write mean is
+     * a fraction of one; nanoseconds for the mean for the same reason.
+     */
+    if (cost.n > 0) {
+        unsigned long long accounted = cost.setup_ns + cost.helper_ns + cost.open_ns;
+        unsigned long long rest = cost.total_ns > accounted
+                ? cost.total_ns - accounted : 0;
+        REPORTLN("WC n=%u h=%u", cost.n, (unsigned) !!loop_helper);
+        REPORTLN("WC t_us=%llu", cost.total_ns / 1000);
+        REPORTLN("WC s_us=%llu", cost.setup_ns / 1000);
+        REPORTLN("WC h_us=%llu", cost.helper_ns / 1000);
+    REPORTLN("WC o_us=%llu", cost.open_ns / 1000);
+        REPORTLN("WC r_us=%llu", rest / 1000);
+        REPORTLN("WC m_ns=%llu", cost.total_ns / cost.n);
+    }
+    /* The helper goes before the channel: closing ctrl_w is what ends it, and
+     * it must be reaped while its pipes still exist. */
+    helper_loop_close(&hl);
+    channel_close(&ch);
     // not close, hold it
     // LOGD("leaked fd %d", file_fd);
-    close(file_fd);
+    if (file_fd >= 0) close(file_fd);
     return 0;
 }
 
@@ -517,16 +1036,28 @@ extern char stage2_first_inst_copy[];
 int find_hook_target(const char *libcxx, const char* symname, uint64_t *hook_target, uint64_t *payload_target, uint32_t* first_instruction);
 
 int patch_libc(struct Reporter *reporter) {
+    /* Which stage these gate numbers belong to. */
+    static const char *const GATE_TAG = "GL";
+
     /* Independent JNI entry point (StageReceiver transaction 2): re-run BOTH
      * fail-closed gates so patchLibc() cannot corrupt libc on a mismatched
      * device, nor on the ZZIC target while Gate G is unproven, without
      * patch_ko() having run first. */
     dfr_target_class cls = DFR_TARGET_UPSTREAM_GENERIC;
-    if (gate_target(reporter, &cls, DFR_ART_LIBC) != 0) {
+    const unsigned long long t_gt = dfr_now_ns();
+    int gt_rc = gate_target(reporter, &cls, DFR_ART_LIBC);
+    unsigned long long gt_ns = 0;
+    dfr_add_span(&gt_ns, t_gt, dfr_now_ns());
+    if (gt_rc != 0) {
         REPORTLN("[DFR][TARGET] aborting patch_libc: target gate refused");
         return 1;
     }
-    if (gate_module_policy(reporter, cls) != 0) {
+    const unsigned long long t_gm = dfr_now_ns();
+    int gm_rc = gate_module_policy(reporter, cls);
+    unsigned long long gm_ns = 0;
+    dfr_add_span(&gm_ns, t_gm, dfr_now_ns());
+    report_gate_cost(reporter, GATE_TAG, gt_ns, gm_ns);
+    if (gm_rc != 0) {
         REPORTLN("[DFR][TARGET] aborting patch_libc: module policy refused");
         return 1;
     }
@@ -594,16 +1125,28 @@ int patch_libc(struct Reporter *reporter) {
 }
 
 int patch_cxx(int run_index, struct Reporter *reporter) {
+    /* Which stage these gate numbers belong to. */
+    static const char *const GATE_TAG = "GX";
+
     /* Independent JNI entry point (StageReceiver transaction 3): re-run BOTH
      * fail-closed gates so patchCxx() cannot corrupt libc++ on a mismatched
      * device, nor on the ZZIC target while Gate G is unproven, without
      * patch_ko() first. */
     dfr_target_class cls = DFR_TARGET_UPSTREAM_GENERIC;
-    if (gate_target(reporter, &cls, DFR_ART_LIBCXX) != 0) {
+    const unsigned long long t_gt = dfr_now_ns();
+    int gt_rc = gate_target(reporter, &cls, DFR_ART_LIBCXX);
+    unsigned long long gt_ns = 0;
+    dfr_add_span(&gt_ns, t_gt, dfr_now_ns());
+    if (gt_rc != 0) {
         REPORTLN("[DFR][TARGET] aborting patch_cxx: target gate refused");
         return 1;
     }
-    if (gate_module_policy(reporter, cls) != 0) {
+    const unsigned long long t_gm = dfr_now_ns();
+    int gm_rc = gate_module_policy(reporter, cls);
+    unsigned long long gm_ns = 0;
+    dfr_add_span(&gm_ns, t_gm, dfr_now_ns());
+    report_gate_cost(reporter, GATE_TAG, gt_ns, gm_ns);
+    if (gm_rc != 0) {
         REPORTLN("[DFR][TARGET] aborting patch_cxx: module policy refused");
         return 1;
     }
@@ -759,6 +1302,11 @@ asm(
     ".global splice_helper_end\n"
     "splice_helper_start:\n"
     ".incbin \"splicehelper\"\n"
+    /* patch_file writes len/4 words, so a payload whose size is not a multiple
+     * of four would have its last bytes silently dropped - a truncated helper
+     * written into crash_dump64 and executed there. 832 bytes happened to be
+     * aligned; nothing guaranteed it, and this change grows the file. */
+    ".balign 4\n"
     "splice_helper_end:\n"
     );
 
@@ -846,7 +1394,35 @@ static void prop_get(const char *key, char *out, size_t outlen, const char *dflt
 }
 
 /* Compare one userspace artefact's SHA-256 against the profile; log the gate. */
-static int gate_hash(struct Reporter *reporter, const char *tag,
+/*
+ * What one stage's gates spent, decomposed. DIAGNOSTIC ONLY.
+ *
+ * The residual between native_ms and (patching + trigger) measured 213 ms on
+ * boot d0c8fe93, 356 ms on 46d970cc and 367 ms on af3419ab - the largest item
+ * the chain still controls now that the helper is 99-154 ms and the trigger is
+ * 60 ms, and the only one never decomposed. 356 ms for identity comparisons is
+ * a lot, so the question is which of the four parts of a gate it is: the
+ * property reads, the SHA-256 of a whole artefact, the AVB provenance, or the
+ * module policy.
+ *
+ * A file-scope static rather than a pointer threaded through gate_hash() and
+ * gate_vendor_provenance(): those two are only ever called from inside
+ * gate_target(), which resets this at entry, and the stages run strictly one
+ * after another. A parameter would change three signatures to carry a number
+ * that no gate reads.
+ *
+ * NOTHING here feeds a decision. A gate that consulted its own cost would be a
+ * gate whose verdict depends on how fast the device is (AGENTS.md 2).
+ */
+struct GateCost {
+    unsigned long long prop_ns;
+    unsigned long long hash_ns;
+    unsigned long long prov_ns;
+    unsigned long long hashed_bytes;
+};
+static struct GateCost g_gate;
+
+static int gate_hash_inner(struct Reporter *reporter, const char *tag,
                      const char *path, const char *expected, int required) {
     if (expected == NULL || expected[0] == 0) {
         if (required) {
@@ -874,6 +1450,26 @@ static int gate_hash(struct Reporter *reporter, const char *tag,
     }
     REPORTLN("[DFR][USERSPACE] %s PASS %s", tag, path);
     return 0;
+}
+
+/*
+ * Times the whole call, including every refusal path.
+ *
+ * A wrapper rather than a span per return, for the reason do_one_write() gives:
+ * there are five exits here and an edit that adds a sixth would silently stop
+ * counting, which is the measurement-shaped version of a gate enforced in one
+ * entry point (AGENTS.md 3.2).
+ *
+ * The refusal paths are timed too, on purpose. A gate that refuses still spent
+ * the time, and a stage that refuses after 300 ms is a different reading from
+ * one that refuses immediately.
+ */
+static int gate_hash(struct Reporter *reporter, const char *tag,
+                     const char *path, const char *expected, int required) {
+    const unsigned long long t0 = dfr_now_ns();
+    int rc = gate_hash_inner(reporter, tag, path, expected, required);
+    dfr_add_span(&g_gate.hash_ns, t0, dfr_now_ns());
+    return rc;
 }
 
 /*
@@ -975,7 +1571,7 @@ static void collect_vendor_observation(const char *path,
  * file (EACCES), which is exactly why patch_ko() writes it through the
  * crash_dump64 helper instead of opening it. See target_profile.h.
  */
-static int gate_vendor_provenance(struct Reporter *reporter,
+static int gate_vendor_provenance_inner(struct Reporter *reporter,
                                   dfr_target_class cls,
                                   const struct TargetProfile *p) {
     struct VendorObsBuf buf;
@@ -1041,6 +1637,16 @@ static int gate_vendor_provenance(struct Reporter *reporter,
     return -1;
 }
 
+/* Same shape and same reason as gate_hash's wrapper above. */
+static int gate_vendor_provenance(struct Reporter *reporter,
+                                  dfr_target_class cls,
+                                  const struct TargetProfile *p) {
+    const unsigned long long t0 = dfr_now_ns();
+    int rc = gate_vendor_provenance_inner(reporter, cls, p);
+    dfr_add_span(&g_gate.prov_ns, t0, dfr_now_ns());
+    return rc;
+}
+
 /*
  * Gate A (target detection) + Gate B (kernel/userspace validation).
  * Returns:
@@ -1054,6 +1660,10 @@ static int gate_target(struct Reporter *reporter, dfr_target_class *out_cls,
     char manufacturer[128], model[128], device[128], display[192], fingerprint[256];
     char abi[64], sdkstr[32], relstr[32];
     if (out_cls) *out_cls = DFR_TARGET_UPSTREAM_GENERIC;
+    /* Reset here, not at the call site: this is the only entry point, and a
+     * reset the caller owns is a reset a new caller forgets. */
+    memset(&g_gate, 0, sizeof(g_gate));
+    const unsigned long long t_prop = dfr_now_ns();
     prop_get("ro.product.manufacturer", manufacturer, sizeof(manufacturer), "");
     prop_get("ro.product.model", model, sizeof(model), "");
     prop_get("ro.product.device", device, sizeof(device), "");
@@ -1062,6 +1672,8 @@ static int gate_target(struct Reporter *reporter, dfr_target_class *out_cls,
     prop_get("ro.product.cpu.abi", abi, sizeof(abi), "");
     prop_get("ro.build.version.sdk", sdkstr, sizeof(sdkstr), "0");
     prop_get("ro.build.version.release", relstr, sizeof(relstr), "0");
+
+    dfr_add_span(&g_gate.prop_ns, t_prop, dfr_now_ns());
 
     struct utsname u;
     memset(&u, 0, sizeof(u));
@@ -1200,6 +1812,29 @@ static int gate_target(struct Reporter *reporter, dfr_target_class *out_cls,
  * The decision itself lives in target_profile.c so the host tests exercise the
  * same logic the device runs; this wrapper only logs the boundary.
  */
+/*
+ * One stage's gate cost, one number per line.
+ *
+ * Short tags and one value per line because DfrRootCoordinator.profileLabel
+ * truncates each mark at 28 characters: a single rich line lost every
+ * WRITECOST number once already, and boot f8c1bb89 came back with
+ * `[DFR][WRITECOST]_n=208_helpe` and nothing else.
+ *
+ * `gt` is the whole gate_target call, so gt - (pr + gh + gp) is what the
+ * comparisons themselves cost once the reads are accounted for. `gm` is the
+ * module policy, which runs in all three stages (AGENTS.md 3.2) and reads
+ * nothing from disk, so a large value there would be a surprise worth having.
+ */
+static void report_gate_cost(struct Reporter *reporter, const char *tag,
+                             unsigned long long target_ns,
+                             unsigned long long policy_ns) {
+    REPORTLN("%s gt_us=%llu", tag, target_ns / 1000);
+    REPORTLN("%s pr_us=%llu", tag, g_gate.prop_ns / 1000);
+    REPORTLN("%s gh_us=%llu", tag, g_gate.hash_ns / 1000);
+    REPORTLN("%s gp_us=%llu", tag, g_gate.prov_ns / 1000);
+    REPORTLN("%s gm_us=%llu", tag, policy_ns / 1000);
+}
+
 static int gate_module_policy(struct Reporter *reporter, dfr_target_class cls) {
     const struct TargetProfile *p = dfr_profile_for_class(cls);
     dfr_module_policy v = dfr_module_policy_eval(cls, p);
@@ -1231,6 +1866,9 @@ static int gate_module_policy(struct Reporter *reporter, dfr_target_class cls) {
 }
 
 int patch_ko(struct Reporter *reporter) {
+    /* Which stage these gate numbers belong to. */
+    static const char *const GATE_TAG = "GK";
+
     /*
      * Fail-closed Gate A/B chokepoint: no page-cache corruption runs until the
      * exact ZZIC target is validated (or the device is proven unrelated and
@@ -1239,7 +1877,11 @@ int patch_ko(struct Reporter *reporter) {
     dfr_target_class cls = DFR_TARGET_UPSTREAM_GENERIC;
     /* patch_ko() writes BOTH crash_dump64 (patch #1) and the vendor file
      * (patch #2), so it owns both artefact boundaries. */
-    if (gate_target(reporter, &cls, DFR_ART_CRASHDUMP | DFR_ART_VENDOR) != 0) {
+    const unsigned long long t_gt = dfr_now_ns();
+    int gt_rc = gate_target(reporter, &cls, DFR_ART_CRASHDUMP | DFR_ART_VENDOR);
+    unsigned long long gt_ns = 0;
+    dfr_add_span(&gt_ns, t_gt, dfr_now_ns());
+    if (gt_rc != 0) {
         REPORTLN("[DFR][TARGET] aborting: target gate refused");
         return 1;
     }
@@ -1271,7 +1913,12 @@ int patch_ko(struct Reporter *reporter) {
      * target the generic android15-6.6 image remains UNVERIFIED, and missing
      * evidence is never an execution override.
      */
-    if (gate_module_policy(reporter, cls) != 0)
+    const unsigned long long t_gm = dfr_now_ns();
+    int gm_rc = gate_module_policy(reporter, cls);
+    unsigned long long gm_ns = 0;
+    dfr_add_span(&gm_ns, t_gm, dfr_now_ns());
+    report_gate_cost(reporter, GATE_TAG, gt_ns, gm_ns);
+    if (gm_rc != 0)
         return 1;
 
     if (dfr_target_is_exact(cls)) {
@@ -1675,19 +2322,136 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
      * which is a measurement nobody has taken yet (AGENTS.md 2).
      */
     int mark = -1, mark1 = -1, mark2 = -1, mark3 = -1, mark4 = -1;
-    for (int i = 0; i < 8; i++) {
-        usleep(500000);
-        REPORTLN("* trying to trigger (%d)..", i);
-        createOrphanProcess();
-        usleep(500000);
+    /*
+     * A backoff that MEASURES the settle time instead of guessing it twice.
+     *
+     * The loop waits and re-triggers - `createOrphanProcess()` runs every FIRING
+     * iteration; see the phase split below for why it stopped running on every
+     * iteration - so "it worked on the second try" has two possible causes with
+     * two opposite fixes: the kernel needed more TIME, or it needed a SECOND
+     * TRIGGER. A flat 500 ms answers neither, and a flat 30 ms would fix one
+     * case and break the other.
+     *
+     * Boot d401cfd1 made this the question that matters. After the write path
+     * was hoisted, patching fell from 4 035 ms to 856 ms and these sleeps became
+     * 1 060 of 2 140 ms of native time - half the chain, and about the whole
+     * remaining deficit against the boot animation.
+     *
+     * So the intervals grow, and whichever iteration succeeds reports the
+     * cumulative settle it took. Succeeding at i=1 after 180 ms says the second
+     * TRIGGER was what mattered; succeeding only once the cumulative time passes
+     * ~500 ms, at whatever iteration, says it was the WAIT. The two readings
+     * send the next change to different places, so they are kept apart
+     * (AGENTS.md 3.7) rather than collapsed into "it took two tries".
+     *
+     * The tail is still 500 ms, four times over, so the per-iteration fallback
+     * remains byte-for-byte the timing that has always worked on this device.
+     *
+     * RETRACTION, boot 66e4cb3c (2026-12-24). The paragraph above used to end
+     * "the worst case is therefore slower to reach that timing by 460 ms, not a
+     * shorter wait tried eight times". That is true per ITERATION and false for
+     * the run: the flat 500 ms this replaced spent 1 000 ms on every one of the
+     * eight, so the ramp cut the TOTAL settle budget from 8 000 ms to 4 920 ms -
+     * a 38% reduction that the paragraph did not mention because the change was
+     * argued one iteration at a time.
+     *
+     * The first degraded device to meet it exhausted the loop. That run hashed
+     * five times slower than the cool-boot baseline (GK gh_us 55 061 against
+     * 10 550) and never completed; the next boot, three times slower, succeeded
+     * at i=4 after 1 920 ms of cumulative settle, where a cool boot takes i=0
+     * and 60 ms. The ramp's head is worth keeping - it is free when it works -
+     * and the budget it removed is not the head's to spend.
+     *
+     * So the budget is restored at the other end, and the loop stops conflating
+     * two different jobs. Stage 1's FIRST action is
+     * openat("/dev/df", O_CREAT|O_EXCL): once that file exists, no later stage 1
+     * can run, so another createOrphanProcess() is provably a no-op and the only
+     * thing that can still advance is the stage 2 already in flight. Boot
+     * 66e4cb3c spent four of its eight attempts that way - fired, could not run,
+     * and were counted as attempts.
+     *
+     * Firing and waiting are therefore separate phases. The ramp fires while the
+     * mutex is unclaimed, bounded at 8 as it always was. Once it is claimed the
+     * loop stops firing and polls the live stage 2 until the CUMULATIVE settle
+     * reaches kBudgetUs, which is the 8 000 ms that predates 13d00c8. The
+     * worst case is the budget this device always had; what changed is where it
+     * is spent.
+     *
+     * Two things this does NOT claim. It does not claim 8 000 ms would have
+     * saved 66e4cb3c: that stage 2 had about 4 s after dfm1 and did not advance,
+     * so three more probably changes nothing. And the cool path is untouched -
+     * i=0 at 60 ms still ends the whole loop, so the extra budget is paid only
+     * by a run that was going to fail. What it does fix with certainty is a
+     * mutex claimed LATE, which today ends the loop with zero grace for a stage 2
+     * mid-flight, and a log that called four vacuous waits "attempts".
+     */
+    static const useconds_t kSettleUs[8] = {
+        30000, 60000, 120000, 250000, 500000, 500000, 500000, 500000
+    };
+    /*
+     * The poll interval and the ceiling on cumulative settle. 500 000 is the
+     * ramp's own tail, so a poll round costs exactly what the timing that has
+     * always worked costs; 8 000 000 restores the budget the flat-500 loop had
+     * before 13d00c8 cut it. Both are only ever reached by a run in trouble.
+     */
+    static const useconds_t kPollUs = 500000;
+    static const unsigned kBudgetUs = 8000000u;
+
+    unsigned settled_us = 0;
+    int fired = 0;
+    int polls = 0;
+    int seen1 = -2, seen2 = -2, seen3 = -2, seen4 = -2;
+    for (;;) {
+        useconds_t settle_us;
+        int firing;
+
+        if (mark == 1) {
+            /* Claimed: firing again cannot reach stage 2 (O_EXCL), so this
+             * phase only waits on the stage 2 that is already running. */
+            if (settled_us >= kBudgetUs) break;
+            firing = 0;
+            settle_us = kPollUs;
+        } else {
+            if (fired >= (int) (sizeof kSettleUs / sizeof kSettleUs[0])) break;
+            firing = 1;
+            settle_us = kSettleUs[fired];
+        }
+
+        usleep(settle_us);
+        if (firing) {
+            /* This exact line is the measurement anchor EarlyRootPolicy's
+             * retention window exists to keep, so a poll round must NOT emit it:
+             * counting a wait as an attempt is the conflation this phase split
+             * removes (AGENTS.md 3.7). */
+            REPORTLN("* trying to trigger (%d)..", fired);
+            createOrphanProcess();
+            fired++;
+        } else {
+            polls++;
+        }
+        usleep(settle_us);
+        settled_us += 2u * (unsigned) settle_us;
         mark = has_mutex();
         mark1 = has_mark(1);
         mark2 = has_mark(2);
         mark3 = has_mark(3);
         mark4 = has_mark(4);
-        REPORTLN("[DFR][MARKER] df=%d helper=%d ns=%d bind=%d exec_fail=%d"
-                 " (1=present 0=absent -1=undeterminable)",
-                 mark, mark1, mark2, mark3, mark4);
+        /*
+         * Every firing round reports, because each is an attempt whose result
+         * the reader needs. A poll round reports only when a marker MOVED: the
+         * owner's standing constraint is no significant increase in logcat
+         * volume and no continuous polling, and a bounded phase that prints only
+         * transitions honours both while losing nothing - an unchanged sample is
+         * already implied by the next line that differs, and the count of them
+         * is reported at the end either way.
+         */
+        if (firing || mark1 != seen1 || mark2 != seen2
+            || mark3 != seen3 || mark4 != seen4) {
+            REPORTLN("[DFR][MARKER] df=%d helper=%d ns=%d bind=%d exec_fail=%d"
+                     " (1=present 0=absent -1=undeterminable)",
+                     mark, mark1, mark2, mark3, mark4);
+        }
+        seen1 = mark1; seen2 = mark2; seen3 = mark3; seen4 = mark4;
         if (mark < 0 || mark1 < 0 || mark2 < 0 || mark3 < 0 || mark4 < 0) {
             /* Undeterminable is neither success nor failure: say so and keep
              * retrying rather than reporting a verdict the markers do not support. */
@@ -1700,6 +2464,16 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
             return 1;
         }
         if (mark1 == 1 && mark2 == 1 && mark3 == 1) {
+            /* Which iteration and how much settle it cost, on their own short
+             * lines so profileLabel's 28-character truncation cannot eat the
+             * numbers - see the WRITECOST comment in patch_file for how that
+             * was learned. These two are the whole point of the backoff. */
+            REPORTLN("TRIG ok i=%u", (unsigned) (fired ? fired - 1 : 0));
+            REPORTLN("TRIG ok t_ms=%u", settled_us / 1000u);
+            /* Which of the two phases the run actually needed. "4 attempts" and
+             * "1 attempt then 3 polls" are different facts about the device and
+             * send the next change to different places. */
+            REPORTLN("TRIG ok polls=%u", (unsigned) polls);
             REPORTLN("[DFR][BOOTSTRAP] PASS helper=-E2BIG namespace=private bind=complete;"
                      " waiting for same-boot POST_ROOT_COMPLETE\n");
             return 0;
@@ -1752,17 +2526,79 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
                  " outcome", mark, mark1, mark2, mark3, mark4);
         return 5;
     }
+    /*
+     * The mutex alone was not enough either, and a physical FAIL on 2026-12-24
+     * is why. That run printed "stage 2 never ran (df=1 helper=0 ns=0 bind=0
+     * exec_fail=0)" while the marker lines directly above it read
+     * "df=1 helper=1" - the parenthesised values were a LITERAL describing the
+     * case, not the readings, so the verdict stated numbers it had not read and
+     * contradicted its own log. Worse, the branch tested the mutex only, so it
+     * announced "stage 2 never ran" about a run in which stage 2 demonstrably
+     * ran: dfm1 is created by STAGE 2, after finit_module returns the expected
+     * -E2BIG, so helper=1 is positive proof that the page-cache write, the
+     * clone, the exec into vendor_modprobe and the module load all worked.
+     *
+     * Every verdict below formats the readings it actually took, and the three
+     * places stage 2 can die are three verdicts, because the owner's next step
+     * differs (AGENTS.md 3.7). The mutex is held for the rest of the boot in all
+     * of them, so the recovery boundary does not change - what changes is what
+     * to investigate, and telling someone the exec died when it succeeded sends
+     * them to the wrong half of the chain.
+     *
+     * Naming the window is the whole value here, and with DEBUG_LOG compiled out
+     * of the shipped payload the markers are the ONLY evidence: stage1.S exits
+     * silently on both syscalls between dfm1 and dfm2.
+     */
+    if (mark == 1 && mark1 == 1 && mark2 == 1) {
+        REPORTLN("[DFR][BOOTSTRAP] FAIL stage 2 reached a private namespace and"
+                 " never completed the bind (df=%d helper=%d ns=%d bind=%d"
+                 " exec_fail=%d). The helper load and the namespace are proven;"
+                 " what did not finish is the bind mount of the daemon between"
+                 " dfm2 and dfm3. The mutex is held for the rest of this boot:"
+                 " a HARD REBOOT is the recovery boundary.",
+                 mark, mark1, mark2, mark3, mark4);
+        REPORTLN("TRIG fail fired=%u", (unsigned) fired);
+        REPORTLN("TRIG fail polls=%u", (unsigned) polls);
+        REPORTLN("TRIG fail t_ms=%u", settled_us / 1000u);
+        return 6;
+    }
+    if (mark == 1 && mark1 == 1) {
+        REPORTLN("[DFR][BOOTSTRAP] FAIL stage 2 ran and died in the namespace"
+                 " step (df=%d helper=%d ns=%d bind=%d exec_fail=%d). dfm1 is"
+                 " created only after finit_module returned the expected -E2BIG,"
+                 " so the page-cache write, the clone, the exec into"
+                 " vendor_modprobe and the module load ALL worked. Exactly two"
+                 " syscalls sit between dfm1 and dfm2:"
+                 " unshare(CLONE_NEWNS) and"
+                 " mount(NULL, \"/\", NULL, MS_REC|MS_PRIVATE, NULL)."
+                 " Both exit silently, and DEBUG_LOG is compiled out of the"
+                 " shipped payload, so which of the two refused cannot be told"
+                 " from this run. The mutex is held for the rest of this boot:"
+                 " a HARD REBOOT is the recovery boundary.",
+                 mark, mark1, mark2, mark3, mark4);
+        REPORTLN("TRIG fail fired=%u", (unsigned) fired);
+        REPORTLN("TRIG fail polls=%u", (unsigned) polls);
+        REPORTLN("TRIG fail t_ms=%u", settled_us / 1000u);
+        return 7;
+    }
     if (mark == 1) {
         REPORTLN("[DFR][BOOTSTRAP] FAIL stage 1 claimed /dev/df and stage 2 never"
-                 " ran (df=1 helper=0 ns=0 bind=0 exec_fail=0). The page-cache"
-                 " write took effect and the handoff died between the mutex and"
-                 " the vendor_modprobe exec. The mutex is held for the rest of"
-                 " this boot, so no further attempt can reach stage 2: a HARD"
-                 " REBOOT is the recovery boundary.");
+                 " ran (df=%d helper=%d ns=%d bind=%d exec_fail=%d). The"
+                 " page-cache write took effect and the handoff died between the"
+                 " mutex and the vendor_modprobe exec. The mutex is held for the"
+                 " rest of this boot, so no further attempt can reach stage 2:"
+                 " a HARD REBOOT is the recovery boundary.",
+                 mark, mark1, mark2, mark3, mark4);
+        REPORTLN("TRIG fail fired=%u", (unsigned) fired);
+        REPORTLN("TRIG fail polls=%u", (unsigned) polls);
+        REPORTLN("TRIG fail t_ms=%u", settled_us / 1000u);
         return 4;
     }
     REPORTLN("[DFR][BOOTSTRAP] FAIL stage 1 never ran (/dev/df absent): nothing"
              " exec'd through the patched libc as uid 0 on tid 1, so no marker,"
              " no clone and no exec happened. Nothing was armed in this boot.");
+    REPORTLN("TRIG fail fired=%u", (unsigned) fired);
+    REPORTLN("TRIG fail polls=%u", (unsigned) polls);
+    REPORTLN("TRIG fail t_ms=%u", settled_us / 1000u);
     return 2;
 }

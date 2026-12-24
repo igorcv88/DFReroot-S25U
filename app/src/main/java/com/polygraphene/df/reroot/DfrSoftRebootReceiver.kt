@@ -87,6 +87,22 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         }
         try {
         val bootId = DfrRootCoordinator.readBootId()
+        /*
+         * The receiver reached its worker, timestamped.
+         *
+         * Not a refusing trace, unlike PROBE_ENTER: nothing privileged has
+         * happened yet, so a failed write here costs a measurement and not a
+         * guarantee, and refusing on it would add a way for the chained soft
+         * reboot to decline before it has done anything.
+         *
+         * What it buys, given that each phase REPLACES the previous one: if the
+         * device dies between here and the next mark, the record names this
+         * stretch instead of reading as "no dispatch ever started". That is the
+         * reasoning-from-an-absence failure AGENTS.md 3.6.1 is about, and the
+         * early chain's handoff made this stretch reachable pre-unlock, where
+         * nothing has ever run before.
+         */
+        AutoRootStore.traceSoftReboot(bootId, "DISPATCH_ENTERED")
         val inputs = SoftRebootPolicy.Inputs()
         inputs.currentBootId = bootId
         inputs.requestBootId = requestBootId
@@ -170,13 +186,35 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
             return
         }
         /*
+         * The helper is staged and verified, and nothing privileged has run.
+         *
+         * Separates two stretches the record used to merge: staging and hashing
+         * a 6.5 MB helper, and the first privileged call. They have different
+         * costs and different failure modes, and on the early chain's pre-unlock
+         * handoff neither has been timed even once.
+         */
+        AutoRootStore.traceSoftReboot(bootId, "TRANSPORT_READY")
+        /*
          * The first privileged thing this build does. A teardown between this
          * line and the next trace is a teardown caused by the transport itself,
          * which is precisely the ambiguity that cost a cycle when a probe
          * rebooted the device and left nothing behind.
          */
         if (refuseWithoutTrace(context, bootId, "PROBE_ENTER")) return
-        val probe = transport.runAsRoot("id", RootTransport.PROBE_TIMEOUT_MS)
+        /*
+         * One grant, every reading this receiver needs. The three separate
+         * invocations this replaces cost 461 ms on boot b347f619 (2026-12-23),
+         * almost all of it the per-invocation fork, supercall and grant rather
+         * than the hashing itself - see RootTransport.probeAndHashAsRoot. The
+         * candidate digests are taken here, inside the same shell that proves
+         * the grant, and consumed below; the bytes that finally run are hashed
+         * again by execPinnedDaemon from the descriptor it execs, so nothing
+         * about the binding to bytes changes (AGENTS.md 3.5.1).
+         */
+        val readings = transport.probeAndHashAsRoot(
+            CANDIDATE_PATHS, RootTransport.PROBE_TIMEOUT_MS
+        )
+        val probe = readings.outcome
         AutoRootStore.traceSoftReboot(bootId, "PROBE_RETURNED rc=${probe.rc}")
         if (probe.rc == RootTransport.RC_NO_TRANSPORT) {
             Log.e(TAG, "[DFR][SOFT_REBOOT] NO_ROOT_TRANSPORT ${probe.output}")
@@ -188,7 +226,7 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
             )
             return
         }
-        if (!probe.ran || !probe.output.contains("uid=0")) {
+        if (!probe.ran || readings.id?.contains("uid=0") != true) {
             Log.e(TAG, "[DFR][SOFT_REBOOT] NOT_ROOT rc=${probe.rc} ${probe.output}")
             RootNotifier.notifySoftReboot(
                 context, context.getString(R.string.notif_soft_reboot_refused),
@@ -201,18 +239,9 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
             return
         }
 
-        /*
-         * Preference order, but the DIGEST decides. /data/adb/ksud comes first now
-         * because that is where the chain's own staging contract puts the daemon:
-         * stage1.S calls stage_daemon_from("/data/system/dfreroot-ksud") and ksud
-         * installs it there, so after a successful run the staged path does not
-         * exist. It is still offered second in case a future change stops consuming
-         * it. Neither path is trusted on its own - /data/adb/ksud has been observed
-         * holding the root manager's own build as well as the pinned daemon.
-         */
-        for (path in arrayOf(ADB_KSUD, KsudStage.DEST)) {
+        for (path in CANDIDATE_PATHS) {
             inputs.candidates.add(
-                SoftRebootPolicy.Candidate(path, transport.sha256AsRoot(path))
+                SoftRebootPolicy.Candidate(path, readings.sha256(path))
             )
         }
 
@@ -475,6 +504,30 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
 
         /** KernelSU's own daemon path, offered as a candidate but never trusted. */
         const val ADB_KSUD = "/data/adb/ksud"
+
+        /*
+         * Preference order, but the DIGEST decides: neither path is trusted on
+         * its own, and /data/adb/ksud has been observed holding the root
+         * manager's own build as well as the pinned daemon.
+         *
+         * The staged path leads, and that ordering is now measured rather than
+         * assumed. /data/adb/ksud used to lead on the reasoning that the staging
+         * contract installs the daemon there - stage1.S calls
+         * stage_daemon_from("/data/system/dfreroot-ksud") and ksud installs it,
+         * so after a successful run the staged path would not exist. Every
+         * profile that ships today is transient: boot 6e59c831 logged
+         * DFR_PERSISTENT_INSTALL=SKIPPED, the staged copy survived, and
+         * PRECHECK matched it - after hashing the 4.9 MB foreign daemon at
+         * /data/adb/ksud cold first, for nothing. It stays as the second
+         * candidate for the case the leading reasoning describes, should a
+         * future change stop consuming the staged path.
+         *
+         * Declared ONCE because two lists would be two places this order can
+         * drift: the batched reading asks for exactly these paths, in this
+         * order, and the comparison below consumes exactly these paths, so a
+         * path added to one and not the other cannot happen.
+         */
+        val CANDIDATE_PATHS: List<String> = listOf(KsudStage.DEST, ADB_KSUD)
 
         /**
          * Short on purpose. A successful dispatch daemonises and then kills this

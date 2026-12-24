@@ -3,6 +3,8 @@ package com.polygraphene.df.reroot
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.Executors
@@ -34,6 +36,22 @@ class DfrBootReceiver : BroadcastReceiver() {
             -1L
         }
         val action = intent?.action
+        /*
+         * Shutdown is the standing enablement's one action, and it is handled
+         * before anything else because the budget here is the firmware's, not
+         * ours: ACTION_SHUTDOWN gives every receiver on the device about ten
+         * seconds between them.
+         *
+         * Synchronously, on this looper, unlike every other dispatch in this
+         * file. The usual argument for a thread is that this looper is
+         * system_server's and delaying it delays the boot - at shutdown there is
+         * no boot left to delay, and a worker thread the process is about to
+         * lose is how a re-arm silently does not happen.
+         */
+        if (action == Intent.ACTION_SHUTDOWN || action == ACTION_REBOOT) {
+            rearmForNextBoot(context, action)
+            return
+        }
         if (action != Intent.ACTION_BOOT_COMPLETED &&
             action != Intent.ACTION_LOCKED_BOOT_COMPLETED) {
             Log.i(TAG, "[DFR][AUTOROOT] ignoring unexpected action=$action")
@@ -71,6 +89,19 @@ class DfrBootReceiver : BroadcastReceiver() {
         if (action == Intent.ACTION_LOCKED_BOOT_COMPLETED) {
             dispatchEarlyRoot(context, arrivalMs)
         }
+        /*
+         * The runtime registration for the shutdown broadcast, AFTER the early
+         * dispatch for the reason given above: that dispatch owns the first
+         * milliseconds of this looper and a binder call to AMS is not free.
+         *
+         * Unconditional, and not keyed on the standing enablement. The gate that
+         * decides whether a re-arm may happen is EarlyRootPolicy.evaluateRearm,
+         * reached through the one handler; reading the enablement HERE as well
+         * would put a second copy of that decision on a second code path, which
+         * is 3.2 at the scale this receiver operates on. What is registered is
+         * one object in a process the platform keeps for the whole boot anyway.
+         */
+        ensureShutdownReceiverRegistered(context)
         /*
          * LOCKED_BOOT_COMPLETED arrives before the user unlocks; BOOT_COMPLETED
          * after. Both are accepted because the state this needs lives in
@@ -135,6 +166,131 @@ class DfrBootReceiver : BroadcastReceiver() {
     } catch (_: Throwable) {
         -1L
     }
+
+    /**
+     * Re-arm the early window for the NEXT kernel boot, if standing-enabled.
+     *
+     * A no-op on every device the owner has not enabled, which is the default
+     * and stays the default: [DfrEarlyRoot.rearmForNextBoot] answers
+     * `EARLY_ROOT_REARM_NOT_ENABLED` without touching a thing.
+     *
+     * ## Once per shutdown, and why that guard is here rather than in the policy
+     *
+     * This receiver is reached twice for one shutdown by construction: the
+     * manifest filter and the runtime registration both route here, and on a
+     * reboot both may arrive. A second re-arm is not dangerous (it mints a new
+     * generation and replaces the job), it is just the one thing there is no
+     * time for in a ten-second window. The flag is process-scoped, and this
+     * app's process IS system_server, so it lives exactly as long as the boot it
+     * belongs to.
+     *
+     * ## Which delivery works here
+     *
+     * The Intent reference says of ACTION_SHUTDOWN: "As of Build.VERSION_CODES.P
+     * this broadcast is only sent to receivers registered through
+     * Context.registerReceiver". This app targets API 36, so the MANIFEST filter
+     * for it is expected not to fire - an earlier note here said AOSP had done
+     * this "in some versions", which understated a contract that has held since
+     * Android 9. That is what the runtime registration is for. ACTION_REBOOT
+     * carries no equivalent restriction in that same reference, so the manifest
+     * filter may still serve it; whether this platform broadcasts it at all is
+     * what remains unverified, and it is a reboot rather than a power-off
+     * either way.
+     *
+     * A discharge to the battery cutoff is NOT a power loss from this receiver's
+     * point of view: the platform runs its ordinary shutdown sequence, so
+     * ACTION_SHUTDOWN is broadcast and the runtime registration receives it.
+     * That case is the reason this registration exists rather than being an
+     * optimisation - on a device whose owner does not reboot, it is the only
+     * unattended shutdown there is.
+     *
+     * The documented case is covered by [ensureShutdownReceiverRegistered],
+     * which is why this handler can be reached twice in one shutdown and why the
+     * guard above is not decorative. The line below names the action AND the
+     * delivery that reached us, so the next physical shutdown measures which of
+     * the two actually arrives instead of it being reasoned about a fifth time
+     * (AGENTS.md 3.6.1's closing note).
+     */
+    private fun rearmForNextBoot(context: Context, action: String) {
+        if (!rearmAttempted.compareAndSet(false, true)) {
+            Log.i(TAG, "[DFR][EARLY_ROOT] REARM already attempted in this boot;" +
+                " ignoring action=$action")
+            return
+        }
+        val appContext = context.applicationContext ?: context
+        val elapsed = monotonicNow()
+        Log.i(TAG, "[DFR][EARLY_ROOT] REARM_TRIGGER action=$action" +
+            " elapsed_ms=$elapsed")
+        /*
+         * THE RECORD PRECEDES THE STEP, and a record that cannot be written
+         * refuses it (AGENTS.md 3.6.1).
+         *
+         * This used to report its outcome through Log.i alone, and on
+         * 2026-12-23 that cost a whole diagnosis: the early path did not
+         * dispatch, the job was absent from the scheduler, the device was cold
+         * so the thermal restriction behind three earlier failures was ruled
+         * out - and nothing on disk could separate "arm() refused this attempt"
+         * from "this attempt never happened". Those two have opposite fixes.
+         * The log buffer of the boot in question had rotated hours earlier,
+         * which is the normal case and not bad luck.
+         *
+         * Refusing on a failed pre-write is the fail-closed direction and the
+         * one 3.11 already documents: the degradation is "no early run", never
+         * "an early run nobody authorised". Re-arming with no record would
+         * reproduce exactly the state that was undiagnosable.
+         */
+        val bootId = DfrRootCoordinator.readBootId()
+        val preFailure = EarlyRootStore.writeRearm(
+            bootId, action, delivery(), EarlyRootPolicy.ATTEMPT_PENDING, elapsed, "")
+        if (preFailure != null) {
+            Log.e(TAG, "[DFR][EARLY_ROOT] ATTEMPT_REFUSED_NO_RECORD $preFailure")
+            return
+        }
+        var outcome = EarlyRootPolicy.ATTEMPT_THREW
+        var detail: String
+        try {
+            val line = DfrEarlyRoot.rearmForNextBoot(appContext)
+            outcome =
+                if (EarlyRootPolicy.armOutcome(line) == EarlyRootPolicy.ARM_OUTCOME_ARMED) {
+                    EarlyRootPolicy.ATTEMPT_ARMED
+                } else {
+                    EarlyRootPolicy.ATTEMPT_REFUSED
+                }
+            detail = line
+            Log.i(TAG, "[DFR][EARLY_ROOT] REARM_RESULT $line")
+        } catch (t: Throwable) {
+            // Never silent, for the reason the Auto Root failure path gives: a
+            // device the owner believes re-arms itself and does not is worse
+            // than one that says it could not.
+            detail = "threw $t"
+            Log.e(TAG, "[DFR][EARLY_ROOT] REARM FAILED: $t", t)
+        }
+        /*
+         * The outcome write is NOT allowed to refuse anything - the re-arm has
+         * already happened by now, and refusing after the fact would only
+         * discard the one thing worth keeping. A failure here leaves the
+         * PENDING record, which reads as "the attempt began and its end was not
+         * recorded" rather than as a clean state.
+         */
+        val postFailure = EarlyRootStore.writeRearm(
+            bootId, action, delivery(), outcome, elapsed, detail)
+        if (postFailure != null) {
+            Log.e(TAG, "[DFR][EARLY_ROOT] REARM_OUTCOME_LOST $postFailure")
+        }
+    }
+
+    /**
+     * Which DELIVERY reached us, read from identity.
+     *
+     * The runtime registration holds one specific instance of this class, so
+     * `this === shutdownReceiver` distinguishes it from an instance the
+     * manifest filter created. Collapsing the two into one word would lose
+     * exactly the fact the next physical shutdown is meant to settle
+     * (AGENTS.md 3.7), and it is now in a durable record rather than in a log
+     * line nobody will still have.
+     */
+    private fun delivery(): String =
+        if (this === shutdownReceiver) "registered" else "manifest"
 
     /**
      * Hand LOCKED_BOOT_COMPLETED to the one early-root dispatch sequence, on a
@@ -573,6 +729,135 @@ class DfrBootReceiver : BroadcastReceiver() {
     companion object {
         const val TAG = "DFReroot"
         const val EXTRA_RECEIVER_UPTIME_MS = "dfr_receiver_uptime_ms"
+
+        /**
+         * `Intent.ACTION_REBOOT`, spelled out.
+         *
+         * The constant is `@SystemApi`-adjacent in some SDK surfaces and this
+         * module compiles against the public one, so naming the string keeps the
+         * filter and the comparison from drifting apart - which is the only way
+         * a manifest filter and an `onReceive` test ever disagree.
+         */
+        const val ACTION_REBOOT = "android.intent.action.REBOOT"
+
+        /**
+         * Has a re-arm already been attempted in this boot?
+         *
+         * Process-scoped, and this app's process is system_server: it is created
+         * with the boot and dies with it, which is exactly the scope "once per
+         * shutdown" needs. A durable flag would have to be cleared by something,
+         * and the thing that clears it would be a new way to get two re-arms.
+         */
+        private val rearmAttempted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /**
+         * Has the runtime shutdown receiver been registered in this boot?
+         *
+         * Process-scoped for the same reason [rearmAttempted] is, and reset on a
+         * failed registration so a later boot broadcast can try again. Both boot
+         * actions reach [ensureShutdownReceiverRegistered], so a device that
+         * gets only one of them is still covered.
+         */
+        private val shutdownRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /**
+         * The receiver registered at run time: an instance of THIS class.
+         *
+         * Not a second receiver with a copy of the handler. The shutdown branch
+         * at the top of [onReceive] is the one path a re-arm takes, whichever
+         * delivery reached it, and a separate class would be a second place the
+         * once-per-shutdown guard and the policy call have to be remembered
+         * (AGENTS.md 3.2). Its filter carries only the two shutdown actions, so
+         * this instance never sees a boot broadcast and never runs the boot
+         * path.
+         */
+        private val shutdownReceiver = DfrBootReceiver()
+
+        /**
+         * Register for the shutdown broadcast the way the platform delivers it.
+         *
+         * ## Why this exists at all
+         *
+         * The manifest filter for `ACTION_SHUTDOWN` does not fire: the `Intent`
+         * reference states that as of `Build.VERSION_CODES.P` the broadcast is
+         * "only sent to receivers registered through `Context.registerReceiver`",
+         * and this app targets API 36. Without this registration the standing
+         * enablement re-arms on a reboot at best - and on the owner's device the
+         * only unattended shutdown is the battery reaching its cutoff, which is
+         * a shutdown and not a reboot. The feature would then work exactly and
+         * only in the controlled reboots taken to test it.
+         *
+         * ## Why it costs nothing, and is not the permanent component
+         *
+         * An earlier note here, and the first answer to the review that raised
+         * this, said a runtime registration needs "a process alive at shutdown"
+         * and therefore a long-lived component. That was wrong, and wrong from a
+         * premise nobody read: the manifest declares `android:process="system"`,
+         * so this app's code runs inside `system_server`. The process is alive
+         * for the whole boot by the platform's own construction. What is added
+         * is one `BroadcastReceiver` object and one `IntentFilter` - no service,
+         * no thread, no wakelock, no polling.
+         *
+         * ## What it still does not cover
+         *
+         * A power loss that does not run an orderly shutdown - a kernel panic, a
+         * hardware cutoff a deep discharge did not get ahead of - broadcasts
+         * nothing, so nothing re-arms and the next boot is unarmed. That
+         * residual is irreducible from userspace, and it degrades the way
+         * [DfrEarlyRoot.rearmForNextBoot] documents: to "no early run", never to
+         * "an early run nobody authorised".
+         */
+        fun ensureShutdownReceiverRegistered(context: Context) {
+            if (!shutdownRegistered.compareAndSet(false, true)) return
+            val app = try {
+                context.applicationContext ?: context
+            } catch (t: Throwable) {
+                // A receiver's own context may not register a long-lived
+                // receiver; the application context is the one that may. If even
+                // that read throws, try the context we were handed rather than
+                // skip the registration silently.
+                Log.e(TAG, "[DFR][EARLY_ROOT] application context unavailable: $t")
+                context
+            }
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SHUTDOWN)
+                addAction(ACTION_REBOOT)
+            }
+            /*
+             * Both actions are protected broadcasts only the system may send, so
+             * RECEIVER_NOT_EXPORTED is the correct flag and the platform still
+             * delivers them. The fallback is NOT a weakening: a platform that
+             * refuses the flagged form would otherwise leave this unregistered,
+             * which is the failure this whole change exists to remove. Which
+             * form took is logged, because "registered unexported" and
+             * "registered without the flag" are different facts (3.7).
+             */
+            try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    app.registerReceiver(shutdownReceiver, filter,
+                        Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    app.registerReceiver(shutdownReceiver, filter)
+                }
+                Log.i(TAG, "[DFR][EARLY_ROOT] SHUTDOWN_RECEIVER_REGISTERED" +
+                    " exported=0 sdk=${Build.VERSION.SDK_INT}")
+                return
+            } catch (t: Throwable) {
+                Log.e(TAG, "[DFR][EARLY_ROOT] SHUTDOWN_RECEIVER_REGISTER_FAILED" +
+                    " (unexported form): $t", t)
+            }
+            try {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                app.registerReceiver(shutdownReceiver, filter)
+                Log.i(TAG, "[DFR][EARLY_ROOT] SHUTDOWN_RECEIVER_REGISTERED" +
+                    " exported=UNSPECIFIED sdk=${Build.VERSION.SDK_INT}")
+            } catch (t: Throwable) {
+                // Reset, so the other boot broadcast of this boot can retry.
+                shutdownRegistered.set(false)
+                Log.e(TAG, "[DFR][EARLY_ROOT] SHUTDOWN_RECEIVER_UNREGISTERED" +
+                    " - the standing enablement will not re-arm in this boot: $t", t)
+            }
+        }
 
         /*
          * Single daemon thread: the marker is a read-modify-write, and two

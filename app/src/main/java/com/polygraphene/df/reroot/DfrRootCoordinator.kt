@@ -84,9 +84,31 @@ object DfrRootCoordinator {
      * tail carries the trigger loop, which is the question. A gap that is
      * stated is evidence; a gap that is silent is the 3.7 failure this whole
      * file is built against.
+     *
+     * ## Widened on 2026-12-22, because the gap landed on the answer
+     *
+     * Boot `42e3bebb` reported 147 marks and the 24/56 window dropped 67 of
+     * them. The dropped span was `[DFR][USERSPACE]_VENDOR_PROV` at 14 ms to
+     * `EXACT_VENDO` at 4 241 ms - **4 227 ms, 69% of a 5 670 ms native chain**,
+     * and the single largest cost in the whole early path. The stated gap did
+     * its job: it said out loud that it was hiding something, and what it was
+     * hiding turned out to be the measurement the owner needed.
+     *
+     * 160/96 holds 256 marks, against 147 observed and a theoretical 153 from
+     * `gate_target`'s 51 REPORT sites over three stages, so a successful run no
+     * longer drops anything. The accumulator was never the limit - it is an
+     * uncapped queue and already held all 147 - so this changes only what is
+     * EMITTED, and the emit happens after the post-root wait, off the critical
+     * path. Worst case is roughly 7.7 KB on one trace line, in a file that is
+     * appended once per step.
+     *
+     * The two ends stay rather than becoming one cap, for the reason above:
+     * PR #69's defect was a leading cap spent inside the third gate, and a
+     * single cap large enough today is a single cap small enough after the next
+     * REPORT site is added.
      */
-    const val NATIVE_PROFILE_HEAD_MARKS = 24
-    const val NATIVE_PROFILE_TAIL_MARKS = 56
+    const val NATIVE_PROFILE_HEAD_MARKS = 160
+    const val NATIVE_PROFILE_TAIL_MARKS = 96
 
     /**
      * How long the profile may wait for the reporter to go quiet, and how long
@@ -104,6 +126,20 @@ object DfrRootCoordinator {
      * SETTLE_TIMEOUT when the deadline won, because "quiet" and "gave up
      * waiting for quiet" are different facts.
      */
+    /**
+     * How often the post-root record is sampled, and for how long quickly.
+     *
+     * See the comment at the sleep itself: the 500 ms interval was adding up to
+     * a second of pure sampling latency to every early run, and the three boots
+     * that measured it landed on exact multiples of it.
+     */
+    /** Distinct pending reasons kept in the wait profile before it is summarised. */
+    const val POST_ROOT_PROFILE_MAX = 8
+
+    const val POST_ROOT_FAST_POLL_MS = 25L
+    const val POST_ROOT_SLOW_POLL_MS = 500L
+    const val POST_ROOT_FAST_WINDOW_MS = 2_000L
+
     const val NATIVE_PROFILE_QUIET_MS = 30L
     const val NATIVE_PROFILE_SETTLE_MAX_MS = 250L
 
@@ -202,6 +238,23 @@ object DfrRootCoordinator {
         val liveSelinux: Int,
         val bootId: String,
         val reason: String,
+        /**
+         * How long the post-root wait took, and WHAT it was waiting for.
+         *
+         * Three boots measured 398 ms, 986 ms and 1 235 ms between
+         * NATIVE_RETURNED and POST_ROOT_COMPLETE, and at a 25 ms sampling
+         * interval those are real latency rather than this loop's quantisation.
+         * In the last of them it was the largest single item in the whole chain
+         * - larger than the 1 648 helper execs - and nothing could say what it
+         * was waiting for, because the reason went to `host.log` alone and the
+         * logcat of a boot collected two minutes later has rotated it out.
+         *
+         * Same defect as the WRITECOST numbers lost to truncation and the
+         * fallback that could not say why: a measurement that names only a
+         * duration sends the next change nowhere.
+         */
+        val postRootWaitMs: Long,
+        val postRootWaitProfile: String,
     )
 
     /**
@@ -373,6 +426,7 @@ object DfrRootCoordinator {
     private fun refused(reason: String, bootId: String = "") = Result(
         success = false, nativeResult = -1, postRootComplete = false,
         nativeStarted = false, liveSelinux = -1, bootId = bootId, reason = reason,
+        postRootWaitMs = -1L, postRootWaitProfile = "NOT_WAITED",
     )
 
     /**
@@ -483,6 +537,8 @@ object DfrRootCoordinator {
 
         var runResult = -1
         var postRootComplete = false
+        var postRootWaitMs = -1L
+        var postRootWaitProfile = "NOT_WAITED"
         var nativeStarted = false
         var reason = "run did not reach a verdict"
         /*
@@ -683,9 +739,12 @@ object DfrRootCoordinator {
                         host.log("[DFR][POST_ROOT] WAIT_POST_ROOT: native bootstrap complete;" +
                             " final success is still pending\n")
                         host.phase(Phase.WAIT_POST_ROOT)
-                        postRootComplete = awaitPostRootComplete(
+                        val wait = awaitPostRootComplete(
                             POST_ROOT_TIMEOUT_MS, bootId, host
                         )
+                        postRootComplete = wait.complete
+                        postRootWaitMs = wait.waitedMs
+                        postRootWaitProfile = wait.profile
                         reason = if (postRootComplete) {
                             "POST_ROOT_COMPLETE verified in boot $bootId"
                         } else {
@@ -799,6 +858,8 @@ object DfrRootCoordinator {
                     "final live SELinux state is $liveSelinux, not 1"
                 else -> reason
             },
+            postRootWaitMs = postRootWaitMs,
+            postRootWaitProfile = postRootWaitProfile,
         )
     }
 
@@ -848,9 +909,32 @@ object DfrRootCoordinator {
         }
     }
 
-    private fun awaitPostRootComplete(timeoutMs: Long, bootId: String, host: Host): Boolean {
-        val deadline = SystemClock.uptimeMillis() + timeoutMs
+    /**
+     * The verdict and the shape of the wait that produced it.
+     *
+     * [profile] is `reason@elapsed_ms` per distinct reason, in order, so a
+     * reader can see whether 1 235 ms went to one slow step or to a sequence.
+     * Capped, because a reason that flaps would otherwise grow this without
+     * bound into a record that must stay readable.
+     */
+    private class PostRootWait(
+        val complete: Boolean,
+        val waitedMs: Long,
+        val profile: String,
+    )
+
+    private fun awaitPostRootComplete(timeoutMs: Long, bootId: String, host: Host): PostRootWait {
+        val started = SystemClock.uptimeMillis()
+        val deadline = started + timeoutMs
         var lastReason = ""
+        val seen = StringBuilder()
+        var transitions = 0
+        fun elapsed() = SystemClock.uptimeMillis() - started
+        fun profile(): String = when {
+            seen.isEmpty() -> "IMMEDIATE"
+            transitions > POST_ROOT_PROFILE_MAX -> "$seen;+${transitions - POST_ROOT_PROFILE_MAX}_more"
+            else -> seen.toString()
+        }
         while (SystemClock.uptimeMillis() < deadline) {
             val record = readPostRootRecord()
             val liveSelinux = readLiveSelinux()
@@ -865,22 +949,55 @@ object DfrRootCoordinator {
                     " uapi_version=${PostRootStatus.EXPECTED_UAPI_VERSION}" +
                     " runtime_mode=late-load selinux=1\n")
                 host.log("[DFR][POST_ROOT] ROOT_RESULT=SUCCESS\n")
-                return true
+                return PostRootWait(true, elapsed(), profile())
             }
             if (verdict.reason != lastReason) {
                 lastReason = verdict.reason
                 host.log("[DFR][POST_ROOT] pending: $lastReason\n")
+                transitions++
+                if (transitions <= POST_ROOT_PROFILE_MAX) {
+                    if (seen.isNotEmpty()) seen.append(';')
+                    /* The separators this record uses, stripped: a reason is
+                     * free text from PostRootStatus and must not be able to
+                     * forge a field boundary in the trace. */
+                    seen.append(lastReason.replace(Regex("[\\s;=\\t]+"), "_"))
+                        .append('@').append(elapsed())
+                }
             }
             try {
-                Thread.sleep(500)
+                /*
+                 * The wait is a SAMPLING INTERVAL, not work, and it was costing
+                 * a second of the early window for nothing.
+                 *
+                 * Three boots measured NATIVE_RETURNED -> POST_ROOT_COMPLETE at
+                 * 33 ms, 535 ms and 1 036 ms. Those are not three different
+                 * amounts of work: they are zero, one and two sleeps of 500 ms,
+                 * the quantisation of this loop. The record was ready somewhere
+                 * inside the last interval each time and nobody looked.
+                 *
+                 * So the first two seconds are sampled at 25 ms, which is where
+                 * the record appears on every boot observed, and the remainder
+                 * falls back to 500 ms because a wait that is still pending
+                 * after two seconds is waiting on something slow and polling it
+                 * hard buys nothing. 80 extra reads of a small file and one
+                 * sysfs byte, against up to a second of the only window this
+                 * project is trying to fit inside.
+                 */
+                Thread.sleep(
+                    if (SystemClock.uptimeMillis() - started < POST_ROOT_FAST_WINDOW_MS) {
+                        POST_ROOT_FAST_POLL_MS
+                    } else {
+                        POST_ROOT_SLOW_POLL_MS
+                    }
+                )
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 host.log("[DFR][POST_ROOT] FAIL wait interrupted: $lastReason\n")
-                return false
+                return PostRootWait(false, elapsed(), profile())
             }
         }
         host.log("[DFR][POST_ROOT] FAIL timeout after ${timeoutMs / 1000}s: $lastReason\n")
         host.log("[DFR][POST_ROOT] ROOT_RESULT=FAIL; hard reboot is the recovery boundary\n")
-        return false
+        return PostRootWait(false, elapsed(), profile())
     }
 }

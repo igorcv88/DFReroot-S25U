@@ -49,7 +49,11 @@
     <string name="early_root_arm_unknown_title">NOT ARMED — outcome unrecognised</string>
     <string name="early_root_arm_unknown_body">This build returned an arming line it cannot account for, so it is reporting NOT ARMED rather than guessing. Nothing was scheduled that this app can confirm. The full line is in the log below.</string>
     <string name="early_root_arm_close">Close</string>
-    <string name="arm_early_root">Arm Early Integrated Root (one boot)</string>
+    <string name="arm_early_root">Arm Early Integrated Root</string>
+    <string name="disarm_early_root">Disarm / stop re-arming</string>
+    <string name="early_root_confirm_persistent">Keep it armed: re-arm automatically for every boot</string>
+    <string name="early_root_confirm_persistent_note">Without this, the arming authorises this one boot. With it, the device arms itself again at each shutdown, with the same soft-reboot choice, until you press Disarm. It stops by itself if this app is updated, if the pinned daemon/module digest changes, if the firmware changes, or if an early run ever reaches the page-cache write and does not report back — each of those needs you to enable it again deliberately. Running out of battery is a normal shutdown and does re-arm. A power loss that skips the shutdown entirely (a kernel panic) leaves the next boot UNARMED rather than armed.</string>
+    <string name="early_root_disarm_title">Early Integrated Root disarmed</string>
     <string name="early_root_not_armed">EARLY_ROOT_NOT_ARMED. Arms ONE early root attempt for the next full boot: the chain runs inside the boot animation, before BOOT_COMPLETED. Needs a verified manual run on this build. A hard reboot is the recovery boundary.</string>
     <string name="notif_channel_name">Root verdict</string>
     <string name="notif_channel_desc">The outcome of a DirtyFrag run, including unattended ones at boot.</string>

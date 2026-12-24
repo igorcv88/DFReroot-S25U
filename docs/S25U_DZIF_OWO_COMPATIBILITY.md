@@ -136,6 +136,7 @@ Observed live: pid 4310, `Uid 1073`, `context=u:r:network_stack:s0`,
 | V — vendor provenance | **PASS** | eleven anchors pinned; digest reproduced offline; live dm table compared |
 | ksud / daemon | **PASS (host)** | pinned to the audited DFR managerless build; digest, size and asset bytes agree — see below |
 | Physical | **FAIL** | one run, 2026-11-12, refused at the closeout; see below |
+| Early Root + chained soft reboot | **FUNCTIONAL PASS (1 boot)** | 2026-12-19, boot `099b44dd`: one native attempt, post-root pre-unlock, Enforcing, framework restarted under the same `boot_id`, boot health converged, no `_KP`. **Not** a physical qualification — three boots and the following boot's record are owed |
 
 ## The physical run — 2026-11-12, FAIL
 
@@ -495,3 +496,1654 @@ records the preceding daemon and is not the currently distributed identity.
 This authorization does not confer physical PASS. After verified root, Apply
 Modules can dispatch without waiting for BootChecker; OEM state is still
 recorded before and after restart. The prior rollback incident remains open.
+
+## Early Integrated Root with chained soft reboot — 2026-12-19, FUNCTIONAL PASS
+
+The first physical early run of the authorized OWO pair, and the first chained
+pre-unlock soft reboot on this device. **One boot. This is a functional pass,
+not a physical qualification:** that needs three consecutive boots and the
+following boot's record, and neither exists yet.
+
+### Identity of the run
+
+| Field | Value |
+|---|---|
+| Build | `2.0.46-dzif-preview`, versionCode 20046 |
+| Fingerprint | `samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys` |
+| `boot_id` | `099b44dd-ba69-4407-99b4-92af00abd6d8` |
+| Kernel | `6.6.127-android15-8-p33f4ffe-abogkiS938BXXUCDZIF-4k`, aarch64 |
+| KernelSU | ksud 3.3.0, uapi 2, `ksu_version=32601`, `runtime_mode=late-load` |
+| Transport fix | `transport_fix=kdp-cred-1` |
+| ksud digest **authorized at arming** | `be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591` |
+| Trigger | persisted job, `job_id=1145459282`, namespace `dfr-early-root` |
+| Arming | `armed_soft_reboot=1`, `armed_thermal_status=0`, `armed_thermal_headroom=0.7533333` |
+| SELinux | Enforcing, read independently after the run |
+
+The APK's build commit is **not** established by this capture. Binding the
+physical result to a commit requires the CI run that produced the installed
+APK; until that is recorded, the result names the version pair and nothing more.
+
+### Timeline, from the durable trace
+
+| Step | `elapsed_ms` |
+|---|---|
+| `EARLY_ROOT_JOB_ENTERED` | 15 893 |
+| first `NETWORKSTACK_READY` observation | 15 931 |
+| readiness confirmed / `EARLY_ROOT_READINESS_PASS` | 16 048 / 16 051 |
+| `EARLY_ROOT_CLAIMED` / `EARLY_ROOT_DISPATCHED` | 16 094 / 16 097 |
+| `EARLY_ROOT_SERVICE_ENTERED` | 16 124 |
+| `EARLY_ROOT_PREFLIGHT_PASS` | 16 250 |
+| `EARLY_ROOT_COORDINATOR_ENTERED` | 16 255 |
+| `EARLY_ROOT_REMOTE_PREFLIGHT_PASS` | 16 450 |
+| `EARLY_ROOT_BEFORE_NATIVE` (transaction 5) | 16 453 |
+| first logical animation exit (Samsung marker) | 17 489 |
+| `EARLY_ROOT_LOCKED_BOOT_OBSERVED` | 18 994 |
+| `EARLY_ROOT_NATIVE_RETURNED` | 22 753 |
+| `EARLY_ROOT_POST_ROOT_COMPLETE`, `SELINUX_ENFORCING` | 23 289 |
+| `EARLY_ROOT_CHAIN_SOFT_REBOOT` | 23 291 |
+| boot-health pre-dispatch snapshot | 23 294 |
+| second logical animation exit | 39 981 |
+| `EARLY_ROOT_BOOT_COMPLETED_OBSERVED` | 60 078 |
+| boot-health observation window opened | 60 093 |
+| `BOOT_HEALTH_CONVERGED` observed | 75 136 |
+| window closed | 360 201 |
+| last physical collection | 860 060 |
+
+`EARLY_ROOT_NATIVE_PROFILE` recorded `native_ms=6299 reported=147 kept=147
+settle_ms=31`. Readiness waited 117 ms over one sweep with all four hop
+prerequisites resolved.
+
+### Early Root
+
+`phase=COMPLETE`, `attempts=1`, `native_started=1`. One native attempt; no
+repetition. Post-root was verified at 23.289 s with `user_unlocked=0`, so the
+run completed **before the first unlock**. `runtime_mode=late-load` describes
+how the KernelSU module is loaded and does not contradict that.
+
+### The chained soft reboot
+
+Dispatched 2 ms after the post-root result, with the handshake explicitly
+pending — the state that refused under the previous contract:
+
+```text
+pre_verdict=BOOT_HEALTH_PENDING
+pre_sys_boot_completed=1  pre_dev_bootcomplete=1  pre_dev_platform_bootcomplete=1
+pre_init_svc_zygote=running
+pre_init_svc_bootchecker=running  pre_init_svc_bootchecker_bootc=stopped
+```
+
+**The framework restart is evidenced independently of the exit code.**
+`system_server` moved from `pid=2576 starttime=752` to `pid=9117
+starttime=2689` while `boot_id` stayed `099b44dd`: userspace was rebuilt and the
+kernel was not. `exec_outcome=RETURNED` and `EXEC_RETURNED rc=0` alone would not
+have established that.
+
+Final record: `schema_version=3`, `phase=POST_EXEC`, `post_observations=3`,
+`post_settled=1`, `post_converged_seen=1`, `post_crash_recovery_seen=0`,
+`post_platform_bootcomplete_seen=1`, `post_dev_bootcomplete_seen=1`,
+`post_verdict=BOOT_HEALTH_CONVERGED`. The pre half was written by pid 2576 and
+the post half by pid 9117 — the two-writer property AGENTS.md 3.6.2 requires.
+
+This is the first record of what `dev.platform_bootcomplete` does during a boot
+whose teardown was dispatched **pre-unlock**. It converged. One sample.
+
+### Absence of incidents — bounded by the collection horizon
+
+- `extra_info` and `extrc_info` read successfully and **empty** — a successful
+  read of nothing, which is what this firmware writes when there is no panic
+  record;
+- `/proc/reset_summary` and `/proc/reset_history` were **ENOENT as uid 0**,
+  consistent with the unconfirmed mechanism in AGENTS.md 3.6.1; an absent node
+  is not proof of a clean boot;
+- the DropBox listing was obtained and holds **five `_RP` entries and no `_KP`**,
+  all predating the tested run;
+- `ro.boot.bootreason` and `sys.boot.reason` both read
+  `reboot,dfreroot-early-root`;
+- the rollback timeline was unchanged between collections and its entries
+  predate this run;
+- no early-root incident was recorded (`dfreroot-early-root-incident` absent).
+
+RescueParty's counter read **2**, with no corresponding new rollback or
+boot-health failure in the observation window. Kept as telemetry; it is not by
+itself evidence of a regression, and it is not evidence of its absence either.
+
+```text
+POST_SOFT_REBOOT_STABILITY=PASS_THIS_BOOT
+BOOT_HEALTH_SETTLED=PASS
+```
+
+Bounded by the collection horizon of 860 s. **The following boot's record is
+still owed** to exclude a late incident attributable to this run.
+
+### Module lifecycle after the restart
+
+An independent functional capture confirmed `uid=0(root)`,
+`context=u:r:ksu:s0`, Enforcing, `ksud 3.3.0 (uapi: 2)`, and `kernelsu` loaded.
+Zygisk Next 1.5.2 (864, `a4a72ce-release`) reported zygote injected with
+KernelSU recognised; LSPosed v2.2.3 (7982) was present with `lspd`,
+`zn-companion64`, `zn-nsdaemon-zygote` and `zn-zygisk-companion64` running.
+
+Not established: the owner's individual LSPosed hooks were not tested. The
+absence of overlay entries in `/proc/1/mountinfo` is **not** evidence of
+failure — the installed modules are injection-type and need no visible mount in
+that namespace.
+
+### Auto Root did not run a second chain
+
+```text
+[DFR][AUTOROOT] REFUSED Early Integrated Root already reached phase COMPLETE
+in this boot; a hard reboot is the recovery boundary
+```
+
+This is the §3.11 cross-journal rule working: Auto Root read the early path's
+journal and declined. The conventional journal still names an earlier boot.
+`REFUSED` here is the correct outcome and not a functional failure. The wording
+is unchanged deliberately — it already names the specific reason rather than
+collapsing it into a generic refusal, and renaming a working protection to read
+more pleasantly is not a change this record justifies.
+
+### The resident daemon is not the daemon that was authorized
+
+| Reading | SHA-256 |
+|---|---|
+| authorized at arming (pinned asset) | `be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591` |
+| found later at `/data/adb/ksud` | `95b2cc363f420b075c1b1301cb959d29d2cd5845372eb3e89b849d020981d8a5` |
+
+Both report operational compatibility with KernelSU 3.3.0/uapi 2 in the
+observed context, and they are **not the same bytes**. The behaviour is
+consistent with the KernelSU Manager replacing the resident daemon, which this
+project has recorded before; the capture does **not** establish who replaced it
+or when. Three identities must be kept apart in any later record — the daemon
+**distributed**, the daemon **selected for an operation**, and the daemon
+**resident afterwards** — and a later replacement of the daemon is not a change
+to the module already loaded. The digest comparison is not relaxed to
+accommodate this.
+
+---
+
+## 2026-12-22 — boot `42e3bebb`, standing enablement, discharge-triggered
+
+The second physical Early Root run with the chained soft reboot, and the first
+on a build with the standing enablement. **Not a repetition of 2026-12-19**: the
+version pair differs (`2.0.46-dzif-ci.89`, code 20046), so this does not advance
+the same-configuration reproducibility criterion. It does establish the standing
+enablement physically.
+
+### The re-arm happened at shutdown, in the previous boot
+
+| Field | Value |
+|---|---|
+| `armed_boot_id` | `b3cfca2c-7aa3-401b-9dd1-3147155bfd15` |
+| `run_boot_id` | `42e3bebb-71dd-4eb5-9915-cb21ab09a71e` |
+| `armed_elapsed_ms` | 124 559 385 (34.6 h of uptime) |
+| `armed_soft_reboot` | 1 |
+| `minimum_latency_ms` | 10 000 |
+
+Armed at the end of a 34.6-hour boot and consumed in the next one, with the
+device powered off by reaching the battery cutoff. That is the runtime
+`ACTION_SHUTDOWN` registration doing what it was added for, and the discharge
+path specifically — the case the review finding was declined over before the
+premise was corrected. `phase=COMPLETE`, `attempts=1`, `native_started=1`,
+`POST_ROOT_COMPLETE`, `ksu_version=32601`, `uapi_version=2`,
+`runtime_mode=late-load`, `selinux=1`, `transport_fix=kdp-cred-1`.
+
+### Timing, against 2026-12-19
+
+Every milestone is earlier. There is no regression in this build.
+
+| Marker | 2026-12-19 | 2026-12-22 | Δ |
+|---|---|---|---|
+| `boot_progress_ams_ready` | 14 336 | 12 675 | −1 661 |
+| `wm_boot_animation_done` | 17 489 | 16 046 | −1 443 |
+| `EARLY_ROOT_JOB_ENTERED` | 15 893 | 14 941 | −952 |
+| `EARLY_ROOT_BEFORE_NATIVE` | 16 453 | 15 386 | −1 067 |
+| `native_ms` | 6 299 | 5 670 | −629 |
+| `EARLY_ROOT_POST_ROOT_COMPLETE` | 23 289 | 21 091 | −2 198 |
+| `EARLY_ROOT_CHAIN_SOFT_REBOOT` | 23 291 | 21 094 | −2 197 |
+
+Readiness: `first_at_ms=14982 ready_at_ms=15061 waited_ms=79 sweeps=1`, all four
+hop prerequisites PASS. The job entered 41 ms **before** `NETWORKSTACK_READY`
+first flipped, so the trigger is not what the start is waiting on — readiness is.
+
+### Where the native chain's time goes
+
+`native_ms=5670`, which is 92% of the 6 150 ms from job entry to verified root
+(app-side orchestration is 479 ms in total). From the kept marks:
+
+| Span | ms |
+|---|---|
+| gates A/B identity | 0 → 14 |
+| `[DFR][USERSPACE]_VENDOR_PROV` → `EXACT_VENDO` | **14 → 4 241 (4 227)** |
+| exact vendor / libc / libc++ checks, gates PASS | 4 241 → 4 523 |
+| patches #3–#6 (844 + 4 + 348 + 4 bytes) | 4 523 → 4 647 |
+| `* trying to trigger (0)..` | 4 647 → 5 148 (501) |
+| `[DFR][MARKER]` + `[DFR][BOOTSTRAP] PASS` | 5 148 → 5 670 (522) |
+
+**The 4 227 ms span is 69% of the native chain and its interior is unknown**: the
+24/56 emit window dropped the 67 marks inside it. By mark position it is the
+`patch_ko()` route that writes the vendor ELF through the `crash_dump64` helper
+(§3.3), but that is inference from position, not measurement. The window was
+widened to 160/96 on 2026-12-22 so the next boot reports the interior; nothing
+about the chain itself was changed.
+
+### Second framework
+
+The restart pays a full package re-scan: `Finished scanning system apps
+(1289 ms)`, `non-system apps (819 ms)`, `StartPackageManagerService 3070 ms`,
+`startOtherServices 3383 ms`, and the second `wm_boot_animation_done` at roughly
+38 s. `SETTLE POST_EXEC=PASS`.
+
+### Open, and deliberately not resolved here
+
+- `sys.rescue_boot_count=2` and `crashrecovery.rescue_boot_count=2`, with
+  `persist.sys.rescue_level=0`, so nothing escalated. **No baseline exists**: the
+  2026-12-19 capture did not record these counters, so this is not established
+  as new. Read them in the next boots.
+- The instant the lock screen becomes visible is **unmeasured**. See
+  `docs/EARLY_ROOT.md` §8 for the owner's visual reading and why the capture
+  cannot time it.
+
+---
+
+## 2026-12-22 — the thermal arming gate, measured over four armings
+
+Recorded because `EarlyRootPolicy.ARMING_HEADROOM_MAX` carried, in its own
+comment, the instruction to derive its value from exactly this pairing rather
+than argue about it. The pairing exists now, and it moved the value.
+
+| boot | armed status | armed headroom | what the job did |
+|---|---|---|---|
+| `1d9d35be` | 1 | 0.8367 | fired at 822 746 ms — `EARLY_ROOT_PAST_EARLY_WINDOW` |
+| `51d8fff2` | 1 | 0.8367 | never fired; held by the scheduler |
+| `ddf044b1` | 0 | 0.563 | fired at 15 558 ms; chain `COMPLETE` |
+
+Two samples settle it because the failing dumps name the mechanism outright.
+`dumpsys jobscheduler` for job 1145459282 in `51d8fff2`:
+
+```text
+Priority: 300 [DEFAULT]          Standby bucket: EXEMPTED
+Required constraints:  TIMING_DELAY DEADLINE FLEXIBILITY
+Unsatisfied constraints:
+Run time: earliest=-3m57s788ms, latest=-3m51s093ms
+Restricted due to: thermal.
+Ready: false (job=true user=true !restricted=false ...)
+```
+
+Nothing about the job was unsatisfied and its deadline was four minutes past.
+`Ready: false` rested on one term, and `Thermal status: 2` headed the dump.
+
+This firmware publishes its own mapping — `Temperature headroom thresholds:
+[NaN, 0.8333333, 0.9, 1.0, ...]`, so LIGHT at 0.8333 and MODERATE at 0.9 — and
+SKIN throttles at `[38.0, 40.0, 42.0, ...]`. An arming at 0.8367 is three
+thousandths inside LIGHT and was well within the old 0.85 limit; the reboot
+pushed it past MODERATE. **0.85 admitted precisely the band that fails.**
+
+The gate now refuses at `THERMAL_STATUS_LIGHT` (1) and at headroom 0.8333333,
+the firmware's own boundary rather than a number chosen between the two. It is a
+tightening: both failing armings would have been refused before the reboot, the
+successful one passes with margin, and nothing new is authorised (AGENTS.md §2).
+The cost — a device sitting at LIGHT in ordinary use cannot arm until it cools —
+is the owner's decision, taken in the open on 2026-12-22.
+
+**And the cold boot was also faster**, which is a second reading from the same
+cause: `native_ms` fell from 5 670 (`42e3bebb`, armed at status 1) to 3 846
+(`ddf044b1`, armed at status 0), −1 824 ms, and post-root from 21 091 to 19 717.
+Thermal state is therefore a confound in every duration this project has
+recorded. Capture `armed_thermal_status` and `armed_thermal_headroom` beside any
+timing that gets compared.
+
+### Where the native chain's time goes, with nothing dropped
+
+The emit window widened to 160/96 earlier the same day returned
+`kept=147 reported=147` and resolved the span that 24/56 had hidden. **The
+earlier positional guess — "the vendor ELF through the `crash_dump64` helper" —
+named the right artefact for the wrong reason: the nine `VENDOR_PROV` marks all
+land at 24 ms and cost nothing.** The span is the write itself.
+
+| span | ms | bytes |
+|---|---|---|
+| gates A/B | 0 → 25 | — |
+| `patch #1` (crash_dump64, `use_helper=0`) | 25 → 253 (228) | 832 |
+| **`patching #2` (vendor file, `use_helper=1`)** | **253 → 2 665 (2 412)** | **6 592** |
+| re-gates + `patch #3`/`#4` | 2 665 → 2 774 (109) | 844 + 4 |
+| re-gates + `patch #5`/`#6` | 2 774 → 2 825 (51) | 348 + 4 |
+| `usleep(500000)` before the trigger | 2 825 → 3 326 (501) | — |
+| `usleep(500000)` + mark probes | 3 326 → 3 846 (520) | — |
+
+`patch_file` works in **four-byte units**: one `add_xfrm_sa` and one
+`do_one_write` per word. Patch #2 is 1 648 of each. The SA loop costs 86 ms
+(0.05 ms each); the write loop costs 2 326 ms — **1.41 ms per four bytes**, and
+1.10 ms for patch #1, which does the same work without the helper. Across the
+chain, 8 624 bytes is 2 156 writes at ~1.3 ms = the 2 800 ms measured.
+
+`do_one_write` contains no sleep. Per four bytes it builds and destroys two
+sockets, a bind, two `setsockopt`, a `connect` and a pipe — all invariant across
+iterations — and with `use_helper` it additionally runs
+`clone(CLONE_VFORK|CLONE_VM)` + `execl(crash_dump64)` + `waitpid`, so patch #2
+spawns 1 648 processes to write one file. A further 1 001 ms is two
+unconditional `usleep(500000)` calls in a trigger loop that has eight iterations
+and succeeded on the first.
+
+`[DFR][WRITECOST]` was added to split that 1.41 ms into setup, helper and
+transfer. It is diagnostic only and decides nothing; see `docs/EARLY_ROOT.md`
+for what each outcome would mean for the early window.
+
+## 2026-12-22 — where the native chain's time actually goes, and what was cut
+
+Boot `1574619d`, `ci.94`, armed at thermal status 0 / headroom 0.7433, one
+native attempt, `phase=COMPLETE`, SELinux Enforcing, soft reboot chained, no
+incident. The run that finally carried the write-cost split.
+
+`native_ms=5290`, decomposed from the six per-patch `WC` reports (2 156 writes):
+
+| part | ms | share of native |
+|---|---|---|
+| setup: two sockets, bind, setsockopt x2, connect, pipe, teardown | 1 541 | 29.1% |
+| helper: `clone` + `execl(crash_dump64)` + `waitpid`, 1 648 times | 1 579 | 29.8% |
+| the primitive itself: `vmsplice`/`splice` | 916 | 17.3% |
+| two `usleep(500000)` in the trigger loop | 1 000 | 18.9% |
+| gates and the rest | ~254 | 4.8% |
+
+The vendor patch alone (`n=1648`, `h=1`): total 3 527 ms, setup 1 221, helper
+1 579, primitive 727, mean 2.14 ms per four bytes. **Only 17.3% of the native
+chain is the exploit.** The rest is per-iteration fixed cost and two guesses
+about how long to wait.
+
+Three reductions follow from that measurement, and each is a measurement rather
+than a hope:
+
+- the setup is invariant in offset and SPI, so it is opened once per patch
+  instead of 2 156 times (`struct WriteChannel`). Worth ~1 541 ms. Safe only
+  because a non-zero write aborts the patch, which is what keeps a partially
+  drained pipe from reaching a second write - see the invariant on that struct;
+- the post-root wait's three observations - 33 ms, 535 ms, 1 036 ms - are zero,
+  one and two sleeps of 500 ms. They are the sampling interval of
+  `awaitPostRootComplete`, not three amounts of work. The first two seconds are
+  now sampled at 25 ms. Worth up to ~1 000 ms;
+- the trigger loop's first iteration settles for 30 ms instead of 500 ms twice
+  over, with every later iteration keeping the original timing as the fallback.
+  Three of four observed boots triggered on iteration 0. Worth ~940 ms.
+
+Together ~3 480 ms of a measured 5 290. **This does not reach the goal**: the
+keyguard draws roughly 103 ms before the animation ends, which left 1 444 ms
+from dispatch in this boot against a 6 859 ms chain. The projection after these
+three is ~2.8 s - the lock screen would still appear, for about a second rather
+than three.
+
+What remains, named rather than guessed: the helper's 1 579 ms, which needs the
+injected `splicehelper` shellcode to accept more than one offset per exec and is
+deliberately not in this change; and the primitive's 916 ms, which is not ours.
+
+### `service.bootanim.exit` — permission established, route not
+
+`strings` over this firmware's own `/system/bin/bootanimation` names
+`service.bootanim.exit`, `debug.sf.nobootanimation` and `persist.sys.sf.hs_mode`
+and nothing else of the kind; `surfaceflinger` carries the same name beside
+`service.bootanim.progress` and `!mBootCompleted`. That identifies the gate from
+the binaries' bytes.
+
+The device's `property_contexts` cannot establish permission - they give the
+type, and give two for this one name (`bootanim_system_prop` from the platform,
+`exported_system_prop` from system_ext) while the allow rule is in the compiled
+policy. `setprop` from a root shell answers for `u:r:su:s0`, a different domain.
+
+So it was asked from the domain the chain acts from. A probe that re-read the
+property and wrote the same bytes back, from this app's own process
+(`android:process="system"`), returned **`rc=0`**: `u:r:system_server:s0` MAY
+set `service.bootanim.exit`. `property_service` rejects a denied set, so the
+return code is positive evidence; the absence of an `avc` denial would not be,
+since the policy may `dontaudit`.
+
+**And the route is still closed, for a reason the probe could not see.** The
+animation was running when the chain dispatched in every boot measured, so
+`service.bootanim.exit` was still `0` at that moment - the value a hold would
+write. The lever is not writing `0`; it is preventing the transition to `1`,
+which one property write cannot do. Permission here was necessary and is not
+sufficient.
+
+Two things remain unread and are recorded as unread: which component sets the
+property to `1` on this firmware (`bootFinished` is a C++ symbol, so `strings`
+does not answer, and the AOSP call shape is recollection, not evidence), and why
+`boot.sfbootcomplete` reads `0` long after boot with `ctl_bootanim_prop` as its
+context.
+
+The probe was removed once this was recorded: its question is answered, and a
+button that writes a boot property serves nothing further. Holding boot
+completion still feeds the watchdog that rebooted this device twice with
+`bootchecker_timeout` and no established cause (AGENTS.md 3.6.2), so using the
+gate remains an operation needing an operation's evidence.
+
+## 2026-12-23 — boot `d401cfd1`: the reductions measured, and two corrections
+
+`ci.95`, armed at thermal status 0 / headroom 0.6767, one native attempt,
+`phase=COMPLETE`, SELinux Enforcing, soft reboot chained, no incident.
+
+| | `ci.94` (1574619d) | `ci.95` (d401cfd1) |
+|---|---|---|
+| patching total | 4 035 ms | **856 ms** |
+| — setup | 1 541 ms | **3.0 ms** |
+| — helper | 1 579 ms | **827 ms** |
+| — primitive | 916 ms | **26 ms** |
+| `native_ms` | 5 290 | **2 140** |
+| post-root wait | 1 036 ms | **398 ms** |
+| dispatch → soft reboot | 6 859 ms | **2 885 ms** |
+
+### Correction 1: the attribution was wrong, in the conservative direction
+
+The hoist was projected to save ~1 541 ms - the setup's own measured share. It
+saved 3 179 ms of patching. Setup fell to 3.0 ms as designed, but the
+"primitive, which is not ours" fell from 916 ms to 26 ms and the helper from
+1 579 ms to 827 ms, and neither was touched.
+
+So cost measured inside `r_us` and `h_us` was CAUSED by the per-write socket
+churn rather than intrinsic to them. A plausible mechanism is that a freshly
+connected socket forces a route and xfrm-state lookup on every send while a
+persistent one keeps the `dst` cached - **recorded as a hypothesis, not a
+finding.** The measured fact is the drop.
+
+The helper's remainder is intrinsic: 827 ms over 1 648 invocations is 502 µs per
+`clone`+`execl`+`waitpid`, which is the ordinary price of a fork and exec. An
+exec cannot be hoisted, only done fewer times, which is why batching it needs
+the injected `splicehelper` shellcode to accept more than one offset.
+
+### Correction 2: the visible deadline, for the third time
+
+`mKeyguardDelegate.onDrawn` at 15 019 ms, `sf_stop_bootanim` at 16 075 ms -
+1 063 ms apart, against the 103 ms measured in `ddf044b1` and written into
+`docs/EARLY_ROOT.md` as the deadline. The keyguard draws BEHIND the boot
+animation, so `onDrawn` is readiness, not visibility. The visible deadline is
+the animation's end, which was the original anchor. Retracted in that file.
+
+**Visible exposure in this boot: 17 390 − 16 075 = 1 315 ms**, from a measured
+~5.4 s before these changes.
+
+### What the budget actually is
+
+Dispatch and the animation's end track each other, so the quantity that matters
+is the gap between them, not two independent distributions:
+
+| boot | dispatch | animation end | budget |
+|---|---|---|---|
+| `ddf044b1` | 15 558 | 16 502 | 944 |
+| `42e3bebb` | 14 941 | 16 046 | 1 105 |
+| `1574619d` | 15 688 | 17 235 | 1 547 |
+| `d401cfd1` | 14 505 | 16 075 | 1 570 |
+| `f8c1bb89` | 14 066 | 15 863 | 1 797 |
+
+944 to 1 797 ms. Against that, the chain's structural cost is 968 ms - 338 ms
+from dispatch to the native call, ~224 ms of gates, 406 ms waiting for the
+post-root record - and that is required evidence, not overhead.
+
+JobScheduler's own latency is NOT a candidate and was settled earlier: boot
+`cea5208c` put `boot_progress_ams_ready` at 13 312 ms with AMS starting no app
+process before it, and `OVERRIDE_DEADLINE_MS` already makes the job
+deadline-expired the instant the JobStore reads it, which is the earliest the
+platform can run it. `setExpedited` is not an alternative because it cannot be
+combined with `setPersisted`.
+
+So one question decides whether the goal is reachable, and the trigger backoff
+exists to answer it rather than to be a reduction:
+
+| | native | chain | fits the budget? |
+|---|---|---|---|
+| today | 2 140 | 2 884 | no, by 1 315 ms |
+| backoff, second-trigger case | 1 140 | 1 884 | no |
+| that case + helper batched | 363 | **1 107** | yes, in 4 of the 5 boots |
+| backoff, needed-time case + helper batched | 1 223 | 1 967 | no, in none |
+
+The backoff reports the iteration that succeeded and the cumulative settle it
+took (`TRIG ok i=`, `TRIG ok t_ms=`). Succeeding at i=1 after 180 ms says the
+second TRIGGER mattered; succeeding only past ~500 ms cumulative says the WAIT
+did. The first makes the shellcode work worth its risk; the second means it
+cannot close the gap and ~1.3 s of exposure is where this stops.
+
+## 2026-12-23 — the descriptor handoff is REFUSED on this firmware
+
+Boot `9fad602e`, `ci.99`, armed at thermal status 0 / headroom 0.6267, one
+native attempt, `phase=COMPLETE`, SELinux Enforcing, soft reboot chained.
+
+### The trigger question is answered: it was the second TRIGGER, not the wait
+
+```
+TRIG ok i=1
+TRIG ok t_ms=180
+```
+
+It succeeded at iteration 1 with 180 ms of cumulative settle. A requirement of
+~500 ms of elapsed time makes that impossible, so what the second iteration
+supplied was the second `createOrphanProcess()`, not more waiting. The same
+case cost 1 060 ms before the backoff.
+
+### And the fast path was refused, with the reading that says where
+
+```
+HF rm=0      recvmsg returned 0 - EOF, nothing sent
+HF st=256    0x100, so WEXITSTATUS == 1
+HF cl=0      no control message
+HF fd=0      fell back to the per-write exec
+```
+
+The helper exited 1. `splicehelper.c` has exactly two such exits: a failed
+`openat` and `sendmsg != 1`.
+
+- `openat` is **excluded**: the 1 648 fallback execs in this same boot each
+  performed the identical `openat` on the identical path and succeeded.
+- the control-message layout is **excluded**: `tools/tests/test_dfr_scm.c`
+  performs a real socketpair round trip over those exact bytes and passes,
+  with a negative case per way the message can be malformed.
+
+By elimination the `sendmsg` itself was refused. **The mechanism is not
+established.** The plausible one is the domain transition on `crash_dump64`'s
+exec - the child does not run as `network_stack`, and a `unix_stream_socket`
+created by `network_stack` may well refuse `sendto` from that domain, while the
+pipe the splice mode uses is allowed. That is a hypothesis; no `avc` record was
+captured, and under AGENTS.md 2 its absence would prove nothing anyway because
+the policy may `dontaudit`.
+
+What IS established: the descriptor route does not work here, the fallback cost
+one wasted exec, and the bytes written were identical. This is exactly the case
+`dfr_scm.h` says is not knowable offline, which is why it falls back rather than
+refusing.
+
+### The largest item moved, and it is not the helper any more
+
+`native_ms=1668`, the lowest measured. The whole chain, dispatch 14 395 to soft
+reboot 17 619, is 3 224 ms:
+
+| part | ms | share |
+|---|---|---|
+| **post-root wait** | **1 235** | **38.3%** |
+| helper, 1 648 execs at 700 us | 1 155 | 35.8% |
+| dispatch → native call | 316 | 9.8% |
+| gates and the rest | 281 | 8.7% |
+| trigger | 180 | 5.6% |
+| the primitive and the setup | 52 | 1.6% |
+
+The post-root wait measured 398 ms, 986 ms and 1 235 ms across three boots. At a
+25 ms sampling interval those are real latency and not this loop's
+quantisation, and it does not track boot speed: this boot reached
+`boot_progress_ams_ready` at 13 016 ms, as fast as `d401cfd1`'s 12 654 ms, and
+waited three times as long.
+
+Nothing could say what it was waiting for. The pending reason went to
+`host.log` alone, and the logcat of a boot collected two minutes later has
+rotated it out - the same defect that lost the WRITECOST numbers to truncation
+and left `HF fd=0` unable to say why. `STEP_POST_ROOT_COMPLETE` now carries
+`wait_ms` and `waited_on`, the latter being `reason@elapsed_ms` per distinct
+pending reason, so the next boot says whether 1 235 ms went to one slow step or
+to a sequence.
+
+**Visible exposure: 17 619 − 16 342 = 1 277 ms**, against a 1 947 ms budget
+between dispatch and the animation's end - the largest budget measured. The
+880 ms the backoff saved went to the post-root wait growing from 398 ms.
+
+### Where that leaves the goal
+
+With the helper route refused, the two items that remain are the helper's
+1 155-1 893 ms and the post-root wait's 398-1 235 ms, and only the second is
+still open to investigation. No code change is warranted on either until
+`waited_on` comes back from a boot.
+
+## 2026-12-23 — boot `5ed57e98`: the post-root wait is ksud's, and the loop helper
+
+`ci.100`, armed at thermal status 0 / headroom 0.75, one native attempt,
+`phase=COMPLETE`, SELinux Enforcing, soft reboot chained.
+
+### What the post-root wait was waiting for
+
+```
+wait_ms=882   waited_on=stale_boot_id@1
+```
+
+One reason, seen at 1 ms, unchanged for 882 ms. The record on disk was readable
+the whole time and carried the PREVIOUS boot's `boot_id`. So it is not a
+sequence of steps: it is a single wait for ksud to overwrite that record with
+this boot's.
+
+That is ksud's own startup latency between the native return and the record
+write - module load, daemon start, write. **Nothing of ours is inside it**, and
+shortening it means changing the pinned daemon, which changes the pinned digest,
+suspends the standing arm record (AGENTS.md 3.11) and invalidates the
+qualification. It is an artefact change, not a code change, and this route is
+therefore closed. The 398 / 986 / 1 235 / 882 ms spread across four boots is
+ksud doing the same work at different speeds.
+
+The 25 ms sampling contributes at most 25 ms of it, so detection is not the cost
+and polling faster buys nothing.
+
+### The helper is the variance, not just the mean
+
+| boot | us per exec | helper total |
+|---|---|---|
+| `d401cfd1` (cool) | 502 | 827 ms |
+| `9fad602e` | 700 | 1 155 ms |
+| `5ed57e98` | 1 298 | 2 140 ms |
+
+`native_ms=2644`, of which the helper is **81%**. Visible exposure
+23 021 − 20 330 = **2 691 ms**, against 1 277 ms in the cool boot, with the
+chain unchanged between them. The variance of this one item is larger than every
+reduction made so far put together: while 1 648 execs are in the path, the
+exposure is a function of temperature rather than of the code.
+
+`HF rm=0 st=256 cl=0` again, byte for byte the previous boot's reading. The
+descriptor handoff is refused reproducibly.
+
+`TRIG ok i=0 t_ms=60` - first trigger, the backoff's best case, and it did not
+help.
+
+### Loop mode
+
+An inherited pipe is NOT refused - splice mode has always used one - so the
+helper is now invoked once per patch and serves one write per round trip: it
+reads an 8-byte offset on fd 0, splices 16 bytes to fd 1, answers one byte on
+fd 2. 1 648 execs become 1.
+
+**The acknowledgement is what `waitpid(2)` used to provide.** The parent must
+not splice its 40 bytes out until the helper's 16 are in the pipe, and in exec
+mode the child's exit WAS that ordering. A loop has no exit per write, so the
+ordering is carried explicitly. Without it the parent would drain 24 bytes plus
+however far the kernel had got, write that into the page cache, and report a
+success - the silent corruption this file is arranged to prevent.
+
+**It is a third fallback layer, not a replacement.** The descriptor handoff is
+still tried first, loop mode second, the per-write exec third, and every failure
+is a fall-back rather than a refusal, for the reason `helper_open_target` was
+already written that way: the bytes written are identical on all three paths, so
+this decides a cost and never a permission (AGENTS.md 2). `HL on=1` or `HL on=0`
+says which ran, as a line of its own rather than a reinterpretation of `WC h=`,
+because "the loop served the writes" and "the exec path was needed" are
+different facts (3.7).
+
+**Tested against the shipped source.** `tools/tests/test_helper_loop.c` compiles
+`splicehelper.c` itself for the host with only its three syscall wrappers
+swapped, so `read_exact()` and `loop_and_exit()` are the same code that runs on
+the device. 29 checks: a control message split into three pieces is reassembled,
+a clean EOF reads as 0 and ends the loop, an EOF mid-message is distinguishable
+from both, three offsets served out of ascending order produce their own bytes
+in their own order, a message split 5+3 produces no acknowledgement until it is
+whole, a short splice answers `'E'` and exits 1 without serving another write,
+and a truncated control message exits 1 having written nothing.
+
+A short read on the control pipe that is not reassembled would desynchronise the
+offset stream and make every splice afterwards write the WRONG WORD into the
+page cache while still reporting 16 bytes moved. That is why `read_exact` loops
+over something a pipe will almost never do.
+
+### What this run does NOT establish
+
+Loop mode has never run on the device. The projection is that the helper's
+827-2 140 ms becomes about 1 650 pipe round trips, but the measured quantity is
+`HL on=` and `WC h_us=`, and until a boot reports them this is arithmetic.
+Requalification covers all three stages: `patch_ko`, `patch_libc`, `patch_cxx`.
+
+## 2026-12-23 — boot `d0c8fe93`: the whole chain inside the boot animation
+
+`ci.101`, armed at thermal status 0 / headroom 0.55, one native attempt,
+`phase=COMPLETE`, SELinux Enforcing.
+
+**The historical acceptance criterion is met.** Every step carries
+`bootanim_exit=0`: the animation was still on the screen when the soft reboot
+was dispatched, and the owner reports seeing no lock screen.
+
+```
+EARLY_ROOT_JOB_ENTERED         15659   bootanim_exit=0
+EARLY_ROOT_BEFORE_NATIVE       15937   (+278)
+EARLY_ROOT_NATIVE_RETURNED     16331   (+394)
+EARLY_ROOT_POST_ROOT_COMPLETE  16844   (+513)
+EARLY_ROOT_SELINUX_ENFORCING   16845   bootanim_exit=0
+EARLY_ROOT_CHAIN_SOFT_REBOOT   16847   bootanim_exit=0
+```
+
+Chain: **1 188 ms**. No `_KP`, no `rollback_staged_install`, no
+`bootchecker_timeout`. The framework restarted under the same `boot_id`,
+`LOCKED_BOOT` at 27 555 ms, `BOOT_COMPLETED` at 45 693 ms, collected at 111 s of
+uptime.
+
+### Loop mode, measured
+
+```
+HL on=1
+WC n=1648_h=1   WC h_us=98623     ->  60 us per round trip
+native_ms=394
+wait_ms=481  waited_on=stale_boot_id@0
+TRIG ok i=0  t_ms=60
+```
+
+| | best before | now |
+|---|---|---|
+| helper, 1 648 writes | 827 ms | **99 ms** |
+| us per write | 502 | **60** |
+| `native_ms` | 736 | **394** |
+| chain | 2 465 ms | **1 188 ms** |
+
+8.4x against the best cool exec figure, 21x against the hot one. What remains:
+post-root 513 ms (43%), dispatch-to-native 278 ms (23%), gates ~235 ms, helper
+99 ms, trigger 60 ms.
+
+### What this run does NOT establish
+
+- **It does not explain the non-dispatch of the preceding attempt.** This boot
+  armed and fired; it reproduces the success, not the failure. AGENTS.md 3.6.2
+  already states the rule this is an instance of: clean runs cannot see a
+  non-deterministic defect.
+- **Part of the margin is the boot, not the code.** Dispatch landed at 15 659 ms
+  against 18 463 and 18 724 in the two preceding boots, with
+  `boot_progress_ams_ready` at 14 521 ms. The 1 188 ms chain would also have fit
+  a slower boot, but "it fits" needs a slow one and a hot one before it replaces
+  "it fitted".
+
+### The job fires twice, and the gate refuses correctly
+
+```
+EARLY_ROOT_JOB_ENTERED  24392
+EARLY_ROOT_REFUSED      EARLY_ROOT_ARM_ALREADY_CLAIMED
+```
+
+JobScheduler called the job back 7.5 s after the soft reboot, in the same
+`boot_id`. One arming authorises one run; `attempts=1`, `phase=COMPLETE`.
+
+## 2026-12-23 — the non-dispatch that had no record
+
+A boot came up with `EARLY_ROOT_UNCLAIMED_THIS_BOOT`, no journal, the standing
+record `PERSISTENT=ON`, the device cold at SKIN 37.7 °C with
+`Thermal Status: 0`, and the dispatching job **absent from
+`dumpsys jobscheduler` entirely** - which rules out the thermal restriction
+behind the three earlier total failures (`1d9d35be`, `51d8fff2`, `ba3e1c68`),
+since a restricted job appears in the dump with its reason.
+
+Two readings fitted that state exactly, and they have opposite fixes:
+
+- `arm()` refused the attempt at shutdown - `REARM_BUILD_CHANGED` being the
+  live candidate, since the build changed several times that day - and
+  therefore scheduled nothing;
+- the attempt never happened, or happened and the job did not reach
+  JobScheduler's persisted store before the device went down.
+
+**Nothing on disk could separate them.** `REARM_RESULT` went to `Log.i` alone,
+and this firmware's buffer is gone hours before a collection runs. The only
+durable field was `armed_boot_id`, which cannot say whether it was written at
+the last shutdown or an earlier one.
+
+Ruled out by reading the code rather than by guessing: **Auto Root is not an
+input to any of it.** `evaluateRearm()` weighs the persistent record,
+`versionCode`/`versionName`, the ksud digest, the fingerprint and the incident
+record, and nothing else; and the only caller of `DfrEarlyRoot.disarm()` - the
+one thing that cancels the job - is the owner disabling the standing record or
+the rollback after a refused reboot. Neither is an Auto Root path.
+
+The fix is the record, at `/data/system/dfreroot-early-root-rearm`: PENDING
+written before `arm()` is called and refusing the re-arm if it cannot be
+written, then ARMED, REFUSED (with the arm line as `detail`) or THREW after,
+plus which delivery reached the receiver. Surfaced on the status page as
+`EARLY_ROOT_LAST_REARM`. The next unarmed boot says which of the two it was.
+
+## Gate cost, decomposed — boot `617c3718` (ci.103, 2026-12-23)
+
+The first boot on the build that reports it. The measurement refuted the
+hypothesis it was built to test, which is the whole reason it exists.
+
+| stage | `gt_us` | `pr_us` | `gh_us` (SHA-256) | `gp_us` (AVB) | `gm_us` |
+|---|---|---|---|---|---|
+| `GK` `patch_ko` | 39 683 | 19 | 37 633 | 1 044 | 17 |
+| `GL` `patch_libc` | 29 630 | 15 | 29 054 | 0 | 33 |
+| `GX` `patch_cxx` | 15 881 | 15 | 15 477 | 0 | 27 |
+
+**The gates cost 85 ms, not the 356 ms attributed to them.** 82 of the 85 are
+the three artefact hashes, which are the pristine-identity evidence AGENTS.md
+3.3/3.4 require, so the removable part of the gate cost is approximately nothing.
+The property reads are 15–19 µs and the module policy 17–33 µs: both were
+candidates and neither is a cost.
+
+### What the residual actually is
+
+```
+native=997 ms | patching=210 | trigger=420 | gates=85 | UNACCOUNTED=282
+```
+
+Two components nobody had measured:
+
+- **The trigger took 420 ms over three attempts** (`TRIG_ok_i=2`) against 60 ms
+  over one in every previous boot. 360 ms of variance in a step previously
+  recorded as being at its floor.
+- **282 ms inside the native chain that no span covers.** The mark timestamps
+  put ~124 ms of it between `HF fd=0` (mark 80) and `HL on=1` (mark 204), with
+  `helper_loop_start` itself costing 1.9 ms — i.e. in `helper_open_target()`,
+  the descriptor-handoff attempt that this firmware refuses on every boot.
+
+### A measurement defect found by the same reading
+
+`cost.helper_ns` was seeded with `helper_open_target()`'s one-time cost and then
+added to per write. That was deliberate and correct while both quantities scaled
+with the write count ("the one exec is still helper time, so WC h_us stays
+comparable with the boots that paid it 1 648 times"). Loop mode broke it: the
+open stayed constant while the per-write cost fell by an order of magnitude.
+
+**So every microseconds-per-round-trip figure in this repository's records was
+inflated by a fixed charge**, including 60 µs for `d0c8fe93`, 111 µs for
+`e237cff1` and 85/94 µs for `46d970cc`/`af3419ab`. The split into `WC o_us` and
+`WC h_us` is what makes the next boot's figure mean what it says. The earlier
+numbers are not recomputed here, because the split that would separate them did
+not exist when they were taken — they are superseded, not corrected.
+
+### Chain and exposure
+
+`JOB_ENTERED` 16 409, `BEFORE_NATIVE` 17 086, `NATIVE_RETURNED` 18 085,
+`POST_ROOT_COMPLETE` 19 459 (`wait_ms=1334`, a new maximum),
+`CHAIN_SOFT_REBOOT` 19 475. `wm_boot_animation_done` 18 083.
+
+Chain 3 066 ms, **exposure 1 392 ms** — the worst of the loop-mode boots, with
+the trigger and the post-root wait each at their recorded maximum in the same
+run.
+
+## The post-root wait, traced to ksud — boot `617c3718` (2026-12-23)
+
+The 1 028–1 334 ms this chain spends waiting for `/data/system/dfreroot-post-root`
+had been called "ksud, closed" in this record. That was wrong twice: the record
+protocol is this project's own (HANDOFF.md Phase 4), and nothing had been read.
+
+### What the wait is, from the ksud source
+
+`dfr_complete_post_root()` in `apply-v330-staged-daemon-hotfix.py` is:
+
+```rust
+let before = dfr_verify_ksu_control()?;      // ioctl
+dfr_restore_selinux_enforcing()?;
+let after = dfr_verify_ksu_control()?;       // read-back
+dfr_publish_post_root_complete(boot_id, after)?;
+```
+
+and its call site is inserted immediately before
+`// Publish readiness only after all blocking mount stages completed`. So the
+record is published after **all blocking mount stages** and after the enforcing
+restoration. The DEFEX / Zygisk Next / LSPosed validation (Phase 3) is **not**
+in this sequence — an earlier reading of this record proposed deferring it and
+was wrong about where the time is.
+
+The patch already refuses the obvious shortcut, for the right reason:
+
+> Shortcutting to `dfr_complete_post_root()` on it would publish
+> POST_ROOT_COMPLETE for a boot whose mounts and module lifecycle never
+> happened, and the closeout cannot see that: it checks the control channel and
+> SELinux, neither of which `finish_install` touches.
+
+### AGENTS.md §3.11's open question, ANSWERED for the stage
+
+§3.11 recorded that making `DfrSoftRebootReceiver` `directBootAware` "says
+nothing about ksud re-running `on_post_data_fs` while credential-encrypted
+storage is locked". It does re-run. From this boot's logcat, pid 6379:
+
+```text
+46.411  ksud::init_event: emulating soft_reboot!
+46.430  exec /data/adb/modules/zygisksu/emulated-soft-reboot.sh
+46.454  exec /data/adb/modules/zygisk_lsposed/emulated-soft-reboot.sh
+46.796  ksud::init_event: stop
+46.993  ksud::init_event: post-fs-data
+47.075  load policy: /data/adb/modules/zygisksu/sepolicy.rule
+47.160  apply sepolicy batch partially succeeded: 20/22
+47.244  exec /data/adb/modules/zygisksu/post-fs-data.sh
+47.421  ksud::init_event: start
+47.498  exec /data/adb/modules/zygisksu/service.sh
+47.517  waiting for boot complete
+```
+
+**1 106 ms** for the whole lifecycle, against 1 334 ms for the pre-reboot wait.
+
+**The limit of that reading, which is not a formality.** No `ksud::mount` line
+appears in either run — `post-mount.d not exists, skip` is the user-script
+directory, not the mount stage. So the STAGE re-runs, proven; whether the
+overlayfs/bind mounts themselves are redone is **not observed**, and ksud does
+not log at that level.
+
+### The chain's own ksud run emits nothing observable
+
+The decisive obstacle, and it was found by looking for the opposite. This
+boot's main logcat buffer begins at 13:24:32.609 against a boot at ~13:24:26.8,
+so it covers the chain's ksud work at uptime 17–19.5 s in full — 7 091 lines sit
+in the three seconds around it. In that window:
+
+| string | occurrences |
+|---|---|
+| `late-load` | 0 |
+| `POST_ROOT` | 0 |
+| `late-load command triggered!` | 0 |
+
+And `late_load::run()` **did** run: the record it writes carries this boot's
+`boot_id`, and `dfr_complete_post_root` is called from nowhere else.
+
+So the function runs and logs nothing visible. The patch's own comment about
+keeping the bootstrap "in the private DEFEX trampoline namespace until the
+KernelSU module has been loaded", where "this pre-KSU execution context can be
+killed by Samsung policy with SIGSYS", is a candidate and **not an established
+cause**.
+
+**Consequence: an `info!` added to that path would be equally invisible.** The
+measurement must land in a file, and the record is the file ksud already writes
+atomically.
+
+### The timing contract, and why its rollout order is forced
+
+`PostRootStatus.parse` refuses an unknown key:
+
+```java
+if (!KEYS.contains(key) && !OPTIONAL_KEYS.contains(key)) {
+    return fail("unknown status key: " + key);
+}
+```
+
+A ksud that writes timing fields before the app tolerates them makes
+`evaluate()` fail, the post-root verdict fail, and **every dispatch refuse** —
+with the app that would fix it being the one refusing. So:
+
+1. **this build** — the app accepts `pre_closeout_ms`, `enforce_ms` and
+   `total_ms` as optional keys, changes no verdict on them, and is guarded
+   against ever reading one into a comparison;
+2. **then** ksud writes them.
+
+The reverse direction is already safe, which is why `transport_fix` could be
+introduced the other way round. The three keys answer the one question that
+decides whether anything further is worth doing: of the pre-reboot wait, how
+much is the mount stages (`pre_closeout_ms`) and how much is the enforcing
+restoration (`enforce_ms`).
+
+### Two observations that are not about timing
+
+- `apply sepolicy batch partially succeeded: 20/22` — two sepolicy rules failed
+  in the post-reboot re-run. Whether that is expected is unknown.
+- `zygisk_lsposed` has no `post-fs-data.sh` executed in the re-run while
+  `zygisksu` does. Possibly it ships none; not checked.
+
+---
+
+## The post-root wait, MEASURED — boot `b347f619` (ci.107, 2026-12-23)
+
+The timing instrumentation built for this question reached the device and
+answered it. `/data/system/dfreroot-postroot` carries, for
+`boot_id=b347f619-f5e9-4102-8461-8aafb20f34e1`:
+
+```
+pre_closeout_ms=874
+enforce_ms=0
+total_ms=874
+```
+
+`transport_fix=kdp-cred-1`, `selinux=1`, `ksu_version=32601`,
+`runtime_mode=late-load` all intact.
+
+### The hypothesis this refutes
+
+The SELinux enforcing restore with its read-back was named here as one of two
+candidates for a meaningful share of the 1 028–1 334 ms wait. It costs **0 ms**,
+and the ksud log says exactly why: `SELINUX_RESTORE_ATTEMPT=ALREADY_ENFORCING`.
+The whole closeout — `dfr_verify_ksu_control()` before, the restore, the verify
+after, composing and publishing the record — runs in 2 ms. Every millisecond of
+the wait is before it.
+
+### The 874 ms, decomposed
+
+First boot in which the chain's own ksud run appears in the main logcat buffer
+(collected at 48.65 s uptime). Anchored to the trace by `PHASE=STAGE_KSUD`
+16:09:52.554 ↔ elapsed 14 125, cross-checked by `WAIT_POST_ROOT` 53.075 ↔
+14 646; boot t0 = 16:09:38.429.
+
+| from → to | ms | what |
+|---|---|---|
+| 53.078 → 53.119 | 41 | KMI detection, `DFR_PERSISTENT_*=SKIPPED` (transient) |
+| 53.119 → 53.564 | **445** | `insmod kernelsu.ko` |
+| 53.564 → 53.600 | 36 | `DFR_KO_LOADED` record, init mount-namespace switch |
+| 53.600 → 53.698 | 98 | `zygisksu` sepolicy batch (`20/22`) |
+| 53.704 → 53.800 | 96 | `zygisk_lsposed` sepolicy, feature init |
+| 53.800 → 53.831 | 31 | `late-load.d`, `post-mount.d`, `service.d` scripts |
+| 53.831 → 53.952 | **121** | no log line in this span |
+| 53.952 → 53.954 | 2 | the whole closeout |
+
+Sum ≈ 876 ms, which is `pre_closeout_ms=874` plus rounding.
+
+**Half of it is the module load**, and that is the kernel's own work on a 3.6 MB
+module — nothing in userspace reduces it. **194 ms is third-party module
+sepolicy** (`zygisksu` + `zygisk_lsposed`), which this repository does not own.
+The app-side `wait_ms=899` exceeds ksud's own 874 by 25 ms, so the polling
+granularity is not a cost worth attacking either.
+
+### The block that was never measured, and is ours
+
+`EARLY_ROOT_CHAIN_SOFT_REBOOT` at elapsed 15 594 is the **dispatch**, not the
+exec. Reading it as the end of the chain understated this run by ~800 ms. The
+actual `ksud::init_event: emulating soft_reboot!` is at 54.828 → elapsed 16 399.
+
+Between ksud publishing the record (53.954) and ksud being invoked for the soft
+reboot (54.818) there are **864 ms**, all of it this app's:
+
+| from → to | ms | what |
+|---|---|---|
+| 53.954 → 54.142 | 188 | the record observed, receiver entered |
+| 54.170 → 54.296 | 126 | `RootTransport.prepare` (re-stage + local hash of 5.8 MB) |
+| 54.296 → 54.395 | 99 | `dfr-fork-grant` #1 — `runAsRoot("id")` |
+| 54.395 → 54.519 | 124 | `dfr-fork-grant` #2 — `sha256AsRoot(/data/adb/ksud)` |
+| 54.519 → 54.620 | 101 | `dfr-fork-grant` #3 — `sha256AsRoot(dfreroot-ksud)` |
+| 54.644 → 54.818 | 174 | `PRE_EXEC`/`BEFORE_EXEC` to the daemon running |
+
+The rows sum to 853 of the 864; the remainder is two sub-25 ms gaps between the
+logged boundaries, not an unaccounted step.
+
+**The attribution matters and the first one written here was wrong.** This was
+initially read as "461 ms of `su` plus SHA-256 over 5.8 MB". It is four shell
+round trips at ~110 ms each, and the hashing is the minor part: the cost is the
+fork, the supercall and the grant, paid once per invocation.
+
+So the reduction is not "hash less", it is "hash in one grant" —
+`RootTransport.probeAndHashAsRoot`, the same move already made for the native
+helper's loop mode. The digests still come from the proven root shell (uid 1000
+cannot traverse `/data/adb` at all), `SoftRebootPolicy` still compares each
+against the pinned value, and `execPinnedDaemon` still binds the claim to the
+descriptor it `exec`s. Expected recovery ≈ 2 × 110 ms; **UNMEASURED** until a
+physical run says so.
+
+### Exposure, and what the keyguard markers say
+
+First capture in which the collection was early enough to hold them.
+
+```
+AMS ready                12 367
+KeyguardVisible: surfaceCreated / NotificationShade HAS_DRAWN   14 571
+first bootanimation reads service.bootanim.exit = 1             14 766
+SAMSUNG ANIMATION ENDED  14 823
+firmware bootcomplete    15 033
+soft reboot exec         16 399
+```
+
+The keyguard surface is created and drawn **before** the animation ends. It does
+not follow that the owner saw it, and the first version of this entry said it
+did: it reported "exposure ≈ 1 576 ms" by treating `SAMSUNG ANIMATION ENDED` as
+the visibility deadline.
+
+**That is wrong, and this file's own collector says so in the same breath it
+prints the marker:** `wm_boot_animation_done` is WindowManager's marker, not the
+instant the lock screen is seen, and on this firmware a further Android/Google
+sequence of about 3–4 s follows it (visual observation, 2026-12-22). So the
+deadline that matters is `SAMSUNG ANIMATION ENDED + 3–4 s`, which here is
+17 823–18 823.
+
+The soft reboot executed at 16 399, **1 424–2 424 ms before the lock screen could
+appear**. The owner reported no lock screen for this boot, which is what that
+arithmetic predicts. Corrected verdict: **no exposure**.
+
+The animation window here (`SAMSUNG ANIMATION ENDED` − AMS ready) was
+**2 456 ms** against the 4 433 / 4 474 / 4 474 ms reference: this boot had ~2 s
+*less* cover than usual, not more — and still cleared the real deadline.
+
+The claim this correction retires is the one that followed from it: that closing
+the goal needed ~712 ms beyond the whole 864 ms receiver block. That deficit was
+computed against the animation marker. Against the deadline the owner actually
+perceives, this boot had already closed it.
+
+### The soft reboot restarts the boot animation, and it ends on its own
+
+Relevant to the owner's report of a run sticking on an animation when the
+teardown fired *during* one. In this boot, where it fired *after*
+`service.bootanim.exit=1`:
+
+- a second `bootanimation` (pid 6708) starts at elapsed 17 855 and loads
+  `/system/media/bootsamsung.qmg` + `bootsamsungloop.qmg` — the Samsung
+  animation, and the only two resources this log names;
+- it reads `service.bootanim.exit = 0` thirteen times at ~840 ms intervals;
+- it reads `1` at elapsed 28 690 and exits, 10.8 s after starting.
+
+**This refutes the one-shot hypothesis.** `SurfaceFlinger::bootFinished()` is
+guarded by `mBootFinished` and SurfaceFlinger is not restarted by a soft reboot,
+so it looked as though nothing could ever set `service.bootanim.exit=1` a second
+time. It was set a second time, in this boot, with no SurfaceFlinger restart —
+something else writes it, most likely an init rule keyed on
+`sys.boot_completed=1`, which ksud resets (`reset boot complete prop to 0`).
+
+**What this does NOT establish:** the owner's observation is of teardowns fired
+*during* the animation, and no capture exists for one. The mechanism that hangs
+those runs is unestablished, and a hang is not a refusal, so §3.6.1 governs
+reaching that window.
+
+### Everything else in this boot
+
+`phase=COMPLETE attempts=1 native_started=1`, no incident record, `native_ms=385`
+(lowest measured), gates `GK 13.0 / GL 12.6 / GX 9.8 ms`, loop helper `HL on=1`
+with `WC_o_us=802` one-time open, `TRIG_ok_i=0` in 60 ms, readiness
+`waited_ms=129 sweeps=1`. Boot health `POST_EXEC=PASS` with `process=REPLACED`,
+`platform_seen=1 dev_bootcomplete_seen=1 crash_seen=0`, verdict
+`BOOT_HEALTH_PENDING` throughout — diagnostic since the 2026-12-19 decision, not
+a gate.
+
+`sys.rescue_boot_count=2` / `crashrecovery.rescue_boot_count=2` with
+`sys.prev.rescue_boot_count=0` is **not attributable to this boot** from this
+evidence: the logcat holds no RescueParty activity, only `com.android.crashrecovery`
+APEX housekeeping and `PackageWatchdog: ... PASSED`. Recorded as a pre-existing
+counter, not as a finding.
+
+---
+
+## The batch works and cost more than it saved — boot `6e59c831` (ci.108, 2026-12-23)
+
+First physical run of `RootTransport.probeAndHashAsRoot`. Anchored by the
+`LOCKED_BOOT_COMPLETED` broadcast at 22:48:01.932 (pid 2669, this boot's
+system_server) against trace elapsed 20 031, so boot t0 = 22:47:41.90.
+
+### Functionally: exactly as designed
+
+Exactly **one** `dfr-fork-grant` between `PINNED_TRANSPORT_READY=PASS` and
+`SOFT_REBOOT_PRECHECK=PASS` where there were three. `PRECHECK=PASS using
+/data/system/dfreroot-ksud`, no `unquotable candidate path`, no `batched root
+readings failed`, `phase=COMPLETE attempts=1 native_started=1`, no incident. The
+second grant at 04.337 is `execPinnedDaemon` running the daemon, as expected.
+
+### And slower, on a boot that cannot answer the question
+
+| | `b347f619` (ci.107) | `6e59c831` (ci.108) |
+|---|---|---|
+| dispatch → exec | 805 ms | 3 394 ms |
+| dispatch → `PINNED_TRANSPORT_READY` | 267 ms | **2 103 ms** |
+| `READY` → grant returns | 99 ms | 1 063 ms |
+| grants inside the precheck | 3 | **1** |
+| `native_ms` | 385 | 685 |
+| helper `WC_h_us` | 106 817 | 207 714 |
+| `GX_gt_us` | 9 754 | 21 676 |
+| thermal status | 0 | **1** (SKIN 40.2–41.7 °C) |
+
+The largest blow-up is `dispatch → PINNED_TRANSPORT_READY`, 7.9×, and it is
+`RootTransport.prepare` — writing 5.8 MB of asset and hashing it locally, a path
+the batching change does not touch. Every other untouched path moved with it.
+So this boot's I/O was roughly 8× slower and a cross-boot comparison of the
+batch against its predecessor is not evidence about the batch.
+
+### But there is a within-boot signal, and it convicts the design
+
+`execPinnedDaemon` hashes the staged daemon **and** `execveat`s it in 216 ms, in
+this same boot. The batch hashes 5.8 MB more and takes 1 063 ms. The difference
+is which file: the staged copy is hot in the page cache because `prepare` just
+wrote it, while `/data/adb/ksud` is cold.
+
+**And in this profile it is a cold read that cannot match.** The preference order
+puts `/data/adb/ksud` first because "that is where the chain's own staging
+contract puts the daemon" — but this run logs
+`DFR_PERSISTENT_INSTALL=SKIPPED transient late-load`. The transient daemon is
+never installed there, so the first candidate, hashed cold on every dispatch, is
+a binary that cannot be the answer, and the second one is.
+
+Three separate invocations at least left short-circuiting possible. Batching
+removed it by construction: one shell hashes every path it is given. So the
+change traded ~220 ms of grant overhead for a cold read worth up to ~1 s on a
+degraded boot. That is a design error, not the weather.
+
+### Exposure: the method used for the previous two entries was wrong
+
+The owner reports **under one second of lock screen, "literally a blink"**, for
+this boot.
+
+```
+AMS ready                14 808
+SAMSUNG ANIMATION ENDED  18 374   (window 3 566 ms)
+firmware bootcomplete    18 742
+soft reboot exec         22 422
+```
+
+Measured against `SAMSUNG ANIMATION ENDED` that reads as 4 048 ms, which
+contradicts the observation. Measured against the deadline this file's own
+collector states — that marker **plus** the further Android/Google sequence of
+about 3–4 s — the band is 21 374–22 374, and the exec at 22 422 lands
+**48 ms to 1 048 ms** past it. That is the blink.
+
+**The durable rule: `SAMSUNG ANIMATION ENDED` is not the visibility deadline, and
+nothing may be reported as exposure measured from it.** The collector prints the
+warning directly beneath the marker; two consecutive entries here quoted that
+warning and then used the marker anyway. The deadline is the marker plus the
+3–4 s sequence, and until that sequence is timed from keyguard lines rather than
+observed by eye, an exposure figure is a band, not a number.
+
+The restarted animation started at 05.751 and read
+`service.bootanim.exit = 1` at 18.518, ending on its own after 12.8 s —
+consistent with the 10.8 s of the previous boot.
+
+## The phase split's own evidence — boot `f8ccd848` (2026-12-23 23:57)
+
+An early dispatch that succeeded end to end, and the first capture that answers
+the question the backoff was built to ask.
+
+| | |
+|---|---|
+| trigger | `job`, `bound_elapsed_ms=16655`, `claim_elapsed_ms=16948` |
+| readiness | `NETWORKSTACK_READY` at 16 718, ready at 16 944, `waited_ms=226`, 1 sweep |
+| dispatch → transaction 5 | 16 953 → 17 381 = **428 ms** |
+| native | `native_ms=775`, `TRIG ok i=1`, `TRIG ok t_ms=180` |
+| post-root | `pre_closeout_ms=858 enforce_ms=0 total_ms=858`, `transport_fix=kdp-cred-1`, `selinux=1` |
+| soft reboot | dispatched 18 966; `EXEC_RETURNED rc=0` at **19 727** = **761 ms** |
+| after restart | `POST_EXEC=PASS … process=REPLACED`, then `SETTLE … post=BOOT_HEALTH_CONVERGED` |
+| incident | none; `phase=COMPLETE attempts=1 native_started=1` |
+| thermal at collection | `Thermal Status: 2`, SKIN 42.0 (`mStatus=2`), AP 49.7/55.4 |
+
+### What it establishes about the trigger loop
+
+The marker samples were `df=1 helper=0` after attempt 0 and `df=1 helper=1 …`
+after attempt 1. So attempt 0 claimed `/dev/df` and stage 2 was already in
+flight; attempt 1 fired a second orphan that `O_EXCL` could not let run stage 1,
+and the only thing it contributed was its 60 ms of settle, during which the
+stage 2 from attempt 0 finished.
+
+That is the distinction the backoff comment says the measurement exists for -
+"the kernel needed more TIME" versus "it needed a SECOND TRIGGER" - and the
+pre-split loop could not make it, because it fired on every iteration and
+therefore counted a wait as an attempt. Under the phase split the same run reads
+`TRIG ok i=0` with `TRIG ok polls=1`: time, not a second trigger. The outcome is
+unchanged; what changed is that the log now says which of the two it was.
+
+### What it does not establish, and a correction to the first reading of it
+
+The three ci.109 short-circuit signatures are **not answerable, from either
+collector**. The first version of this entry said the timeline archive lacked
+`/data/system/dfreroot-softreboot-trace` and that `earlyroot_collect_pass.sh`
+always fetched it, implying the pass archive would answer. The pass archive
+arrived and it does not: that record holds **one phase at a time**, overwritten
+before each privileged step, so what survives is the last one -
+
+```text
+boot_id=f8ccd848-bf64-4ec2-abe2-121cef97e747
+phase=EXEC_RETURNED rc=0
+elapsed_ms=19727
+```
+
+- and the precheck phases that name the chosen daemon are gone. A single-slot
+record satisfies "written before each step" (3.6.1) and cannot answer "which
+step, how long": those are different jobs and only one of them is done. The
+logcat cannot stand in either - the timeline archive's main buffer demonstrably
+covers 23:57:48 onward and contains no `[DFR][SOFT_REBOOT]` line at all, which
+stays unexplained rather than attributed.
+
+**And the timing claim was wrong.** The first reading of this boot put
+dispatch-to-exec at "≈ 400 ms, about half of `b347f619`'s", taken from the
+firmware's own HQM reset-reason broadcast at 23:58:01.416. That broadcast is the
+firmware registering a reboot, not the chain's exec. The authoritative DFR record
+is `EXEC_RETURNED` at 19 727, so dispatch to exec-returned is **761 ms**, against
+805 ms on `b347f619` - **44 ms, not a halving**.
+
+The two instants are about 360 ms apart in this boot, and only one of them was
+ever captured for `b347f619` (its `emulating soft_reboot!` line, which is the
+daemon announcing the reboot, closer to the HQM instant than to `EXEC_RETURNED`).
+So the honest band for the short circuit's effect is **somewhere between ~44 ms
+and ~400 ms**, and this data cannot narrow it. Quoting the flattering end of that
+band as the result is the error this paragraph exists to prevent from recurring.
+
+### The §3.6.2 read that was owed, paid
+
+`AGENTS.md` 3.6.2 records that both boot-health measurements were LATE dispatches
+into a settled boot, with both `bootchecker` services already `stopped`, and that
+"the direct read of the two `init.svc.*` properties early in a boot is owed, not
+retired". This boot pays it. The pre-teardown read, at 19 184 ms:
+
+```text
+pre_dev_bootcomplete=1
+pre_dev_platform_bootcomplete=ABSENT
+pre_init_svc_zygote=running
+pre_init_svc_bootchecker=running
+pre_init_svc_bootchecker_bootc=ABSENT
+pre_crashrecovery_attempting_reboot=ABSENT
+```
+
+So an early dispatch tore userspace down while `bootchecker` was **running** and
+`dev.platform_bootcomplete` was **ABSENT** - which is the state the hypothesised
+rollback chain needs, in the one regime that had never been measured. Nothing
+bad followed: `post_dev_platform_bootcomplete=1`,
+`post_init_svc_bootchecker=stopped`, `post_verdict=BOOT_HEALTH_CONVERGED`,
+`post_converged_seen=1`, `post_settled=1`, `post_crash_recovery_seen=0`, and
+599 s of uptime at collection with no rollback.
+
+Panic evidence, read in the order 3.6.1 prescribes: `extra_info` and `extrc_info`
+both returned **exit 0 with no content** - a successful read of nothing, which is
+the no-panic reading, not a failed one. `/proc/reset_summary` and
+`/proc/reset_history` were ENOENT, the second sample of that absence. Every
+DropBox `SYSTEM_LAST_KMSG` entry carries the `_RP` suffix; not one `_KP`.
+
+**This is one clean run and 3.6.2's caution applies unchanged**: a
+non-deterministic failure is free to take the hypothesised branch only on the
+runs where it fails, so a run that converged cannot refute it. What this adds is
+that the early window is no longer unmeasured, and that the measurement found
+the hypothesised precondition present and the outcome clean.
+
+### Cross-boot timing, and why it is not a gradient
+
+`GK gh_us` was 15 981 here against a 10 550 cool-boot baseline (1.5x), while
+`WC h_us` was 204 414 - the **highest** of any boot on record, against 106 817 at
+baseline. Gate hashing and the helper write path did not move together, so
+"degradation" is not one quantity and a single multiplier must not be quoted for
+a boot. `Thermal Status: 2` here with the fastest dispatch yet is the same
+caution from the other direction.
+
+## The phase split in production, and the gap to the animation — boot `1cbfb001` (ci.111, 2026-12-24 00:19)
+
+First physical run of `6e44454`. `TRIG ok polls=` exists only in that commit, so
+the line below is also what identifies the build.
+
+```text
+*_trying_to_trigger_(0)
+[DFR][MARKER]_df=1_helper=1_...
+TRIG ok i=0   TRIG ok t_ms=60   TRIG ok polls=0
+```
+
+The first firing round took everything at 60 ms of cumulative settle and the poll
+phase was never entered. That is the property the split was required to preserve
+and had not been shown to preserve: **the cool path is untouched**. It says
+nothing yet about the poll phase, which by construction only runs on a device
+that needs it.
+
+### Reproducibility against `f8ccd848`
+
+Two consecutive early dispatches, independently armed, land within tens of
+milliseconds of each other at every boundary:
+
+| step (elapsed ms) | `f8ccd848` | `1cbfb001` |
+|---|---|---|
+| job entered | 16 655 | 16 781 |
+| readiness pass | 16 947 | 16 985 |
+| dispatched | 16 953 | 16 996 |
+| transaction 5 issued | 17 381 | 17 361 |
+| native returned | 18 157 | 18 047 |
+| post-root complete | 18 951 | 19 003 |
+| soft reboot dispatched | 18 966 | 19 020 |
+| `post_root total_ms` | 858 | 859 |
+| `native_ms` | 775 | 683 |
+
+`readiness waited_ms` 226 against 122; `Thermal Status` 2 against 1 (SKIN 42.0
+against 39.5). Both converged: `POST_EXEC=PASS … process=REPLACED` then
+`post=BOOT_HEALTH_CONVERGED`, no incident, `phase=COMPLETE attempts=1`.
+
+Note `WC h_us` 204 414 then 220 100 - the two highest on record - beside
+near-baseline gate hashing. The two still do not move together, so the caution
+recorded for `f8ccd848` stands: "degradation" is not one quantity.
+
+### How far the chain is from running entirely inside the animation
+
+`service.bootanim.exit` flips 0 -> 1 between 18 047 and 18 998 in **both** boots,
+so the animation's exit flag is set at roughly 18.5 s while the soft reboot is
+dispatched at 19 020 and, at `f8ccd848`'s measured 761 ms, the exec returns near
+19.8 s. That leaves roughly **1.3 s** in which the lock screen is drawable.
+
+**The owner saw it flash in this boot**, and that is the firm observation of the
+pair. The first draft of this paragraph said "about 2.5-3.5 s before a lock
+screen could be seen" by applying the collector's 3-4 s warning - which is about
+the distance between `SAMSUNG ANIMATION ENDED` and the visibility instant - to
+`service.bootanim.exit`. They are different markers and that transfer was
+unjustified; it is the same conflation that produced the retracted exposure
+figure for `b347f619`, made once more against a different pair of markers.
+
+The `f8ccd848` reading of "no exposure" is therefore withdrawn as evidence. The
+owner's report for that boot was explicitly uncertain ("I was not paying
+attention"), so it was never an observation, and the measurement that appeared to
+corroborate it rested on the transfer above. Both boots are consistent with a
+brief flash; one of them was watched and had one.
+
+So the stated end goal - the whole chain inside the animation - is not met, and
+is about 500 ms short of the exit flag rather than comfortably inside it.
+
+The remaining 500 ms, decomposed on `1cbfb001`:
+
+| block | ms |
+|---|---|
+| job entered -> dispatched (readiness 122 of it) | 215 |
+| dispatched -> transaction 5 | 365 |
+| native | 686 |
+| native returned -> post-root complete | **956** |
+| post-root -> soft reboot dispatched | 17 |
+
+The largest block is the post-root wait, of which 859 ms is ksud's own
+`late_load::run()` - already decomposed for boot `b347f619` as 445 ms of
+`insmod kernelsu.ko`, ~194 ms of per-module sepolicy and the rest handover, none
+of it this repository's to cut.
+
+And the runway is short at the other end: the job enters at 16 781 and
+`NETWORKSTACK_READY` is first observed at 16 849, so the chain **cannot** start
+earlier than the hop's own prerequisites, leaving about 1.7 s between first
+possible start and the animation's exit flag. Closing the gap by starting
+earlier is therefore bounded by networkstack, not by policy.
+
+## The early window is a race between two variable quantities — boot `2f419930` (2026-12-24 16:35)
+
+The owner reported "every boot is disarming Early Root; it cannot be a degraded
+boot any more". Correct on both counts, and the arming is not what failed.
+
+```text
+EARLY_ROOT_LAST_REARM=ARMED  action=ACTION_SHUTDOWN  via=registered
+state=EARLY_ROOT_ARMED  armed_boot_id=69b64fad  minimum_latency_ms=10000
+EARLY_ROOT_TRIGGER_ENTERED  16730  sys_boot_completed=1  bootanim_exit=1
+EARLY_ROOT_REFUSED          16750  detail=EARLY_ROOT_BOOT_ALREADY_COMPLETED
+```
+
+The shutdown re-arm worked, `via=registered` (so the runtime registration added
+for the `ACTION_SHUTDOWN` restriction is delivering). What failed is the
+**dispatch**, and correctly: the boot had already completed.
+
+| boot | job entered (ms) | `/proc/boot_stat` bootcomplete | margin | result |
+|---|---|---|---|---|
+| `69b64fad` | **14 470** | - | - | PASS; whole chain done at 16 456, `bootanim_exit=0` throughout |
+| `f8ccd848` | 16 655 | - | - | PASS |
+| `1cbfb001` | 16 781 | 19 045 | **+2 264** | PASS |
+| `2f419930` | 16 730 | **16 348** | **-382** | REFUSED |
+
+Two variable quantities, and their ranges overlap: the persisted callback arrives
+anywhere in 14 470-16 781 ms, and this firmware completes its boot anywhere in
+16 348-19 045 ms. Nothing in the chain is degraded; the callback simply lost by
+382 ms. Calling this a slow or degraded boot is the opposite of what happened -
+**the boot was 2 697 ms faster** than the one before it.
+
+`69b64fad` is worth naming separately: the callback arrived 2.3 s early, and the
+entire chain - dispatch, hop, native, post-root, soft-reboot dispatch - completed
+at 16 456 ms with `bootanim_exit=0` at every single step. The stated end goal has
+therefore been met once, by the callback happening to arrive early, not by
+anything the chain does.
+
+### The refusal told the owner a fallback had the boot, and it did not
+
+Both `PAST_WINDOW` and `BOOT_ALREADY_COMPLETED` ended "Auto Root's own trigger
+covers this boot". `EarlyRootPolicy`'s Inputs carry `autoRootJournalRecord` -
+what Auto Root DID - and **nothing about its opt-in**, so coverage was a claim the
+code could not support. The same logcat carried:
+
+```text
+[DFR][AUTOROOT] no automatic attempt: OPTED_OUT
+```
+
+The owner had turned Auto Root off *because* Early Root was on, which that very
+sentence encourages. So the boot got no root at all while the refusal reassured
+him. Both claims are removed rather than fixed by threading the opt-in in: a
+refusal states what it observed, and a consolation nobody verified is
+absence-as-permission wearing a reassuring face. `tools/profile_binding_audit.py`
+fails on the phrase in any shipped Java or Kotlin source.
+
+### The two triggers together do not double-run
+
+Worth stating because the removed sentence made the opposite arrangement look
+sensible. `AutoRootPolicy` reads the Early Root journal and refuses when it names
+the current boot and reached a phase:
+
+```java
+if (!PHASE_PREFLIGHT.equals(phase) || "1".equals(nativeStarted)) {
+    return refuse("Early Integrated Root already reached phase " + phase
+            + " in this boot; a hard reboot is the recovery boundary");
+}
+```
+
+Boot `2f419930` wrote **no journal** (`cycle state=EARLY_ROOT_CYCLE_BOUND`,
+`claim_elapsed_ms=-1`), because the dispatch refused before claiming an attempt.
+Auto Root was therefore permitted in that boot and was opted out. Both triggers
+enabled is the arrangement that survives a lost race; it is not a double run,
+and the per-boot journal is what makes that true (AGENTS.md 3.11).
+
+## Boot `81578ec8` (2026-12-24 17:46): a PASS that still showed ~3 s of lock screen
+
+The chain ran and completed - `cycle CLAIMED`, `journal phase=COMPLETE`,
+`attempts=1`, `native_started=1`, `ROOT_RESULT=SUCCESS`, SELinux Enforcing - and
+the owner reported "boot ruim, quase 3 segundos de lockscreen". Both are true:
+nothing refused, and the chain finished well past the animation.
+
+| boundary | ms | note |
+|---|---|---|
+| `JOB_ENTERED` | 17 127 | **latest arrival on record** |
+| `READINESS_PASS` | 17 257 | 130 ms |
+| `BEFORE_NATIVE` | 17 624 | |
+| `NATIVE_RETURNED` | 18 403 | native 779 ms; `TRIG ok i=1 t_ms=180 polls=0` |
+| `/proc/boot_stat` bootcomplete | **19 004** | the window closes here |
+| `LOCKED_BOOT_OBSERVED` | 19 404 | `bootanim_exit` already 1 |
+| `POST_ROOT_COMPLETE` | 20 089 | |
+| `CHAIN_SOFT_REBOOT` | 20 130 | **1 126 ms after boot completion** |
+
+`GK gh_us=19570`, `WC h_us=197367`.
+
+The loss decomposes into two independent parts, and the post-root half is the
+larger: the callback arrived 346 ms later than `1cbfb001`'s, and the post-root
+phase cost 730 ms more (1 686 ms against 956). `bootcomplete` itself was
+unchanged (19 004 against 19 045), so the window did not move - the chain
+arrived late into it.
+
+### Where the post-root 1 546 ms went
+
+Measured from ksud's own log, 17:46:54.951 (`command: LateLoad`) to 17:46:56.497
+(`POST_ROOT_COMPLETE=PASS`). The app read `pending: stale boot_id` at .027 and
+saw the record at .517, so it blocked for 1 490 ms of it.
+
+| window | ms | step |
+|---|---|---|
+| .952 → 55.016 | 64 | KMI detection |
+| 55.016 → .147 | 131 | ksuinit opens `/dev/kmsg` |
+| **55.147 → .586** | **439** | **`init_module` alone** - see the correction below |
+| 55.586 → .717 | 131 | to `DFR_KO_LOADED` |
+| 55.717 → .736 | 19 | init mount-namespace switch |
+| **55.736 → 56.070** | **334** | **`zygisksu` sepolicy** (`batch partially succeeded: 20/22`) |
+| **56.070 → .266** | **196** | **`zygisk_lsposed` sepolicy** |
+| 56.269 → .326+ | 57+ | `service.d`: `.zn_cleanup.sh`, `zygisksu`, `zygisk_lsposed` |
+| → 56.497 | ~170 | tail to the published record |
+
+So **~760 ms of the 1 546 is KernelSU module-lifecycle work**, 530 ms of it
+sepolicy for two modules the owner installed.
+
+#### The 439 ms is the kernel's, not the relocation's - a correction
+
+This table first attributed the 439 ms to "insmod - kallsyms relocation +
+`init_module`", and named the pinned 64-symbol offset table as its lever. **That
+was wrong, and reading `ksuinit` is what corrected it.** In upstream
+`userspace/ksuinit/src/lib.rs`, `load_module()` runs in this order:
+
+1. read the `.ko`, parse the ELF, collect undefined symbols;
+2. `for_each_kernel_symbols(...)` - the whole `/proc/kallsyms` pass, with an
+   early exit once every symbol is resolved;
+3. `open_kmsg_at_end()`, **which is where `log::info!("Reading kernel log from
+   {path}")` is emitted**;
+4. `init_module(&buffer, params)`.
+
+The kmsg line therefore falls *after* the relocation and immediately *before*
+the syscall. So the two windows read:
+
+| window | ms | what it actually contains |
+|---|---|---|
+| "Loading kernelsu.ko for KMI" → "Reading kernel log" | **131** | `.ko` read, ELF parse, symbol collection **and the entire kallsyms pass** |
+| "Reading kernel log" → "loaded successfully!" | **439** | **`init_module` on its own** |
+
+None of `apply-v330-dfr-marker-binds-module.py`,
+`apply-v330-secure-late-load.py` or `apply-v330-staged-daemon-hotfix.py`
+references `open_kmsg_at_end`, `for_each_kernel_symbols` or that log line, so the
+built binary keeps upstream's ordering and the reading holds for the shipped
+ksud.
+
+The consequence is the opposite of what was planned: **the 439 ms is the kernel's
+own module loader, which no userspace change shortens**, and the pinned offset
+table could address at most part of the 131 ms - from which the file read and the
+ELF parse must still be subtracted. Attacking "the insmod" is not available. The
+instrumentation keys were added before this was read; they now serve to confirm
+the split on the device rather than to find it, which is still worth having (a
+vendored ksuinit could differ from the upstream read above) but is no longer a
+search for an optimisation.
+
+The equivalent breakdown for `1cbfb001` is **not recoverable**: four `KernelSU`
+lines survived in that archive's logcat, the buffer having rotated before
+collection. Its 859 ms is the trace aggregate and nothing more, so which
+sub-step inflated here is **unmeasured**. Do not read the table above as a
+regression against a baseline; it is one sample, decomposed.
+
+### Publishing the record earlier is refused by design, not by convenience
+
+The obvious move - publish `POST_ROOT_COMPLETE` once the module is loaded and
+the control channel verified, and let the module lifecycle finish afterwards -
+is already answered in `apply-v330-staged-daemon-hotfix.py`:
+
+> that marker is published only after EVERY stage - install, modules, mounts,
+> boot-completed - has run. [...] Shortcutting to `dfr_complete_post_root()` on
+> it would publish POST_ROOT_COMPLETE for a boot whose mounts and module
+> lifecycle never happened, and the closeout cannot see that: it checks the
+> control channel and SELinux, neither of which `finish_install` touches.
+
+The record asserts "every stage ran", and the closeout cannot detect a module
+stage that did not. Moving it earlier makes it assert what it cannot verify.
+
+### What the arrival spread now costs, and the one lever taken
+
+Five recorded arrivals: 14 470, 16 655, 16 730, 16 781, 17 127 ms - a 2 657 ms
+spread. Boot completion: 16 348-19 045 ms. The ranges overlap, which is the
+whole defect; `2f419930` lost by 382 ms and this boot won by 601 and still
+finished 1 126 ms late.
+
+`DfrEarlyRoot.arm()` now asks for `JobInfo.PRIORITY_HIGH`, guarded by
+`SDK_INT >= 33` because minSdk is 32. 628 persisted jobs were registered at boot
+on this device, which is the most likely home of the spread. **No boot has been
+recorded with it**, so it is a hypothesis with a mechanism, not evidence:
+promote nothing on it.
+
+`setExpedited` is refused twice over and is not an option -
+`JobInfo.enforceValidity()` throws "An expedited job cannot have a time delay"
+on the minimum latency and "An expedited job cannot have a deadline" on the
+override deadline, and both bounds are load-bearing. `DfrEarlyBootProbe`
+deliberately keeps the default priority: it is an instrument whose series is
+only comparable to itself, and it was never priority-matched to the dispatching
+job anyway, carrying no deadline. Five audit guards hold all of this.
+
+### The module lifecycle runs twice, and the first run is the slow one — MEASURED
+
+`PostRootStatus`'s contract comment has long said the soft reboot "re-runs the
+module lifecycle, observed" and posed the question whether deferring work past it
+is worth anything. Boot `81578ec8` answers both, from the device:
+
+| run | `zygisksu` sepolicy | `zygisk_lsposed` sepolicy | total |
+|---|---|---|---|
+| **1 - inside `late_load`, on the critical path** | 55.736→56.070 = **334 ms** | 56.070→56.266 = **196 ms** | **530 ms** |
+| **2 - after the soft reboot, at `post-fs-data`** | 58.397→58.484 = **87 ms** | 58.484→58.574 = **90 ms** | **177 ms** |
+
+Same two rule files, same device, same boot, 3x apart. And the second run is the
+**more complete** one: it executes `zygisksu/post-fs-data.sh`, which run 1 does
+not - run 1 reaches only `service.d` and the two `service.sh` scripts.
+
+Why run 2 is faster is **unexplained**. Page cache is the obvious candidate and
+is not evidence; do not record it as the cause.
+
+#### What this does and does not license
+
+It does not license uninstalling the modules. That was proposed here and the
+owner refuted it in one line: the soft reboot exists to restart zygote and
+*apply* those modules, so removing them removes the reason for the operation
+whose cost we are trying to reduce. The 530 ms is the price of the thing the
+soft reboot is for.
+
+What it does raise is the opposite move - **defer the module stages in the
+late-load run, since the soft reboot performs them anyway**. On this sample that
+is ~530 ms of sepolicy plus ~57 ms of `service.d` off a critical path that
+overshot boot completion by 1 126 ms, with Zygisk still applied by run 2, which
+is the run that matters because zygote restarts there.
+
+Three things stand between that reading and a change, and none of them is
+settled here:
+
+- **`POST_ROOT_COMPLETE` asserts that every stage ran.**
+  `apply-v330-staged-daemon-hotfix.py` is explicit that the closeout checks the
+  control channel and SELinux and therefore cannot see a module stage that did
+  not happen. Deferring stages changes what the record asserts, so the record
+  has to say the smaller thing honestly - not keep the old claim over a shorter
+  run.
+- **Nothing has established that the interval between late-load and the soft
+  reboot needs no module sepolicy.** It plausibly does not; plausibly is not a
+  measurement, and the failure shape would be a soft reboot that runs without a
+  policy it needed.
+- **One boot, one sample.** 530 ms and 177 ms are each a single observation.
+
+So this is recorded as a measured answer to a question the code already asked,
+and as the strongest remaining candidate for the post-root half - not as an
+approved change. It belongs to RMGLabs-Payloads, not to this repository.

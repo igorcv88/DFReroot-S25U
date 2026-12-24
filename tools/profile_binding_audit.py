@@ -232,6 +232,49 @@ def audit(json_mode=False):
         fail("cannot read %s: %s" % (rel(EXP_C), ex))
         exp_src_holder = [""]
 
+    # A verdict may not print a reading it did not take. The 2026-12-24 physical
+    # FAIL printed "(df=1 helper=0 ns=0 bind=0 exec_fail=0)" as a literal while
+    # the marker lines above it read "df=1 helper=1": the branch tested the mutex
+    # only and described its case in prose shaped like measurement, so the log
+    # contradicted itself and named the wrong half of the chain. Comments may
+    # quote such a string - that history is worth keeping - so they are stripped
+    # before the check, which then looks only at code.
+    exp_no_comments = re.sub(r"/\*.*?\*/", "", exp_src_holder[0], flags=re.S)
+    exp_no_comments = re.sub(r"//[^\n]*", "", exp_no_comments)
+    literal_marker = re.search(r"\b(df|helper|ns|bind|exec_fail)=\d", exp_no_comments)
+    if literal_marker:
+        fail("exp.c prints a marker reading as a literal (%r); every verdict must "
+             "format the values it actually read, or it can state numbers that "
+             "contradict its own marker lines"
+             % literal_marker.group(0))
+
+    # No shipped source may tell the owner that Auto Root covers a boot. The
+    # early policy reads autoRootJournalRecord - what Auto Root DID - and nothing
+    # about its opt-in, so coverage is a claim the code cannot support. Boot
+    # 2f419930 refused with that consolation in the same logcat that carried
+    # `[DFR][AUTOROOT] no automatic attempt: OPTED_OUT`: no root, and a refusal
+    # that said otherwise.
+    for _dirpath, _dirnames, _filenames in os.walk(
+            os.path.join(ROOT, "app", "src", "main")):
+        for _name in _filenames:
+            if not _name.endswith((".java", ".kt")):
+                continue
+            _p = os.path.join(_dirpath, _name)
+            try:
+                with open(_p, encoding="utf-8") as _f:
+                    _body = _f.read()
+            except OSError:
+                continue
+            # Line comments stripped as well as block ones, matching the exp.c
+            # marker-literal guard: a comment explaining why the phrase is gone
+            # must not fail the check that it is gone.
+            _code = re.sub(r"/\*.*?\*/", "", _body, flags=re.S)
+            _code = re.sub(r"//[^\n]*", "", _code)
+            if "trigger covers" in _code:
+                fail("%s tells the owner Auto Root covers a boot; no policy here "
+                     "reads its opt-in, so that is a consolation nobody verified"
+                     % rel(_p))
+
     # --- the section 39 invariant -------------------------------------------
     verified = c.get("ko_verified")
     ko_sha = c.get("ko_sha256")
@@ -891,12 +934,25 @@ def audit(json_mode=False):
         # It receives a protected system broadcast, so it is exported on purpose -
         # but it must carry nothing else, and nothing may be launched from it
         # except the non-exported service.
+        #
+        # The two shutdown actions joined the list on 2026-12-19 with the
+        # standing enablement, and they are enumerated here rather than allowed
+        # by pattern for the reason the list exists: every action on it is one
+        # more way into a receiver that runs inside system_server, and the only
+        # defence against a fourth being added quietly is that adding one fails
+        # this audit. Both are protected broadcasts only the system may send,
+        # both are compared again in onReceive, and neither authorises anything:
+        # the handler refuses unless a standing record on disk names this exact
+        # build, firmware and artefact, and then performs the ORDINARY arming.
         extra = [a for a in re.findall(r'<action android:name="([^"]+)"', rcv.group(0))
                  if a not in ("android.intent.action.BOOT_COMPLETED",
-                              "android.intent.action.LOCKED_BOOT_COMPLETED")]
+                              "android.intent.action.LOCKED_BOOT_COMPLETED",
+                              "android.intent.action.ACTION_SHUTDOWN",
+                              "android.intent.action.REBOOT")]
         if extra:
-            fail("DfrBootReceiver listens to %s beyond the boot broadcasts" % extra)
-        autoroot["boot_receiver_actions"] = "boot only"
+            fail("DfrBootReceiver listens to %s beyond the boot and shutdown "
+                 "broadcasts" % extra)
+        autoroot["boot_receiver_actions"] = "boot + shutdown (re-arm)"
     if "android.permission.RECEIVE_BOOT_COMPLETED" not in manifest_code:
         fail("RECEIVE_BOOT_COMPLETED is not requested, so the boot receiver would "
              "never fire")
@@ -1004,12 +1060,57 @@ def audit(json_mode=False):
     su_jni_code = sources["dfr_su_jni.c"]
     verified_exec_code = sources["dfr_verified_exec_core.c"]
 
-    if "fun sha256AsRoot(path: String): String? {" not in transport_code \
+    # The readings are batched into ONE grant (measured: three invocations cost
+    # 461 ms on boot b347f619, almost all of it per-invocation overhead). What the
+    # batching may not change is WHERE the digest comes from: uid 1000 cannot
+    # traverse /data/adb, so a digest taken in this process is no digest at all.
+    if "fun probeAndHashAsRoot(paths: List<String>, timeoutMs: Long)" \
+            not in transport_code \
             or "sha256sum '" not in transport_code \
-            or 'val prefix = "DFR_SHA256="' not in transport_code:
-        fail("RootTransport no longer takes the candidate digest through the root "
-             "shell; the installed daemon is under /data/adb, which uid 1000 cannot "
-             "traverse")
+            or '"DFR_SHA256="' not in transport_code \
+            or '"DFR_ID="' not in transport_code:
+        fail("RootTransport no longer takes the candidate digests through the root "
+             "shell in one tagged batch; the installed daemon is under /data/adb, "
+             "which uid 1000 cannot traverse")
+    # A path the shell never answered for must read as unreadable, not vanish: an
+    # absent key would drop that candidate from the comparison instead of recording
+    # that the reader could not read it (AGENTS.md 3.7).
+    if "if (!digests.containsKey(path)) digests[path] = null" not in transport_code:
+        fail("RootTransport no longer fills an unanswered candidate as unreadable; "
+             "an absent key silently drops a candidate from the comparison")
+    # A path carrying shell metacharacters is refused, never escaped on a guess.
+    if "unquotable candidate path" not in transport_code:
+        fail("RootTransport no longer refuses a candidate path it cannot quote "
+             "safely into a privileged command")
+    # Hashing stops at the pin. Boot 6e59c831 measured what the version without
+    # this cost: /data/adb/ksud read cold on every dispatch, ~1 s on slow storage,
+    # for a path a transient profile can never match.
+    # Scoped to the batched function's own body: pinnedKsudSha256() also appears
+    # in execPinnedDaemon, so a whole-file check would be satisfied by that one
+    # while the batch compared against nothing.
+    batch_fn = transport_code[transport_code.find("fun probeAndHashAsRoot("):]
+    batch_fn_end = batch_fn.find("\n        }\n")
+    if batch_fn_end < 0:
+        fail("RootTransport.probeAndHashAsRoot has no recognisable end; the "
+             "short-circuit checks below would answer for other code")
+    else:
+        batch_fn = batch_fn[:batch_fn_end]
+    if "KsudStage.pinnedKsudSha256()" not in batch_fn \
+            or 'script.append("m=0' not in batch_fn \
+            or '" ] && m=1' not in batch_fn \
+            or ".append(SKIPPED)" not in batch_fn:
+        fail("RootTransport no longer stops hashing candidates once one matches "
+             "the pinned digest; the trailing ones are read cold for nothing")
+    # And the stop is keyed on a pin that EXISTS. A blank or short pin must hash
+    # everything rather than compare against nothing.
+    if "pin != null && pin.length == 64" not in batch_fn:
+        fail("RootTransport short-circuits on a pin it has not length-checked; a "
+             "blank pin must hash every candidate, not skip them")
+    # A path an earlier match made moot is reported as skipped, not as a digest.
+    if 'private const val SKIPPED = "SKIPPED"' not in transport_code \
+            or "if (token == SKIPPED) {" not in transport_code:
+        fail("RootTransport no longer distinguishes a candidate it did not hash "
+             "from one it hashed and could not read")
     for signal in ('KsudStage.stageFromAssets(context)',
                    'stageLog.contains("KSUD_STAGED_VERIFY=PASS")',
                    'actual != KsudStage.pinnedKsudSha256()',
@@ -1406,11 +1507,31 @@ def audit(json_mode=False):
     if "RC_DIGEST_CHANGED" not in transport_code:
         fail("RootTransport no longer maps the bound-digest refusal to a "
              "distinct outcome")
-    if "token.length != 64" not in transport_code:
+    if "token.length == 64" not in transport_code \
+            or '"0123456789abcdefABCDEF"' not in transport_code:
         fail("RootTransport no longer validates the sha256sum output; anything that "
-             "is not exactly one 64-character digest must read as 'could not tell'")
-    if "transport.sha256AsRoot(path)" not in soft_receiver_code:
+             "is not exactly one 64-character hex digest must read as 'could not "
+             "tell', never as a digest that merely differs")
+    if "readings.sha256(path)" not in soft_receiver_code \
+            or "transport.probeAndHashAsRoot(" not in soft_receiver_code:
         fail("DfrSoftRebootReceiver no longer hashes the candidates through root")
+    # One list, used by both the batched request and the comparison. Two lists are
+    # two places the candidate set can drift, and a path asked for in one but not
+    # the other is exactly the silent gap this whole file exists to prevent.
+    # Order is load-bearing now that hashing stops at the first match: the staged
+    # copy leads because every shipped profile is transient and keeps it, and
+    # /data/adb/ksud holds a foreign daemon this chain must not read for nothing.
+    if "val CANDIDATE_PATHS: List<String> = listOf(KsudStage.DEST, ADB_KSUD)" \
+            not in soft_receiver_code \
+            or soft_receiver_code.count("CANDIDATE_PATHS") < 3:
+        fail("DfrSoftRebootReceiver no longer derives the batched request and the "
+             "candidate comparison from one declared path list")
+    # "the shell ran" and "the shell ran as root" are different facts (AGENTS.md
+    # 3.7): a build that read uid=0 out of the batch's whole output would accept it
+    # from a digest line rather than from id's own answer.
+    if 'readings.id?.contains("uid=0") != true' not in soft_receiver_code:
+        fail("DfrSoftRebootReceiver no longer checks uid=0 against id's own line; "
+             "reading it from the batch output at large collapses two facts")
     if "sha256File" in soft_receiver_code:
         fail("DfrSoftRebootReceiver hashes a candidate from this process again; every "
              "candidate is unreadable to uid 1000 after a successful run")
@@ -1443,7 +1564,7 @@ def audit(json_mode=False):
     if "NO_ROOT_TRANSPORT" not in soft_receiver_code \
             or "DIGEST_CHANGED at" not in soft_receiver_code \
             or "NOT_ROOT rc=" not in soft_receiver_code \
-            or 'probe.output.contains("uid=0")' not in soft_receiver_code:
+            or 'readings.id?.contains("uid=0") != true' not in soft_receiver_code:
         fail("DfrSoftRebootReceiver collapses transport absence, daemon identity "
              "drift or a refused grant into one outcome")
     if "KernelSU Manager grant for uid" not in soft_receiver_code \
@@ -1508,7 +1629,7 @@ def audit(json_mode=False):
                  "a teardown would again leave nothing to read" % phase)
     probe_trace = soft_receiver_code.find(
         'refuseWithoutTrace(context, bootId, "PROBE_ENTER")')
-    probe_call = soft_receiver_code.find('transport.runAsRoot("id"')
+    probe_call = soft_receiver_code.find('transport.probeAndHashAsRoot(')
     if probe_trace < 0 or probe_call < 0 or probe_trace > probe_call:
         fail("the soft-reboot trace is written after the first privileged call; "
              "it exists to survive that call, so it must precede it")
@@ -3081,10 +3202,18 @@ def audit(json_mode=False):
         branch_end = early_root_src.find("\n        }", thermal_refusal_at)
         branch = early_root_src[thermal_refusal_at:
                                 branch_end if branch_end > 0 else len(early_root_src)]
-        if "armState(" not in branch:
+        #
+        # The CYCLE line specifically. armState() became a composite on
+        # 2026-12-19 - the standing-enablement line, then the cycle line - and
+        # the branch below tests its result with startsWith(ARM_NO_RECORD). Read
+        # the composite here and that test can never match, so the message would
+        # report "PREVIOUS ARMING IS STILL ACTIVE" on a device with no arm
+        # record at all: the same inversion, from the opposite direction.
+        if "armCycleState(" not in branch:
             fail("the arming thermal refusal does not report the prior arming "
-                 "state; it would say NOT ARMED over a device that is still "
-                 "armed and will consume the next reboot")
+                 "state from the cycle line; it would say NOT ARMED over a "
+                 "device that is still armed, or claim a surviving arming on "
+                 "one that has none")
         if "ARM_NO_RECORD" not in branch:
             fail("the arming thermal refusal does not distinguish 'no previous "
                  "arming' from one that survived; collapsing those is what "
@@ -3578,6 +3707,502 @@ def audit(json_mode=False):
     #     trigger loop - so every successful run would come back truncated
     #     without the one part the measurement exists for. The rule itself is in
     #     Java and host-tested; this only pins that the Kotlin uses it.
+    # ---- the write-cost probe must stay a probe (AGENTS.md 3.6.1, 5) --------
+    #
+    # [DFR][WRITECOST] exists to split do_one_write's 1.41 ms per four bytes
+    # into setup, helper and transfer, so the owner's early-window question is
+    # decided by measurement instead of by the positional guess that the widened
+    # mark budget already refuted once. exp.c has only a host SYNTAX pass, so
+    # nothing but a static check keeps the probe from acquiring an opinion.
+    #
+    # Two properties, because either one lapsing turns a diagnostic into a gate:
+    # the report has to still be emitted, and no accumulator may appear on a
+    # line that leaves the function. A timing number that can abort a patch is
+    # a probe whose worst outcome is a half-written file.
+    writecost_src = exp_src_holder[0]
+    # The CALL, not the name: the block comment above these lines documents
+    # every one of them, so a presence check on the bare name passes happily
+    # with the emit deleted. Found by deleting it.
+    # The shutdown re-arm records its own attempt, durably, before it acts.
+    #
+    # On 2026-12-23 a boot came up unarmed with the standing record ON, the
+    # device cold, thermal status 0 and the job absent from dumpsys
+    # jobscheduler entirely - and nothing on disk could separate "arm() refused
+    # this attempt" from "this attempt never happened", because the outcome
+    # went to logcat alone and this firmware's buffer is gone hours before a
+    # collection runs. Those two readings have opposite fixes.
+    #
+    # Kotlin cannot be compiled here (AGENTS.md 5), so the shape is guarded.
+    recv = dfr_source("DfrBootReceiver.kt")
+    early = dfr_source("DfrEarlyRoot.kt")
+
+    rearm_fn = recv.split("private fun rearmForNextBoot", 1)
+    if len(rearm_fn) != 2:
+        fail("DfrBootReceiver no longer defines rearmForNextBoot.")
+    body = rearm_fn[1].split("\n    /**", 1)[0]
+    if "EarlyRootPolicy.ATTEMPT_PENDING" not in body:
+        fail("the re-arm no longer writes a PENDING record before calling "
+             "arm(). A record written only afterwards cannot tell a step that "
+             "was never taken from one that died mid-way (AGENTS.md 3.6.1).")
+    pre = body.split("EarlyRootPolicy.ATTEMPT_PENDING", 1)[1].split(
+        "try {", 1)[0]
+    if "return" not in pre:
+        fail("a failed PENDING pre-write no longer refuses the re-arm. "
+             "Re-arming with no record reproduces exactly the state that was "
+             "undiagnosable; the fail-closed degradation is 'no early run' "
+             "(AGENTS.md 3.11).")
+    post = body.split("try {", 1)[1]
+    if "ATTEMPT_ARMED" not in post or "ATTEMPT_REFUSED" not in post \
+            or "ATTEMPT_THREW" not in body:
+        fail("the re-arm no longer records all three outcomes. 'never "
+             "attempted', 'attempted and refused' and 'attempted and threw' "
+             "send the next physical boot to different places (3.7).")
+    # The outcome write must NOT be able to refuse: the re-arm has happened by
+    # then, so refusing would discard the one thing worth keeping.
+    tail = post.split("val postFailure", 1)
+    if len(tail) != 2:
+        fail("the re-arm no longer writes its outcome after the attempt.")
+    elif "return" in tail[1].split("\n    }", 1)[0]:
+        fail("the re-arm's OUTCOME write now refuses something. It runs after "
+             "the attempt, so there is nothing left to refuse and a failure "
+             "there must leave the PENDING record standing.")
+    if "delivery()" not in body:
+        fail("the re-arm no longer records WHICH delivery reached the "
+             "receiver, which is the measurement AGENTS.md 3.11 says the "
+             "shutdown path owes - ACTION_SHUTDOWN does not reach a manifest "
+             "receiver as of API 28.")
+
+    # A record nothing surfaces is a record nobody reads.
+    if "lastRearmState()" not in early:
+        fail("the status page no longer reports the last re-arm. The record "
+             "exists so the owner can see why a boot came up unarmed; writing "
+             "it and never showing it is the same as not writing it.")
+    if "EarlyRootStore.readRearm()" not in early:
+        fail("DfrEarlyRoot no longer reads the re-arm record.")
+
+    # The loop helper: ONE exec per patch, serving one write per round trip.
+    #
+    # It replaces the 1 648 execs that are the chain's dominant cost and its
+    # whole variance (502 us each cool, 1 298 us hot). The descriptor handoff
+    # that would have been cheaper is REFUSED on the target firmware, twice
+    # over, so this route exists because an inherited pipe is not.
+    #
+    # Every property below has a failure mode that is silent page corruption or
+    # a helper left holding the vendor file open, so each is checked rather
+    # than trusted.
+    helper_src = open(os.path.join(
+        ROOT, "app", "src", "main", "jni", "splicehelper.c")).read()
+    run_tests_src = open(os.path.join(
+        ROOT, "tools", "tests", "run_tests.sh")).read()
+    exp_loop = exp_src_holder[0]
+
+    # --- the post-root timing keys are telemetry, never a decision ----------
+    #
+    # They exist because the chain's own ksud run logs nothing observable:
+    # boot 617c3718's main logcat buffer covers its whole execution window and
+    # holds zero lines from late_load::run(), while the record that run wrote
+    # carries that boot's boot_id. So the measurement has to go in the record,
+    # and the record is read by a verdict - which is exactly why a duration in
+    # it must never reach a comparison (AGENTS.md 2).
+    post_root = open(os.path.join(
+        ROOT, "app", "src", "main", "java", "com", "polygraphene", "df",
+        "reroot", "PostRootStatus.java")).read()
+    # Whitespace-collapsed because the set now spans two source lines. The
+    # literal is still pinned exactly: ksud writes these keys and the parser
+    # refuses an unknown one, so a RENAME here makes every dispatch refuse until
+    # ksud is rebuilt. Adding a key is the safe direction and is why
+    # kallsyms_ms/init_module_ms could land before ksud emits them.
+    post_root_flat = " ".join(post_root.split())
+    if ('Set.of("pre_closeout_ms", "enforce_ms", "total_ms", "kallsyms_ms", '
+            '"init_module_ms")') not in post_root_flat:
+        fail("the post-root timing contract changed. ksud writes exactly these "
+             "keys and the parser refuses an unknown one, so a rename here "
+             "makes every dispatch refuse until ksud is rebuilt to match.")
+    # Comments stripped: a substring check passed a commented-out call, proved
+    # by negative test on 2026-12-24. A guard that a `//` defeats is not a guard.
+    if "optional.addAll(TIMING_KEYS)" not in " ".join(
+            re.sub(r"//[^\n]*", "",
+                   re.sub(r"/\*.*?\*/", "", post_root, flags=re.S)).split()):
+        fail("the timing keys are no longer optional. A record from a ksud "
+             "that predates them would then be refused, which breaks the "
+             "chain on every device that has not rebuilt - the mistake "
+             "transport_fix exists to document.")
+    for key in ("pre_closeout_ms", "enforce_ms", "total_ms",
+                "kallsyms_ms", "init_module_ms"):
+        # A read that is not the key set itself is a read that could decide.
+        for shape in ('values.get("%s")' % key, 'get("%s")' % key):
+            if shape in post_root_flat.replace(
+                    'Set.of("pre_closeout_ms", "enforce_ms", "total_ms", '
+                    '"kallsyms_ms", "init_module_ms")', ""):
+                fail("PostRootStatus reads %s. A verdict that consults a "
+                     "duration depends on how fast the device is, which is "
+                     "not a verdict (AGENTS.md 2)." % key)
+
+    # --- the one-time handoff attempt is not folded into the per-write cost -
+    #
+    # These were one field. Loop mode made the sum unreadable: the open stayed
+    # constant while the per-write cost fell by an order of magnitude, so
+    # h_us/n read as a per-write figure that was mostly a fixed charge. Every
+    # microseconds-per-round-trip number derived from it was inflated.
+    if 'REPORTLN("WC o_us=%llu", cost.open_ns / 1000);' not in exp_loop:
+        fail("WC o_us is gone. The one-time descriptor-handoff attempt is then "
+             "invisible, and nothing else measures what that refusal costs.")
+    if "cost.helper_ns = helper_open_ns" in exp_loop:
+        fail("the one-time handoff cost is being seeded into helper_ns again. "
+             "helper_ns is added to per write, so the sum reads as a per-write "
+             "cost that is mostly a fixed charge (AGENTS.md 3.7).")
+    if "cost.open_ns = helper_open_ns" not in exp_loop:
+        fail("helper_open_target's cost is no longer recorded at all, so the "
+             "~124 ms it took on boot 617c3718 would read as unaccounted "
+             "native time rather than as a measured step.")
+    # `rest` is what nothing measured. If it stops subtracting open_ns it
+    # double-counts, and the unaccounted residual reads smaller than it is -
+    # which is the direction that hides work.
+    if "cost.setup_ns + cost.helper_ns + cost.open_ns" not in exp_loop:
+        fail("the WRITECOST residual no longer subtracts every measured span, "
+             "so `rest` understates what is unmeasured.")
+
+    # --- the gate cost is decomposed, and never consulted -------------------
+    #
+    # The residual between native_ms and (patching + trigger) measured 213 ms
+    # on boot d0c8fe93 and 356/367 ms on 46d970cc/af3419ab - the largest item
+    # the chain still controls. The decomposition exists to say which of the
+    # four parts it is. Each part is guarded separately because a missing one
+    # reads as "that part costs nothing" rather than as "that part was not
+    # measured" (AGENTS.md 3.7).
+    for field in ("gt_us", "pr_us", "gh_us", "gp_us", "gm_us"):
+        if ('REPORTLN("%s ' + field) % "%s" not in exp_loop:
+            fail("the gate cost no longer reports %s, so its share of the "
+                 "gate residual reads as zero rather than as unmeasured "
+                 "(AGENTS.md 3.7)." % field)
+    # Every stage reports its own, because the stages do different work:
+    # patch_ko hashes crash_dump64 and evaluates the vendor provenance,
+    # patch_libc and patch_cxx each hash one ~1 MB artefact. One combined
+    # number could not tell a slow provenance from a slow hash.
+    for tag in ('"GK"', '"GL"', '"GX"'):
+        if 'GATE_TAG = ' + tag not in exp_loop:
+            fail("stage tag %s is gone from the gate cost, so one of the three "
+                 "stages no longer reports where its gate time went "
+                 "(AGENTS.md 3.2 applies to the measurement too)." % tag)
+    if exp_loop.count("report_gate_cost(reporter, GATE_TAG") != 3:
+        fail("the gate cost is not reported by all three page-cache stages. "
+             "A stage that does not report is a stage whose gates are "
+             "unmeasured, and patch_ko is the one that does the most work.")
+    # The wrappers are what make the refusal paths count too: gate_hash has
+    # five exits and gate_vendor_provenance three, so a span per return would
+    # stop counting the moment someone adds a sixth.
+    for fn in ("gate_hash_inner", "gate_vendor_provenance_inner"):
+        if "static int %s(" % fn not in exp_loop:
+            fail("%s is gone, so its cost is timed per return path instead of "
+                 "around the whole call - and a new refusal path would "
+                 "silently stop being counted." % fn)
+    # The one thing this measurement must never become.
+    gate_region = exp_loop.split("struct GateCost", 1)[-1]
+    for banned in ("g_gate.hash_ns >", "g_gate.prov_ns >", "g_gate.prop_ns >",
+                   "g_gate.hash_ns <", "g_gate.prov_ns <", "g_gate.prop_ns <"):
+        if banned in gate_region:
+            fail("a gate compares its own cost (%s). A verdict that depends on "
+                 "how fast the device is, is not a verdict (AGENTS.md 2)."
+             % banned)
+
+    if 'execl(kCrashDump, "crashdump64", "loop"' not in exp_loop:
+        fail("the loop-mode exec is gone; patch_file would be back to one "
+             "clone+execl+waitpid per four bytes.")
+    if '"HL on=1"' not in exp_loop or '"HL on=0"' not in exp_loop:
+        fail("the HL marker no longer says whether the loop served the writes. "
+             "`WC h=` says the exec path was NEEDED, which is a different fact "
+             "(AGENTS.md 3.7).")
+
+    # The acknowledgement is what waitpid used to provide. Without it the parent
+    # drains a pipe holding 24 bytes plus however far the kernel got.
+    if "if (ack != 'S') {" not in exp_loop:
+        fail("helper_loop_write no longer requires an explicit 'S'. Anything "
+             "weaker lets the parent splice out a partially filled pipe.")
+    if "char ack = (s == 16) ? 'S' : 'E';" not in helper_src:
+        fail("the helper no longer answers 'S' only for exactly 16 bytes; a "
+             "short splice would be reported as a completed write.")
+
+    # The helper must die with its parent, and that depends on four closes.
+    #
+    # Scoped to the CHILD block and to the PARENT block separately, because a
+    # first version of this looked the closes up anywhere in the function and
+    # passed with the child's close deleted: the same text appears in the two
+    # error paths, so three of four occurrences satisfied it. Found by deleting
+    # the one that matters.
+    loop_fn = exp_loop.split("static int helper_loop_start", 1)[-1].split(
+        "static int helper_loop_write", 1)[0]
+    parts = loop_fn.split("} else if (pid == 0) {", 1)
+    if len(parts) != 2:
+        fail("helper_loop_start no longer forks a child the way the audit can "
+             "locate; the close discipline below cannot be checked.")
+    child, parent = parts[1].split("execl(", 1)
+    for closed, where, why in (
+        ("close(ctrl[1]);", child, "a writer left open in the helper's own "
+            "table would keep its read from ever seeing EOF, so the helper "
+            "would outlive the patch holding the vendor file open"),
+        ("close(ack[0]);", child, "the helper must not hold a reader on its "
+            "own acknowledgement pipe"),
+        ("close(ctrl[0]);", parent, "the parent must drop the helper's "
+            "control end"),
+        ("close(ack[1]);", parent, "while the parent holds a writer on the "
+            "acknowledgement pipe, a dead helper leaves the parent's read "
+            "blocked instead of returning EOF, and a bounded failure is the "
+            "whole point of reading it"),
+    ):
+        if closed not in where:
+            fail("helper_loop_start no longer performs %s on the %s side: %s."
+                 % (closed, "child" if where is child else "parent", why))
+    if "close(hl->ctrl_w);" not in exp_loop:
+        fail("helper_loop_close no longer closes ctrl_w, which is the only "
+             "thing that ends the helper.")
+
+    # read_exact exists and loops. A single read would desync the stream.
+    if "static long read_exact(" not in helper_src:
+        fail("read_exact is gone from the helper; a short read on the control "
+             "pipe would be acted on as a whole offset.")
+    rx = helper_src.split("static long read_exact(", 1)[1].split("\n}", 1)[0]
+    if "while (got < n)" not in rx or "got +=" not in rx:
+        fail("read_exact no longer accumulates across short reads. A pipe read "
+             "may return short, and acting on half an offset writes the wrong "
+             "word into the page cache while still reporting 16 bytes.")
+
+    # A live loop must dominate the exec path: in that state file_fd is -1.
+    inner = exp_loop.split("static int do_one_write_inner", 1)[1]
+    if inner.find("if (hl) {") < 0 or inner.find("if (hl) {") > inner.find(
+            "} else if (use_helper) {"):
+        fail("do_one_write_inner no longer checks hl before use_helper. With a "
+             "loop running, file_fd is -1 and the other branches would splice "
+             "from a closed descriptor.")
+
+    if "test_helper_loop.c" not in run_tests_src:
+        fail("tools/tests/run_tests.sh no longer runs the loop protocol test.")
+
+    # The post-root wait reports WHAT it waited for, not only how long.
+    #
+    # Kotlin cannot be compiled here (AGENTS.md 5), so the shape is guarded
+    # statically. It is one edit from silently reverting to a bare duration:
+    # 398 ms, 986 ms and 1 235 ms were measured across three boots with nothing
+    # able to say what the time went to, because the reasons went to host.log
+    # alone and that boot's logcat had rotated by collection.
+    coord = dfr_source("DfrRootCoordinator.kt")
+    svc = dfr_source("DfrEarlyRootService.kt")
+    if "): PostRootWait {" not in coord:
+        fail("awaitPostRootComplete no longer returns PostRootWait; a bare "
+             "Boolean cannot carry what the wait was spent on.")
+    for field in ("val postRootWaitMs: Long", "val postRootWaitProfile: String"):
+        if field not in coord:
+            fail("DfrRootCoordinator.Result no longer declares %r." % (field,))
+    if "waited_on=${result.postRootWaitProfile}" not in svc:
+        fail("STEP_POST_ROOT_COMPLETE no longer traces waited_on. The profile "
+             "exists only to reach a durable record; computing it and dropping "
+             "it is the same as not computing it.")
+    if "wait_ms=${result.postRootWaitMs}" not in svc:
+        fail("STEP_POST_ROOT_COMPLETE no longer traces wait_ms.")
+    # A pending reason is free text from PostRootStatus and shares a record with
+    # fields separated by whitespace and '='. It must not be able to forge one.
+    strip = [ln for ln in coord.splitlines() if "lastReason.replace(Regex(" in ln]
+    if len(strip) != 1:
+        fail("the pending reason is no longer stripped before being written into "
+             "the wait profile; it is free text from PostRootStatus sharing a "
+             "record whose fields are separated by whitespace and '='.")
+    else:
+        # Matched by character rather than by the escaped regex text, because a
+        # first attempt at this guard compared against one backslash where the
+        # Kotlin correctly has two and failed on correct code.
+        cls = strip[0].split("Regex(", 1)[1]
+        for ch in (";", "=", "s", "t"):
+            if ch not in cls.split(")", 1)[0]:
+                fail("the wait profile's reason stripping no longer covers %r, "
+                     "which can forge a field boundary in the trace." % (ch,))
+        if '"_"' not in strip[0]:
+            fail("the wait profile's reason stripping no longer replaces with "
+                 "'_'; an empty replacement would join two reasons into one.")
+
+    # The descriptor-passing helper: one exec per patch instead of 1 648.
+    #
+    # Three properties, because losing any one of them silently restores the
+    # 1 648-exec path or, worse, keeps the fast path while the fallback rots:
+    #  - the helper is asked ONCE, outside the write loop. A call inside it is
+    #    the thing this replaced;
+    #  - the loop's flag is its own variable, so a refused `fd use` falls back to
+    #    byte-for-byte the proven path rather than a reinterpretation of the
+    #    caller's parameter;
+    #  - the fallback is a FALLBACK. helper_open_target may not refuse the
+    #    patch: whether crash_dump64 may pass a descriptor to this domain is not
+    #    knowable offline, and the bytes written are identical either way, so
+    #    this decides a cost and never a permission (AGENTS.md 2).
+    if 'execl(kCrashDump, "crashdump64", "fd", target_lib_path, NULL)' not in writecost_src:
+        fail("exp.c no longer invokes the helper in fd mode; that single exec is "
+             "what replaced 1 648 clone+execl+waitpid round trips, measured at "
+             "827 ms cool and 1 893 ms hot.")
+    if "int loop_helper = use_helper;" not in writecost_src:
+        fail("patch_file no longer keeps its own loop_helper; the write loop must "
+             "not reinterpret the caller's use_helper, or the fallback stops "
+             "being byte-for-byte the proven path.")
+    if "do_one_write(&ch, hlp, file_fd, off, spi, loop_helper, &cost)" not in writecost_src:
+        fail("the write loop no longer passes hlp and loop_helper together. "
+             "Passing use_helper there would exec per four bytes even after the "
+             "descriptor arrived, and dropping hlp would exec even with the "
+             "loop helper running.")
+    helper_fn = writecost_src.split("static int helper_open_target(", 1)
+    if len(helper_fn) != 2:
+        fail("exp.c no longer defines helper_open_target.")
+    else:
+        body = helper_fn[1].split("\nstatic ", 1)[0]
+        if "return -1;" not in body:
+            fail("helper_open_target no longer returns -1; every failure in it "
+                 "must mean 'use the per-write exec', never a refusal.")
+        # `_exit` is deliberately NOT banned here: the cloned child must call
+        # it rather than return, because CLONE_VM means a return would run the
+        # parent's code in the child. An earlier draft of this guard banned it
+        # across the whole function and failed on that correct code.
+        for word in ("abort(", "REFUS", "_exit(0)"):
+            if word in body:
+                fail("helper_open_target references %r. It decides a cost, not a "
+                     "permission: fd use between crash_dump64 and this domain is "
+                     "not knowable offline, so a failure there falls back to the "
+                     "proven path (AGENTS.md 2)." % (word,))
+    # A test nothing runs is not a gate, and dfr_scm.h claims this one runs.
+    suite = open(os.path.join(ROOT, "tools", "tests", "run_tests.sh")).read()
+    for t in ("tools/tests/splice_syntax_check.sh", "tools/tests/test_dfr_scm.c"):
+        if t not in suite:
+            fail("run_tests.sh no longer runs %s. Both of these existed, passed "
+                 "and were called by nothing; dfr_scm.h states in its own comment "
+                 "that the round trip is tested." % (t,))
+
+    # The backoff's two numbers are the only thing that distinguishes "the
+    # kernel needed a second trigger" from "the kernel needed more time", and
+    # those readings send the next change to opposite places (AGENTS.md 3.7).
+    # The table is checked for its 500 ms tail because that tail is the timing
+    # this device has always worked with: shortening it turns a fallback into a
+    # shorter wait tried eight times.
+    settle = re.search(r"static const useconds_t kSettleUs\[8\]\s*=\s*\{([^}]*)\}",
+                       writecost_src)
+    if not settle:
+        fail("exp.c no longer declares kSettleUs[8]; the trigger backoff is what "
+             "measures the settle time instead of guessing it.")
+    else:
+        vals = [v.strip() for v in settle.group(1).split(",") if v.strip()]
+        if len(vals) != 8:
+            fail("kSettleUs declares %d entries for a loop bounded at 8; the "
+                 "mismatch reads past the table." % (len(vals),))
+        elif vals[-4:] != ["500000"] * 4:
+            fail("kSettleUs no longer ends in four 500000 entries (%r). That tail "
+                 "is the timing this device has always worked with, and it is "
+                 "the fallback the backoff is allowed to be fast in front of."
+                 % (vals[-4:],))
+        elif [int(v) for v in vals] != sorted(int(v) for v in vals):
+            fail("kSettleUs is not non-decreasing (%r); a backoff that shrinks "
+                 "cannot bound the settle time it is meant to measure." % (vals,))
+    # The bound moved from the loop header to the FIRING phase when the loop was
+    # split, boot 66e4cb3c. It is still a bound on attempts, and still exactly
+    # the size of the table, so the check follows the shape rather than retiring.
+    if "fired >= (int) (sizeof kSettleUs / sizeof kSettleUs[0])" not in writecost_src:
+        fail("the firing phase is no longer bounded by kSettleUs's own size; "
+             "kSettleUs[8] is sized for exactly that bound, and an unbounded "
+             "firing phase keeps spawning stage-1 attempts that O_EXCL refuses.")
+
+    # The two phases are the point, and either one collapsing back into the other
+    # restores the defect: firing after the mutex is claimed spends attempts that
+    # provably cannot run stage 2 (boot 66e4cb3c spent four that way), and a
+    # budget that is not a CUMULATIVE ceiling is the 38% cut this reversed.
+    # Anchored on kBudgetUs, which only this loop declares: exp.c has an earlier
+    # `for (;;)` at the helper loop, and anchoring on that scanned from there and
+    # swept the JNI wrapper's own legitimate call.
+    loop_body = writecost_src.split("static const unsigned kBudgetUs", 1)
+    if len(loop_body) < 2:
+        fail("kBudgetUs is gone; the phase checks below would scan the wrong "
+             "region")
+
+    # Scoped to the loop, because the FAIL verdicts below it also open with
+    # `if (mark == 1) {` and an unscoped check is satisfied by one of those while
+    # the loop fires straight past the mutex - found by a negative test that did
+    # not fire, the third time that scoping mistake surfaced in this file.
+    trigger_loop = loop_body[1].split("[DFR][BOOTSTRAP] FAIL markers", 1)[0] \
+        if len(loop_body) > 1 else ""
+    if "if (mark == 1) {" not in trigger_loop \
+            or "settled_us >= kBudgetUs" not in trigger_loop:
+        fail("the trigger loop no longer switches to poll-only once /dev/df is "
+             "claimed, or no longer bounds the poll phase by cumulative settle; "
+             "both are what keeps the worst case at the historical budget while "
+             "firing stays bounded by the ramp.")
+    # Every firing round must still report its markers. The poll rounds report
+    # only transitions, to hold logcat volume down, and that condition is the one
+    # place where "firing" could be dropped and leave the attempts themselves
+    # silent - which is the measurement, not the noise.
+    if "if (firing || mark1 != seen1" not in trigger_loop:
+        fail("the marker line is no longer unconditional on a firing round; a "
+             "poll phase may report only transitions, but an attempt that "
+             "reports nothing is an attempt with no result.")
+    if '[DFR][MARKER] df=%d helper=%d ns=%d bind=%d exec_fail=%d' \
+            not in writecost_src:
+        fail("exp.c no longer emits the five-field marker line; the markers are "
+             "the only evidence the shipped payload produces, since DEBUG_LOG is "
+             "compiled out of stage1.S.")
+
+    if "static const unsigned kBudgetUs = 8000000u;" not in writecost_src:
+        fail("kBudgetUs is not 8 000 000 us; that is the cumulative settle the "
+             "flat-500 loop had before 13d00c8 cut it to 4 920 ms, and the "
+             "restoration is the whole point of the phase split.")
+    # Scoped to the loop body: Java_..._createOrphanProcess is a legitimate caller
+    # and an unscoped search finds it, which is the same mistake as the
+    # whole-file pin guard that passed on execPinnedDaemon's own call.
+    elif "createOrphanProcess();" in loop_body[1].split("if (firing) {", 1)[0]:
+        fail("createOrphanProcess is reached in the trigger loop outside the "
+             "firing branch; a poll round that fires is an attempt O_EXCL "
+             "refuses, counted as an attempt.")
+
+    # The TRIG fail triplet is emitted at every one of the four exits that can
+    # end the loop without success, and a per-site removal is the realistic
+    # regression: a single-occurrence check is satisfied by any one survivor, so
+    # these carry a required count instead. Negative-tested per site.
+    for field, least in (("TRIG fail fired=%u", 4), ("TRIG fail polls=%u", 4),
+                         ("TRIG fail t_ms=%u", 4)):
+        got = writecost_src.count('REPORTLN("%s' % field)
+        if got < least:
+            fail("exp.c emits %r at %d of the %d loop exits that fail; each exit "
+                 "needs it, or a reader cannot tell whether the run ran out of "
+                 "attempts or out of time." % (field, got, least))
+
+    for field in ("WC n=%u h=%u", "WC s_us=", "WC h_us=", "WC r_us=", "WC t_us=",
+                  "TRIG ok i=%u", "TRIG ok t_ms=%u", "TRIG ok polls=%u"):
+        if ('REPORTLN("%s' % field) not in writecost_src:
+            fail("exp.c no longer emits %r; the write-cost split is how the "
+                 "early-window deficit gets attributed to setup, helper or the "
+                 "primitive itself." % (field,))
+    # Boot f8c1bb89 lost every number to profileLabel's 28-character truncation
+    # because the first version put them all on one line. Each value therefore
+    # gets its own REPORTLN, and a line that could exceed the limit is the same
+    # defect returning.
+    for line in writecost_src.splitlines():
+        if not any(('REPORTLN("%s ' % t) in line for t in ("WC", "TRIG", "HF")):
+            continue
+        body = line.split('REPORTLN("', 1)[1].split('"', 1)[0]
+        # Widest a %llu/%u can render, plus the literal text around it.
+        # Worst case the FORMAT can render, not the value we expect: %d is
+        # "-2147483648", eleven characters. Sizing this to predicted values is
+        # how boot f8c1bb89's numbers were lost in the first place.
+        widest = len(body.replace("%llu", "9" * 20).replace("%u", "9" * 10)
+                     .replace("%d", "-" + "9" * 10)
+                     .replace("%ld", "-" + "9" * 19).replace("%lu", "9" * 20))
+        if widest > 28:
+            fail("exp.c emits a WRITECOST line that can reach %d characters "
+                 "(%r). DfrRootCoordinator.profileLabel truncates each mark at "
+                 "28, which is how boot f8c1bb89 came back with the tag and no "
+                 "numbers. One value per line, short enough to arrive."
+                 % (widest, body))
+    for n, line in enumerate(writecost_src.splitlines(), 1):
+        if "cost->" not in line and "cost." not in line:
+            continue
+        if "REPORTLN" in line or "WRITECOST" in line:
+            continue
+        for verb in ("return", "goto ", "_exit", "abort"):
+            if verb in line:
+                fail("exp.c:%d lets the write-cost probe decide control flow "
+                     "(%r). It measures and nothing more; a diagnostic that can "
+                     "abort a page-cache write is worse than the thing it "
+                     "diagnoses (AGENTS.md 3.6.1)." % (n, verb))
+
     if "EarlyRootPolicy.profileWindow(" not in coord_src:
         fail("DfrRootCoordinator no longer applies the host-tested retention "
              "window; a leading cap loses the trigger loop, which is the only "
@@ -4170,6 +4795,37 @@ def audit(json_mode=False):
                  "per boot by construction and Auto Root's trigger owns the budget "
                  "for the rest of the boot" % forbidden)
 
+    # Queue position, and the one JobInfo lever this job can legally pull. The
+    # callback's measured arrival spread 14 470-17 127 ms across five boots while
+    # the firmware completed its boot in 16 348-19 045 ms, so the ranges overlap
+    # and 2f419930 lost by 382 ms. 628 persisted jobs were registered at boot.
+    #
+    # It must stay a priority and never become setExpedited: AOSP's
+    # JobInfo.enforceValidity() throws "An expedited job cannot have a time delay"
+    # on the minimum latency AND "An expedited job cannot have a deadline" on the
+    # override deadline, so the call would throw at arm time and the catch would
+    # report EARLY_ROOT_NOT_ARMED - the floor and the ceiling are both load-bearing
+    # and are not for sale.
+    if "setPriority(JobInfo.PRIORITY_HIGH)" not in code_only(early_root_arm_src):
+        fail("the early-root dispatching job no longer asks for PRIORITY_HIGH; it "
+             "competes with hundreds of persisted jobs for a window measured in "
+             "hundreds of milliseconds")
+    if "Build.VERSION.SDK_INT >= 33" not in code_only(early_root_arm_src):
+        fail("setPriority is API 33 and minSdk is 32; the early-root arming must "
+             "keep its version guard or arming throws on an older platform")
+    for src_name in ("DfrEarlyRoot.kt", "DfrEarlyBootProbe.kt"):
+        if "setExpedited" in code_only(dfr_source(src_name)):
+            fail("%s calls setExpedited; with a minimum latency and an override "
+                 "deadline AOSP refuses that JobInfo twice over, so arming would "
+                 "fail outright" % src_name)
+    # The probe is an instrument. Its series is only comparable to itself, and it
+    # was never a priority-matched proxy for the dispatching job anyway - it
+    # carries no deadline. Giving it the same priority would silently rebase the
+    # measurement that found the early window.
+    if "setPriority" in code_only(dfr_source("DfrEarlyBootProbe.kt")):
+        fail("DfrEarlyBootProbe sets a job priority; the probe measures arrival "
+             "and must not have its own arrival moved (AGENTS.md 3.11)")
+
     # Arming: one cycle at a time, bound to the component and to this build.
     for required in ("setPersisted(true)", "setMinimumLatency(MINIMUM_LATENCY_MS)",
                      "forNamespace(NAMESPACE)", "getPendingJob(JOB_ID)",
@@ -4545,6 +5201,178 @@ def audit(json_mode=False):
         fail("arming schedules the job before checking the early-load "
              "allowlist; a suspended artefact would leave a pending job behind")
 
+    # --- the standing enablement (2026-12-19 owner decision) ----------------
+    #
+    # Four properties, guarded here because the Kotlin that carries them needs
+    # an Android runtime and cannot be unit-tested (AGENTS.md 5). Each is one
+    # edit away from turning "the device re-arms itself" into "the device arms
+    # itself", which is a different and much larger claim.
+    #
+    #  1. a re-arm goes through the ORDINARY arming. A second arming path would
+    #     be a second place every gate has to be remembered (3.2);
+    #  2. the identity verdict is taken BEFORE the arming, not after;
+    #  3. the enablement is read on the way to an arming and by NOTHING on the
+    #     way to a run - so a device holding one and no valid arm record is not
+    #     armed, exactly as before;
+    #  4. the re-arm point is shutdown, not boot. JobScheduler persists a
+    #     minimum latency as an RTC bound, so an arming refreshed early in the
+    #     boot has its latency consumed by the uptime that follows and the next
+    #     boot's callback lands outside the early window - the 2026-10-13
+    #     failure, reproduced on purpose.
+    if "fun rearmForNextBoot(" not in early_root_arm_src:
+        fail("DfrEarlyRoot.rearmForNextBoot is gone; the standing enablement "
+             "then has no action, and the row would report ON over a feature "
+             "that never re-arms")
+    rearm_order = order(early_root_arm_src,
+                        "EarlyRootPolicy.evaluateRearm(",
+                        "if (!verdict.allow)",
+                        # The re-arm's own call, named by the argument only it
+                        # passes: `val armLine = arm(context,` also appears in
+                        # enablePersistent, EARLIER in the file, so the plain
+                        # spelling made this ordering assertion compare the
+                        # wrong call and fail on correct code.
+                        "EarlyRootPolicy.parsePersistent(enableRecord)?.softReboot")
+    if rearm_order is None or rearm_order != sorted(rearm_order):
+        fail("the re-arm does not evaluate the standing enablement before "
+             "arming; the identity comparison that binds build, firmware and "
+             "artefact would then run after the job was scheduled, or not at "
+             "all")
+    if "EarlyRootPolicy.evaluateRearm(" not in early_root_arm_src:
+        fail("the re-arm no longer consults EarlyRootPolicy.evaluateRearm; the "
+             "three suspensions the owner chose are enforced nowhere else")
+    # The enablement must not be consulted by the ARMING ITSELF either: arm()
+    # is reached from the button too, and a standing record that could satisfy
+    # one of arm()'s own gates would make the button weaker than it is now.
+    arm_body = early_root_arm_src.split("fun enablePersistent(")[0]
+    if "readEnable()" in arm_body:
+        fail("arm() reads the standing-enablement record; the enablement may "
+             "only decide WHETHER a re-arm happens, never satisfy any gate the "
+             "arming or the button already enforces")
+    # And no dispatch source may read it at all (property 3).
+    for name in ("DfrEarlyRootDispatch.kt", "DfrEarlyRootJobService.kt",
+                 "DfrEarlyRootService.kt", "DfrRootCoordinator.kt",
+                 "DfrAutoRootService.kt", "DfrSoftRebootReceiver.kt"):
+        body = code_only(dfr_source(name))
+        for token in ("readEnable(", "ENABLE_PATH", "parsePersistent(",
+                      "evaluateRearm("):
+            if token in body:
+                fail("%s references the standing enablement (%s); a standing "
+                     "authorisation that can reach the RUN is the persistent "
+                     "override 3.6 forbids, under another name"
+                     % (name, token))
+    boot_receiver_src = code_only(dfr_source("DfrBootReceiver.kt"))
+    if "rearmForNextBoot(" not in boot_receiver_src:
+        fail("no shipped source re-arms the early window; the standing "
+             "enablement would be recorded and never acted on")
+    # Shutdown, and not BOOT_COMPLETED (property 4). The test is on the ACTION
+    # that reaches the re-arm, because that is the thing a well-meaning change
+    # ("just re-arm as soon as we boot") would move.
+    if "Intent.ACTION_SHUTDOWN" not in boot_receiver_src:
+        fail("the re-arm is not triggered by ACTION_SHUTDOWN; an arming "
+             "refreshed early in the boot has its persisted minimum latency "
+             "consumed by the uptime that follows, and the next boot's callback "
+             "lands outside the early window (the 2026-10-13 failure)")
+    rearm_guard = order(
+        boot_receiver_src,
+        "if (action == Intent.ACTION_SHUTDOWN || action == ACTION_REBOOT)",
+        "if (action != Intent.ACTION_BOOT_COMPLETED &&")
+    if rearm_guard is None or rearm_guard != sorted(rearm_guard):
+        fail("the shutdown branch is not handled before the boot-action filter; "
+             "ACTION_SHUTDOWN would be rejected as an unexpected action and the "
+             "device would silently stop re-arming")
+    rearm_fn = boot_receiver_src.split("private fun rearmForNextBoot(")
+    if len(rearm_fn) < 2:
+        fail("DfrBootReceiver.rearmForNextBoot is gone; the shutdown branch "
+             "then names a handler that does not exist")
+    elif "ACTION_BOOT_COMPLETED" in rearm_fn[1].split("private fun ")[0]:
+        fail("the re-arm handler references BOOT_COMPLETED; re-arming at boot "
+             "spends the job's persisted latency on the uptime that follows "
+             "(the 2026-10-13 failure)")
+    # The shutdown broadcast reaches a MANIFEST receiver only before Android 9.
+    # The Intent reference: "As of Build.VERSION_CODES.P this broadcast is only
+    # sent to receivers registered through Context.registerReceiver". This app
+    # targets API 36, so without the runtime registration the standing
+    # enablement re-arms on a reboot at best - and on the owner's device the only
+    # unattended shutdown is the battery cutoff, which is a shutdown and not a
+    # reboot, so the feature would work only in the reboots taken to test it.
+    # Raised by an automated review of PR #108; the first answer to it declined
+    # on the premise that a registration needs a long-lived component, which is
+    # false here because the manifest declares android:process="system" and the
+    # code runs inside system_server.
+    boot_recv_src = code_only(dfr_source("DfrBootReceiver.kt"))
+    if "fun ensureShutdownReceiverRegistered(" not in boot_recv_src:
+        fail("DfrBootReceiver no longer registers for the shutdown broadcast at "
+             "run time; the manifest filter does not receive ACTION_SHUTDOWN on "
+             "API 28+, so the standing enablement would not re-arm on a "
+             "discharge or a power-off")
+    if "ensureShutdownReceiverRegistered(context)" not in boot_recv_src:
+        fail("ensureShutdownReceiverRegistered is never called from the boot "
+             "path; a registration function nothing invokes is the same as no "
+             "registration")
+    if "registerReceiver(shutdownReceiver" not in boot_recv_src:
+        fail("the runtime shutdown registration does not register "
+             "shutdownReceiver; the object the filter is attached to is what "
+             "decides whether the broadcast arrives")
+    # The registered receiver must BE this class, not a second one carrying its
+    # own copy of the once-per-shutdown guard and the policy call (3.2).
+    if "private val shutdownReceiver = DfrBootReceiver()" not in boot_recv_src:
+        fail("the runtime shutdown receiver is not an instance of "
+             "DfrBootReceiver; a separate receiver class is a second place the "
+             "re-arm guard and EarlyRootPolicy.evaluateRearm have to be "
+             "remembered")
+    # Two deliveries, one re-arm. The guard is what keeps a reboot that sends
+    # both from spending the ten-second window twice.
+    if "rearmAttempted.compareAndSet(false, true)" not in boot_recv_src:
+        fail("the once-per-shutdown guard is gone while two deliveries route to "
+             "the same handler; a reboot that sends both would re-arm twice in "
+             "a window that has time for neither")
+    for action in ("Intent.ACTION_SHUTDOWN", "ACTION_REBOOT"):
+        if "addAction(%s)" % action not in boot_recv_src:
+            fail("the runtime shutdown filter does not carry %s" % action)
+    # Withdrawal has to remove BOTH halves, and the standing record first: the
+    # reverse order fails to "disarmed, still standing-enabled", which re-arms
+    # itself at the next shutdown and never stops.
+    disable_order = order(early_root_arm_src,
+                          "fun disablePersistent(",
+                          "EarlyRootStore.deleteEnable()",
+                          "val disarmLine = disarm(context)")
+    if disable_order is None or disable_order != sorted(disable_order):
+        fail("disablePersistent does not withdraw the standing record before "
+             "the live arming; interrupted in the other order it leaves a "
+             "device that keeps re-arming with no record the owner can see")
+    # And all three entry points have to take the SAME monitor. MainActivity
+    # runs each of them on its own background thread, so Arm and Disarm can be
+    # in flight together; with the withdrawal unsynchronised the interleaving is
+    # "Disarm deletes the record, reports WITHDRAWN, the in-flight enable writes
+    # it back", and the owner is told the device stopped re-arming itself while
+    # the file that drives the re-arm is on disk. Reported by an automated
+    # review of PR #108 and confirmed - disablePersistent was the one of the
+    # three without the annotation. A withdrawal the device ignores is worse
+    # than one that fails loudly, which is why this is a guard and not a
+    # comment.
+    for fn in ("enablePersistent", "disablePersistent", "rearmForNextBoot"):
+        head = early_root_arm_src.split("fun %s(" % fn)
+        if len(head) != 2:
+            fail("DfrEarlyRoot.%s is gone or is declared more than once; the "
+                 "standing enablement's entry points are what this guard "
+                 "counts" % fn)
+        # The window is the line IMMEDIATELY before the declaration, not the
+        # whole prefix: `early_root_arm_src` has had its comments stripped, so
+        # anchoring on the KDoc's `*/` matched nothing and the "window" became
+        # every line above - which holds some other function's @Synchronized and
+        # made this assertion unfailable. Caught by removing the annotation and
+        # watching the audit still pass (AGENTS.md 5: a gate that cannot fail is
+        # not a gate).
+        elif head[0].rstrip().rsplit("\n", 1)[-1].strip() != "@Synchronized":
+            fail("DfrEarlyRoot.%s is not @Synchronized; Arm, Disarm and the "
+                 "shutdown re-arm run on independent threads, so one of them "
+                 "outside the monitor can report a standing state the file on "
+                 "disk contradicts" % fn)
+    if "btnDisarmEarlyRoot" not in code_only(dfr_source("MainActivity.kt")):
+        fail("there is no control that withdraws the standing enablement; an "
+             "automatic capability the owner can only switch off by editing a "
+             "file in /data/system is not one they control")
+
     # --- the native transport's load is re-attemptable, success is not -------
     # `by lazy` cached the FIRST answer for the life of system_server, so one
     # failure was a failure for the whole boot. The DZIF policy read of
@@ -4566,7 +5394,18 @@ def audit(json_mode=False):
         fail("RootTransport.libraryLoaded is no longer a function, so a caller "
              "cannot get a fresh attempt after the one that failed")
     load_fn = transport_src[transport_src.find("private fun libraryLoaded("):]
-    load_fn = load_fn[:load_fn.find("\n    private fun ", 1)] or load_fn
+    # Bound the slice at the function's OWN closing brace. It used to run to the
+    # next `private fun` at object indent, which is ~290 lines further down and
+    # swept up every class between: the Thread.sleep/while/for checks below then
+    # answered for code they do not govern, and passed only because none of it
+    # happened to loop. A guard that proves something other than what it claims is
+    # the defect this file exists to catch.
+    load_fn_end = load_fn.find("\n    }\n")
+    if load_fn_end < 0:
+        fail("RootTransport.libraryLoaded has no recognisable end; the loop and "
+             "sleep checks below would silently scan the rest of the file")
+    else:
+        load_fn = load_fn[:load_fn_end]
     if "if (libraryLoadedOnce) return true" not in load_fn:
         fail("RootTransport re-walks the loader after a SUCCESSFUL load; the "
              "success is the half that must be remembered")
