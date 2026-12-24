@@ -1698,3 +1698,61 @@ observed by eye, an exposure figure is a band, not a number.
 The restarted animation started at 05.751 and read
 `service.bootanim.exit = 1` at 18.518, ending on its own after 12.8 s —
 consistent with the 10.8 s of the previous boot.
+
+## The phase split's own evidence — boot `f8ccd848` (2026-12-23 23:57)
+
+An early dispatch that succeeded end to end, and the first capture that answers
+the question the backoff was built to ask.
+
+| | |
+|---|---|
+| trigger | `job`, `bound_elapsed_ms=16655`, `claim_elapsed_ms=16948` |
+| readiness | `NETWORKSTACK_READY` at 16 718, ready at 16 944, `waited_ms=226`, 1 sweep |
+| dispatch → transaction 5 | 16 953 → 17 381 = **428 ms** |
+| native | `native_ms=775`, `TRIG ok i=1`, `TRIG ok t_ms=180` |
+| post-root | `pre_closeout_ms=858 enforce_ms=0 total_ms=858`, `transport_fix=kdp-cred-1`, `selinux=1` |
+| soft reboot | dispatched 18 966; firmware registered `"CAUSE":"reboot","STACK":"dfreroot-early-root"` ≈ 400 ms later |
+| after restart | `POST_EXEC=PASS … process=REPLACED`, then `SETTLE … post=BOOT_HEALTH_CONVERGED` |
+| incident | none; `phase=COMPLETE attempts=1 native_started=1` |
+| thermal at collection | `Thermal Status: 2`, SKIN 42.0 (`mStatus=2`), AP 49.7/55.4 |
+
+### What it establishes about the trigger loop
+
+The marker samples were `df=1 helper=0` after attempt 0 and `df=1 helper=1 …`
+after attempt 1. So attempt 0 claimed `/dev/df` and stage 2 was already in
+flight; attempt 1 fired a second orphan that `O_EXCL` could not let run stage 1,
+and the only thing it contributed was its 60 ms of settle, during which the
+stage 2 from attempt 0 finished.
+
+That is the distinction the backoff comment says the measurement exists for -
+"the kernel needed more TIME" versus "it needed a SECOND TRIGGER" - and the
+pre-split loop could not make it, because it fired on every iteration and
+therefore counted a wait as an attempt. Under the phase split the same run reads
+`TRIG ok i=0` with `TRIG ok polls=1`: time, not a second trigger. The outcome is
+unchanged; what changed is that the log now says which of the two it was.
+
+### What it does not establish
+
+The three ci.109 short-circuit signatures are **not answerable from this
+archive**. `DfrSoftRebootReceiver` reports its phases through
+`AutoRootStore.traceSoftReboot`, which writes
+`/data/system/dfreroot-softreboot-trace`, and this collector did not fetch that
+file; `earlyroot_collect_pass.sh` always has. The logcat in the same archive
+cannot stand in for it - its main buffer demonstrably covers 23:57:48 onward and
+contains no `[DFR][SOFT_REBOOT]` line at all, which is itself unexplained and
+left as an open reading rather than attributed.
+
+So the ~400 ms dispatch-to-reboot interval, against 864 ms on `b347f619`, is
+recorded as **measured and unattributed**. It is consistent with the short
+circuit having removed the cold read of `/data/adb/ksud`, and nothing here
+proves that was the cause. The collector now fetches the three soft-reboot
+records, so the next run can decide it.
+
+### Cross-boot timing, and why it is not a gradient
+
+`GK gh_us` was 15 981 here against a 10 550 cool-boot baseline (1.5x), while
+`WC h_us` was 204 414 - the **highest** of any boot on record, against 106 817 at
+baseline. Gate hashing and the helper write path did not move together, so
+"degradation" is not one quantity and a single multiplier must not be quoted for
+a boot. `Thermal Status: 2` here with the fastest dispatch yet is the same
+caution from the other direction.

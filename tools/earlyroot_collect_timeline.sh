@@ -116,6 +116,18 @@ done
 cat /data/system/dfreroot-post-root > "$DIR/41_post_root.txt" 2>> "$DIR/_stderr.txt"
 echo "[41_post_root.txt exit_status=$?]" >> "$OUT"
 
+# The soft-reboot records. earlyroot_collect_pass.sh has always fetched these and
+# this collector never did, which boot f8ccd848 made expensive: that run chained
+# the soft reboot, executed it and came back converged, and the archive could not
+# say which daemon the precheck chose or how long the grant took - the step-by-step
+# record AGENTS.md 3.6.1 exists for was on the device and simply not collected.
+# The receiver emits the phases through traceSoftReboot, not through logcat, so
+# the logcat in this same archive cannot stand in for it.
+for p in softreboot-trace softreboot-lock softreboot-health; do
+    cat "/data/system/dfreroot-$p" > "$DIR/42_${p#softreboot-}.txt" 2>> "$DIR/_stderr.txt"
+    echo "[42_${p#softreboot-}.txt exit_status=$?]" >> "$OUT"
+done
+
 # --- the filtered timeline ----------------------------------------------
 # Only the lines the budget is computed from. Kept as its own small file so the
 # archive is readable without unpacking 33 MB.

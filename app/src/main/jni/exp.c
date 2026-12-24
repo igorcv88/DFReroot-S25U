@@ -2325,7 +2325,8 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
     /*
      * A backoff that MEASURES the settle time instead of guessing it twice.
      *
-     * The loop both waits and re-triggers - `createOrphanProcess()` runs every
+     * The loop waits and re-triggers - `createOrphanProcess()` runs every FIRING
+     * iteration; see the phase split below for why it stopped running on every
      * iteration - so "it worked on the second try" has two possible causes with
      * two opposite fixes: the kernel needed more TIME, or it needed a SECOND
      * TRIGGER. A flat 500 ms answers neither, and a flat 30 ms would fix one
@@ -2343,21 +2344,91 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
      * send the next change to different places, so they are kept apart
      * (AGENTS.md 3.7) rather than collapsed into "it took two tries".
      *
-     * The tail is still 500 ms, four times over, so the fallback remains
-     * byte-for-byte the timing that has always worked on this device. The worst
-     * case is therefore slower to reach that timing by 460 ms, not a shorter
-     * wait tried eight times - which is how a timing fix becomes a timing
-     * gamble.
+     * The tail is still 500 ms, four times over, so the per-iteration fallback
+     * remains byte-for-byte the timing that has always worked on this device.
+     *
+     * RETRACTION, boot 66e4cb3c (2026-12-24). The paragraph above used to end
+     * "the worst case is therefore slower to reach that timing by 460 ms, not a
+     * shorter wait tried eight times". That is true per ITERATION and false for
+     * the run: the flat 500 ms this replaced spent 1 000 ms on every one of the
+     * eight, so the ramp cut the TOTAL settle budget from 8 000 ms to 4 920 ms -
+     * a 38% reduction that the paragraph did not mention because the change was
+     * argued one iteration at a time.
+     *
+     * The first degraded device to meet it exhausted the loop. That run hashed
+     * five times slower than the cool-boot baseline (GK gh_us 55 061 against
+     * 10 550) and never completed; the next boot, three times slower, succeeded
+     * at i=4 after 1 920 ms of cumulative settle, where a cool boot takes i=0
+     * and 60 ms. The ramp's head is worth keeping - it is free when it works -
+     * and the budget it removed is not the head's to spend.
+     *
+     * So the budget is restored at the other end, and the loop stops conflating
+     * two different jobs. Stage 1's FIRST action is
+     * openat("/dev/df", O_CREAT|O_EXCL): once that file exists, no later stage 1
+     * can run, so another createOrphanProcess() is provably a no-op and the only
+     * thing that can still advance is the stage 2 already in flight. Boot
+     * 66e4cb3c spent four of its eight attempts that way - fired, could not run,
+     * and were counted as attempts.
+     *
+     * Firing and waiting are therefore separate phases. The ramp fires while the
+     * mutex is unclaimed, bounded at 8 as it always was. Once it is claimed the
+     * loop stops firing and polls the live stage 2 until the CUMULATIVE settle
+     * reaches kBudgetUs, which is the 8 000 ms that predates 13d00c8. The
+     * worst case is the budget this device always had; what changed is where it
+     * is spent.
+     *
+     * Two things this does NOT claim. It does not claim 8 000 ms would have
+     * saved 66e4cb3c: that stage 2 had about 4 s after dfm1 and did not advance,
+     * so three more probably changes nothing. And the cool path is untouched -
+     * i=0 at 60 ms still ends the whole loop, so the extra budget is paid only
+     * by a run that was going to fail. What it does fix with certainty is a
+     * mutex claimed LATE, which today ends the loop with zero grace for a stage 2
+     * mid-flight, and a log that called four vacuous waits "attempts".
      */
     static const useconds_t kSettleUs[8] = {
         30000, 60000, 120000, 250000, 500000, 500000, 500000, 500000
     };
+    /*
+     * The poll interval and the ceiling on cumulative settle. 500 000 is the
+     * ramp's own tail, so a poll round costs exactly what the timing that has
+     * always worked costs; 8 000 000 restores the budget the flat-500 loop had
+     * before 13d00c8 cut it. Both are only ever reached by a run in trouble.
+     */
+    static const useconds_t kPollUs = 500000;
+    static const unsigned kBudgetUs = 8000000u;
+
     unsigned settled_us = 0;
-    for (int i = 0; i < 8; i++) {
-        const useconds_t settle_us = kSettleUs[i];
+    int fired = 0;
+    int polls = 0;
+    int seen1 = -2, seen2 = -2, seen3 = -2, seen4 = -2;
+    for (;;) {
+        useconds_t settle_us;
+        int firing;
+
+        if (mark == 1) {
+            /* Claimed: firing again cannot reach stage 2 (O_EXCL), so this
+             * phase only waits on the stage 2 that is already running. */
+            if (settled_us >= kBudgetUs) break;
+            firing = 0;
+            settle_us = kPollUs;
+        } else {
+            if (fired >= (int) (sizeof kSettleUs / sizeof kSettleUs[0])) break;
+            firing = 1;
+            settle_us = kSettleUs[fired];
+        }
+
         usleep(settle_us);
-        REPORTLN("* trying to trigger (%d)..", i);
-        createOrphanProcess();
+        if (firing) {
+            /* This exact line is the measurement anchor EarlyRootPolicy's
+             * retention window exists to keep, so a poll round must NOT emit it:
+             * counting a wait as an attempt is the conflation this phase split
+             * removes (AGENTS.md 3.7). */
+            REPORTLN("* trying to trigger (%d)..", fired);
+            createOrphanProcess();
+            fired++;
+        } else {
+            polls++;
+        }
         usleep(settle_us);
         settled_us += 2u * (unsigned) settle_us;
         mark = has_mutex();
@@ -2365,9 +2436,22 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
         mark2 = has_mark(2);
         mark3 = has_mark(3);
         mark4 = has_mark(4);
-        REPORTLN("[DFR][MARKER] df=%d helper=%d ns=%d bind=%d exec_fail=%d"
-                 " (1=present 0=absent -1=undeterminable)",
-                 mark, mark1, mark2, mark3, mark4);
+        /*
+         * Every firing round reports, because each is an attempt whose result
+         * the reader needs. A poll round reports only when a marker MOVED: the
+         * owner's standing constraint is no significant increase in logcat
+         * volume and no continuous polling, and a bounded phase that prints only
+         * transitions honours both while losing nothing - an unchanged sample is
+         * already implied by the next line that differs, and the count of them
+         * is reported at the end either way.
+         */
+        if (firing || mark1 != seen1 || mark2 != seen2
+            || mark3 != seen3 || mark4 != seen4) {
+            REPORTLN("[DFR][MARKER] df=%d helper=%d ns=%d bind=%d exec_fail=%d"
+                     " (1=present 0=absent -1=undeterminable)",
+                     mark, mark1, mark2, mark3, mark4);
+        }
+        seen1 = mark1; seen2 = mark2; seen3 = mark3; seen4 = mark4;
         if (mark < 0 || mark1 < 0 || mark2 < 0 || mark3 < 0 || mark4 < 0) {
             /* Undeterminable is neither success nor failure: say so and keep
              * retrying rather than reporting a verdict the markers do not support. */
@@ -2384,8 +2468,12 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
              * lines so profileLabel's 28-character truncation cannot eat the
              * numbers - see the WRITECOST comment in patch_file for how that
              * was learned. These two are the whole point of the backoff. */
-            REPORTLN("TRIG ok i=%u", (unsigned) i);
+            REPORTLN("TRIG ok i=%u", (unsigned) (fired ? fired - 1 : 0));
             REPORTLN("TRIG ok t_ms=%u", settled_us / 1000u);
+            /* Which of the two phases the run actually needed. "4 attempts" and
+             * "1 attempt then 3 polls" are different facts about the device and
+             * send the next change to different places. */
+            REPORTLN("TRIG ok polls=%u", (unsigned) polls);
             REPORTLN("[DFR][BOOTSTRAP] PASS helper=-E2BIG namespace=private bind=complete;"
                      " waiting for same-boot POST_ROOT_COMPLETE\n");
             return 0;
@@ -2469,6 +2557,9 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
                  " dfm2 and dfm3. The mutex is held for the rest of this boot:"
                  " a HARD REBOOT is the recovery boundary.",
                  mark, mark1, mark2, mark3, mark4);
+        REPORTLN("TRIG fail fired=%u", (unsigned) fired);
+        REPORTLN("TRIG fail polls=%u", (unsigned) polls);
+        REPORTLN("TRIG fail t_ms=%u", settled_us / 1000u);
         return 6;
     }
     if (mark == 1 && mark1 == 1) {
@@ -2485,6 +2576,9 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
                  " from this run. The mutex is held for the rest of this boot:"
                  " a HARD REBOOT is the recovery boundary.",
                  mark, mark1, mark2, mark3, mark4);
+        REPORTLN("TRIG fail fired=%u", (unsigned) fired);
+        REPORTLN("TRIG fail polls=%u", (unsigned) polls);
+        REPORTLN("TRIG fail t_ms=%u", settled_us / 1000u);
         return 7;
     }
     if (mark == 1) {
@@ -2495,10 +2589,16 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
                  " rest of this boot, so no further attempt can reach stage 2:"
                  " a HARD REBOOT is the recovery boundary.",
                  mark, mark1, mark2, mark3, mark4);
+        REPORTLN("TRIG fail fired=%u", (unsigned) fired);
+        REPORTLN("TRIG fail polls=%u", (unsigned) polls);
+        REPORTLN("TRIG fail t_ms=%u", settled_us / 1000u);
         return 4;
     }
     REPORTLN("[DFR][BOOTSTRAP] FAIL stage 1 never ran (/dev/df absent): nothing"
              " exec'd through the patched libc as uid 0 on tid 1, so no marker,"
              " no clone and no exec happened. Nothing was armed in this boot.");
+    REPORTLN("TRIG fail fired=%u", (unsigned) fired);
+    REPORTLN("TRIG fail polls=%u", (unsigned) polls);
+    REPORTLN("TRIG fail t_ms=%u", settled_us / 1000u);
     return 2;
 }

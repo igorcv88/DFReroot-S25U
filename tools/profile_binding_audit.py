@@ -4054,12 +4054,78 @@ def audit(json_mode=False):
         elif [int(v) for v in vals] != sorted(int(v) for v in vals):
             fail("kSettleUs is not non-decreasing (%r); a backoff that shrinks "
                  "cannot bound the settle time it is meant to measure." % (vals,))
-    if "for (int i = 0; i < 8; i++)" not in writecost_src:
-        fail("the trigger loop is no longer bounded at 8; kSettleUs[8] is sized "
-             "for exactly that bound.")
+    # The bound moved from the loop header to the FIRING phase when the loop was
+    # split, boot 66e4cb3c. It is still a bound on attempts, and still exactly
+    # the size of the table, so the check follows the shape rather than retiring.
+    if "fired >= (int) (sizeof kSettleUs / sizeof kSettleUs[0])" not in writecost_src:
+        fail("the firing phase is no longer bounded by kSettleUs's own size; "
+             "kSettleUs[8] is sized for exactly that bound, and an unbounded "
+             "firing phase keeps spawning stage-1 attempts that O_EXCL refuses.")
+
+    # The two phases are the point, and either one collapsing back into the other
+    # restores the defect: firing after the mutex is claimed spends attempts that
+    # provably cannot run stage 2 (boot 66e4cb3c spent four that way), and a
+    # budget that is not a CUMULATIVE ceiling is the 38% cut this reversed.
+    # Anchored on kBudgetUs, which only this loop declares: exp.c has an earlier
+    # `for (;;)` at the helper loop, and anchoring on that scanned from there and
+    # swept the JNI wrapper's own legitimate call.
+    loop_body = writecost_src.split("static const unsigned kBudgetUs", 1)
+    if len(loop_body) < 2:
+        fail("kBudgetUs is gone; the phase checks below would scan the wrong "
+             "region")
+
+    # Scoped to the loop, because the FAIL verdicts below it also open with
+    # `if (mark == 1) {` and an unscoped check is satisfied by one of those while
+    # the loop fires straight past the mutex - found by a negative test that did
+    # not fire, the third time that scoping mistake surfaced in this file.
+    trigger_loop = loop_body[1].split("[DFR][BOOTSTRAP] FAIL markers", 1)[0] \
+        if len(loop_body) > 1 else ""
+    if "if (mark == 1) {" not in trigger_loop \
+            or "settled_us >= kBudgetUs" not in trigger_loop:
+        fail("the trigger loop no longer switches to poll-only once /dev/df is "
+             "claimed, or no longer bounds the poll phase by cumulative settle; "
+             "both are what keeps the worst case at the historical budget while "
+             "firing stays bounded by the ramp.")
+    # Every firing round must still report its markers. The poll rounds report
+    # only transitions, to hold logcat volume down, and that condition is the one
+    # place where "firing" could be dropped and leave the attempts themselves
+    # silent - which is the measurement, not the noise.
+    if "if (firing || mark1 != seen1" not in trigger_loop:
+        fail("the marker line is no longer unconditional on a firing round; a "
+             "poll phase may report only transitions, but an attempt that "
+             "reports nothing is an attempt with no result.")
+    if '[DFR][MARKER] df=%d helper=%d ns=%d bind=%d exec_fail=%d' \
+            not in writecost_src:
+        fail("exp.c no longer emits the five-field marker line; the markers are "
+             "the only evidence the shipped payload produces, since DEBUG_LOG is "
+             "compiled out of stage1.S.")
+
+    if "static const unsigned kBudgetUs = 8000000u;" not in writecost_src:
+        fail("kBudgetUs is not 8 000 000 us; that is the cumulative settle the "
+             "flat-500 loop had before 13d00c8 cut it to 4 920 ms, and the "
+             "restoration is the whole point of the phase split.")
+    # Scoped to the loop body: Java_..._createOrphanProcess is a legitimate caller
+    # and an unscoped search finds it, which is the same mistake as the
+    # whole-file pin guard that passed on execPinnedDaemon's own call.
+    elif "createOrphanProcess();" in loop_body[1].split("if (firing) {", 1)[0]:
+        fail("createOrphanProcess is reached in the trigger loop outside the "
+             "firing branch; a poll round that fires is an attempt O_EXCL "
+             "refuses, counted as an attempt.")
+
+    # The TRIG fail triplet is emitted at every one of the four exits that can
+    # end the loop without success, and a per-site removal is the realistic
+    # regression: a single-occurrence check is satisfied by any one survivor, so
+    # these carry a required count instead. Negative-tested per site.
+    for field, least in (("TRIG fail fired=%u", 4), ("TRIG fail polls=%u", 4),
+                         ("TRIG fail t_ms=%u", 4)):
+        got = writecost_src.count('REPORTLN("%s' % field)
+        if got < least:
+            fail("exp.c emits %r at %d of the %d loop exits that fail; each exit "
+                 "needs it, or a reader cannot tell whether the run ran out of "
+                 "attempts or out of time." % (field, got, least))
 
     for field in ("WC n=%u h=%u", "WC s_us=", "WC h_us=", "WC r_us=", "WC t_us=",
-                  "TRIG ok i=%u", "TRIG ok t_ms=%u"):
+                  "TRIG ok i=%u", "TRIG ok t_ms=%u", "TRIG ok polls=%u"):
         if ('REPORTLN("%s' % field) not in writecost_src:
             fail("exp.c no longer emits %r; the write-cost split is how the "
                  "early-window deficit gets attributed to setup, helper or the "
