@@ -2096,3 +2096,54 @@ override deadline, and both bounds are load-bearing. `DfrEarlyBootProbe`
 deliberately keeps the default priority: it is an instrument whose series is
 only comparable to itself, and it was never priority-matched to the dispatching
 job anyway, carrying no deadline. Five audit guards hold all of this.
+
+### The module lifecycle runs twice, and the first run is the slow one — MEASURED
+
+`PostRootStatus`'s contract comment has long said the soft reboot "re-runs the
+module lifecycle, observed" and posed the question whether deferring work past it
+is worth anything. Boot `81578ec8` answers both, from the device:
+
+| run | `zygisksu` sepolicy | `zygisk_lsposed` sepolicy | total |
+|---|---|---|---|
+| **1 - inside `late_load`, on the critical path** | 55.736→56.070 = **334 ms** | 56.070→56.266 = **196 ms** | **530 ms** |
+| **2 - after the soft reboot, at `post-fs-data`** | 58.397→58.484 = **87 ms** | 58.484→58.574 = **90 ms** | **177 ms** |
+
+Same two rule files, same device, same boot, 3x apart. And the second run is the
+**more complete** one: it executes `zygisksu/post-fs-data.sh`, which run 1 does
+not - run 1 reaches only `service.d` and the two `service.sh` scripts.
+
+Why run 2 is faster is **unexplained**. Page cache is the obvious candidate and
+is not evidence; do not record it as the cause.
+
+#### What this does and does not license
+
+It does not license uninstalling the modules. That was proposed here and the
+owner refuted it in one line: the soft reboot exists to restart zygote and
+*apply* those modules, so removing them removes the reason for the operation
+whose cost we are trying to reduce. The 530 ms is the price of the thing the
+soft reboot is for.
+
+What it does raise is the opposite move - **defer the module stages in the
+late-load run, since the soft reboot performs them anyway**. On this sample that
+is ~530 ms of sepolicy plus ~57 ms of `service.d` off a critical path that
+overshot boot completion by 1 126 ms, with Zygisk still applied by run 2, which
+is the run that matters because zygote restarts there.
+
+Three things stand between that reading and a change, and none of them is
+settled here:
+
+- **`POST_ROOT_COMPLETE` asserts that every stage ran.**
+  `apply-v330-staged-daemon-hotfix.py` is explicit that the closeout checks the
+  control channel and SELinux and therefore cannot see a module stage that did
+  not happen. Deferring stages changes what the record asserts, so the record
+  has to say the smaller thing honestly - not keep the old claim over a shorter
+  run.
+- **Nothing has established that the interval between late-load and the soft
+  reboot needs no module sepolicy.** It plausibly does not; plausibly is not a
+  measurement, and the failure shape would be a soft reboot that runs without a
+  policy it needed.
+- **One boot, one sample.** 530 ms and 177 ms are each a single observation.
+
+So this is recorded as a measured answer to a question the code already asked,
+and as the strongest remaining candidate for the post-root half - not as an
+approved change. It belongs to RMGLabs-Payloads, not to this repository.
