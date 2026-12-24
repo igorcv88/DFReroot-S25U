@@ -1711,7 +1711,7 @@ the question the backoff was built to ask.
 | dispatch → transaction 5 | 16 953 → 17 381 = **428 ms** |
 | native | `native_ms=775`, `TRIG ok i=1`, `TRIG ok t_ms=180` |
 | post-root | `pre_closeout_ms=858 enforce_ms=0 total_ms=858`, `transport_fix=kdp-cred-1`, `selinux=1` |
-| soft reboot | dispatched 18 966; firmware registered `"CAUSE":"reboot","STACK":"dfreroot-early-root"` ≈ 400 ms later |
+| soft reboot | dispatched 18 966; `EXEC_RETURNED rc=0` at **19 727** = **761 ms** |
 | after restart | `POST_EXEC=PASS … process=REPLACED`, then `SETTLE … post=BOOT_HEALTH_CONVERGED` |
 | incident | none; `phase=COMPLETE attempts=1 native_started=1` |
 | thermal at collection | `Thermal Status: 2`, SKIN 42.0 (`mStatus=2`), AP 49.7/55.4 |
@@ -1731,22 +1731,77 @@ therefore counted a wait as an attempt. Under the phase split the same run reads
 `TRIG ok i=0` with `TRIG ok polls=1`: time, not a second trigger. The outcome is
 unchanged; what changed is that the log now says which of the two it was.
 
-### What it does not establish
+### What it does not establish, and a correction to the first reading of it
 
-The three ci.109 short-circuit signatures are **not answerable from this
-archive**. `DfrSoftRebootReceiver` reports its phases through
-`AutoRootStore.traceSoftReboot`, which writes
-`/data/system/dfreroot-softreboot-trace`, and this collector did not fetch that
-file; `earlyroot_collect_pass.sh` always has. The logcat in the same archive
-cannot stand in for it - its main buffer demonstrably covers 23:57:48 onward and
-contains no `[DFR][SOFT_REBOOT]` line at all, which is itself unexplained and
-left as an open reading rather than attributed.
+The three ci.109 short-circuit signatures are **not answerable, from either
+collector**. The first version of this entry said the timeline archive lacked
+`/data/system/dfreroot-softreboot-trace` and that `earlyroot_collect_pass.sh`
+always fetched it, implying the pass archive would answer. The pass archive
+arrived and it does not: that record holds **one phase at a time**, overwritten
+before each privileged step, so what survives is the last one -
 
-So the ~400 ms dispatch-to-reboot interval, against 864 ms on `b347f619`, is
-recorded as **measured and unattributed**. It is consistent with the short
-circuit having removed the cold read of `/data/adb/ksud`, and nothing here
-proves that was the cause. The collector now fetches the three soft-reboot
-records, so the next run can decide it.
+```text
+boot_id=f8ccd848-bf64-4ec2-abe2-121cef97e747
+phase=EXEC_RETURNED rc=0
+elapsed_ms=19727
+```
+
+- and the precheck phases that name the chosen daemon are gone. A single-slot
+record satisfies "written before each step" (3.6.1) and cannot answer "which
+step, how long": those are different jobs and only one of them is done. The
+logcat cannot stand in either - the timeline archive's main buffer demonstrably
+covers 23:57:48 onward and contains no `[DFR][SOFT_REBOOT]` line at all, which
+stays unexplained rather than attributed.
+
+**And the timing claim was wrong.** The first reading of this boot put
+dispatch-to-exec at "≈ 400 ms, about half of `b347f619`'s", taken from the
+firmware's own HQM reset-reason broadcast at 23:58:01.416. That broadcast is the
+firmware registering a reboot, not the chain's exec. The authoritative DFR record
+is `EXEC_RETURNED` at 19 727, so dispatch to exec-returned is **761 ms**, against
+805 ms on `b347f619` - **44 ms, not a halving**.
+
+The two instants are about 360 ms apart in this boot, and only one of them was
+ever captured for `b347f619` (its `emulating soft_reboot!` line, which is the
+daemon announcing the reboot, closer to the HQM instant than to `EXEC_RETURNED`).
+So the honest band for the short circuit's effect is **somewhere between ~44 ms
+and ~400 ms**, and this data cannot narrow it. Quoting the flattering end of that
+band as the result is the error this paragraph exists to prevent from recurring.
+
+### The §3.6.2 read that was owed, paid
+
+`AGENTS.md` 3.6.2 records that both boot-health measurements were LATE dispatches
+into a settled boot, with both `bootchecker` services already `stopped`, and that
+"the direct read of the two `init.svc.*` properties early in a boot is owed, not
+retired". This boot pays it. The pre-teardown read, at 19 184 ms:
+
+```text
+pre_dev_bootcomplete=1
+pre_dev_platform_bootcomplete=ABSENT
+pre_init_svc_zygote=running
+pre_init_svc_bootchecker=running
+pre_init_svc_bootchecker_bootc=ABSENT
+pre_crashrecovery_attempting_reboot=ABSENT
+```
+
+So an early dispatch tore userspace down while `bootchecker` was **running** and
+`dev.platform_bootcomplete` was **ABSENT** - which is the state the hypothesised
+rollback chain needs, in the one regime that had never been measured. Nothing
+bad followed: `post_dev_platform_bootcomplete=1`,
+`post_init_svc_bootchecker=stopped`, `post_verdict=BOOT_HEALTH_CONVERGED`,
+`post_converged_seen=1`, `post_settled=1`, `post_crash_recovery_seen=0`, and
+599 s of uptime at collection with no rollback.
+
+Panic evidence, read in the order 3.6.1 prescribes: `extra_info` and `extrc_info`
+both returned **exit 0 with no content** - a successful read of nothing, which is
+the no-panic reading, not a failed one. `/proc/reset_summary` and
+`/proc/reset_history` were ENOENT, the second sample of that absence. Every
+DropBox `SYSTEM_LAST_KMSG` entry carries the `_RP` suffix; not one `_KP`.
+
+**This is one clean run and 3.6.2's caution applies unchanged**: a
+non-deterministic failure is free to take the hypothesised branch only on the
+runs where it fails, so a run that converged cannot refute it. What this adds is
+that the early window is no longer unmeasured, and that the measurement found
+the hypothesised precondition present and the outcome clean.
 
 ### Cross-boot timing, and why it is not a gradient
 

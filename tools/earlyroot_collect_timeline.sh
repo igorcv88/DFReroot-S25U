@@ -119,10 +119,19 @@ echo "[41_post_root.txt exit_status=$?]" >> "$OUT"
 # The soft-reboot records. earlyroot_collect_pass.sh has always fetched these and
 # this collector never did, which boot f8ccd848 made expensive: that run chained
 # the soft reboot, executed it and came back converged, and the archive could not
-# say which daemon the precheck chose or how long the grant took - the step-by-step
-# record AGENTS.md 3.6.1 exists for was on the device and simply not collected.
-# The receiver emits the phases through traceSoftReboot, not through logcat, so
-# the logcat in this same archive cannot stand in for it.
+# say when the exec returned. The pass archive gave 19 727 ms against a dispatch
+# at 18 966 - the one authoritative number for that interval, and 361 ms away
+# from the firmware's own reset-reason broadcast, which a reading of this boot
+# had already mistaken for the exec.
+#
+# Be exact about what it does NOT give. The trace is a SINGLE-SLOT record,
+# overwritten before each privileged step, so only the last phase survives and
+# the precheck phases that name the chosen daemon are gone. It satisfies 3.6.1's
+# "written before each step" and answers nothing about which step or how long
+# each took. The receiver reports through traceSoftReboot rather than logcat, and
+# the logcat in this same archive contains no [DFR][SOFT_REBOOT] line at all over
+# a main buffer that covers the whole window - unexplained, and not a reason to
+# skip collecting the record that does survive.
 for p in softreboot-trace softreboot-lock softreboot-health; do
     cat "/data/system/dfreroot-$p" > "$DIR/42_${p#softreboot-}.txt" 2>> "$DIR/_stderr.txt"
     echo "[42_${p#softreboot-}.txt exit_status=$?]" >> "$OUT"
