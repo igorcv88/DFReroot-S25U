@@ -3003,3 +3003,54 @@ only the late reading would leave precisely the failing boot with nothing.
 `tools/profile_binding_audit.py` fails if the record disappears, if the hold
 stops refusing without it, or if either half grows a condition. The collector
 archives it as `42_bootanim-hold.txt`.
+
+### Boot `169b76dd`: the hold works, and the race it runs is a coin flip
+
+Build ci.135 (02af98f). First boot in which the hold survived long enough to be
+measured, and it answers the mechanism question in the worst useful way.
+
+| event | elapsed (ms) |
+|---|---|
+| `EARLY_ROOT_JOB_ENTERED` | 14 649 |
+| `[DFR][BOOTANIM] HOLD=HELD` | ~14 65x (12:17:49.378) |
+| `EARLY_ROOT_BEFORE_NATIVE` | 15 132 |
+| `EARLY_ROOT_NATIVE_RETURNED` | 16 769 |
+| BootAnimation reads `service.bootanim.exit = 1` | ~16 984 (12:17:52.171) |
+| `sf_stop_bootanim` | 17 041 |
+| `EARLY_ROOT_POST_ROOT_COMPLETE` | 17 159 |
+| `EARLY_ROOT_CHAIN_SOFT_REBOOT` | 17 168, **`bootanim_exit=0`** |
+| `exec_start_ms` | 17 444 |
+
+**The hold held for about 2.3 s and then lost a sub-50 ms race.** The proof that
+it was a race and not a failure is the trace's own `bootanim_exit=0` at 17 168:
+by then the property was back at 0, restored by the change callback. WMS wrote
+1, the animation's watcher thread read it, and the restore landed afterwards.
+Both sides wake from the same property-serial change, so this is a coin flip on
+a single transition and no rewrite interval can make it deterministic. The 25 ms
+backstop was never the limiting factor.
+
+**And the boot was 460 ms short.** The animation exited at ~16 984 and the
+teardown exec'd at 17 444. The lock screen rendered in between, for the second
+the owner reported.
+
+What the hold actually buys is time against `finishBooting`, not against the
+animation: WMS writes the exit property once, then polls `init.svc.bootanim`
+until the process is gone, and only then completes the boot. So the animation
+exiting is a trigger, and the lever that would be deterministic is whatever
+keeps `init.svc.bootanim` at `running` - which root could do from 16 769, 215 ms
+before this boot's loss. **That is not implemented**, because its failure mode
+is a process left stopped across the teardown, holding `init.svc.bootanim` at
+`running` for the RESTARTED framework's WMS, and what that firmware's WMS does
+when its poll never clears has not been read. Under 3.6.1 that is an operation,
+not a probe, so it waits for the reading rather than for a convenient run.
+
+**Two collector files are absent from this archive.** The owner ran a copy
+predating 02af98f, so `42_bootanim-hold.txt` and `33_display_kernel.txt` were
+never written. The hold record itself was written on the device - the log shows
+both post halves, by pid 6918, the restarted framework, against a pre half from
+pid 2589 - and reads
+`sys.boot_completed=1 dev.bootcomplete=1 dev.platform_bootcomplete=1
+init.svc.zygote=running init.svc.bootchecker=running
+init.svc.bootchecker-bootc=stopped` with every crash-recovery key `ABSENT`.
+No rollback followed. That is the first boot-health reading taken in a boot
+where a hold was held, and it is one sample.
