@@ -2827,3 +2827,96 @@ roughly 1.4 s and then frozen until the restarted boot's animation at 17 400 ms.
 With the callback in place that window is the one thing left between the hold
 and the teardown, and in this boot the hold was taken 284 ms before WMS's write:
 the margin now needed is the callback's latency, not 300 ms.
+
+### 2026-12-25: the hold's risk claim is RETRACTED, and the captures say worse
+
+The PR #108 session reviewed the three entries above. One of its objections
+lands on a claim this file made in its own words, so the retraction goes here
+rather than in a reply.
+
+**What was claimed:** "The owner's rare good boots already tore userspace down
+before this boot completed, and none of them rolled back. That is precedent on
+this device for the state the hold creates."
+
+**Why it is wrong, by this repository's own rule.** AGENTS.md 3.6.2 rejects that
+shape of argument nominally: *"A non-deterministic failure is free to take the
+hypothesised branch only on the runs where it fails, and two clean runs cannot
+see that."* Neither of this device's two
+`rollback_staged_install(bootchecker_timeout)` reboots has a post-restart
+property record, so no sample says what happened during a boot that went on to
+roll back. N clean runs of a non-deterministic failure are not evidence of
+safety, and the entry even cited 3.6.2 while making the move 3.6.2 forbids.
+
+**And the good boots are not a sample at all.** They were described by the owner
+from memory; no capture exists for any of them. A recollection is not a record,
+and calling it precedent put weight on the one kind of evidence this repository
+refuses.
+
+**The captures make it worse, not better, and this is the part neither side had
+stated.** Every boot that has reached the teardown did so with the boot
+ALREADY COMPLETE:
+
+| boot | `sys_boot_completed` at post-root | exec |
+|---|---|---|
+| 92038a97 | 1 at 18 206 ms | ~18 400 ms |
+| a0c89bba | 1 at 17 204 ms | 18 260 ms |
+| 782db5bc | 1 at 15 264 ms | 16 360 ms |
+
+A working hold inverts exactly that. It prevents `performEnableScreen` from
+reaching `finishBooting`, so `sys.boot_completed` stays 0, `dev.bootcomplete`
+never becomes 1 even once in that boot, and Samsung's rule that restores
+`dev.platform_bootcomplete` - keyed on `dev.bootcomplete=1` - never fires. So the
+hold does not extend a state this device has been measured in. **It creates one
+with zero samples**, and it is in the region of the two unexplained rollbacks.
+
+That also corrects the review's one soft point, in the direction that is worse
+for the hold: it judged the ~1.6 s version a small marginal change because "the
+chain already does this today". The chain does not. Today the boot completes
+first, in every captured boot.
+
+**What this does and does not change.** The hold stays in the tree, bounded and
+released on every path, because it is the only mechanism found that can put the
+animation rather than the lock screen on the panel when SurfaceFlinger goes
+down, and because disabling a mechanism is not the same decision as not having
+shipped it. What changes is the claim attached to it: there is no precedent for
+the state it creates, the exposure is the whole interval from the hold to the
+teardown, and whether that is acceptable is the owner's decision made in the
+open - not something this file may call bounded-therefore-fine. A dispatch taken
+earlier than the current ~14.8 s, which would multiply that interval, is
+explicitly out until the reading AGENTS.md 3.6.2 records as owed - the two
+`init.svc.*` properties read directly, early in a boot - has actually been paid.
+
+**Three further corrections from the same review, each verified here:**
+
+1. **The frozen frame is an effect, not an established mechanism.** "The panel
+   retains the last composed frame" and "everything stopped drawing and nobody
+   reprogrammed the display" produce the same observation and differ exactly
+   where this mechanism operates: under the second, *which* frame freezes may
+   not be a variable anyone controls. The confounder is concrete - the compositor
+   was BootAnimation itself, and its own log says `SurfaceFlinger died, exiting`,
+   so its surface goes away too. The reading that separates them is a DRM
+   modeset or blank in the kernel log around the teardown, and
+   `tools/earlyroot_collect_timeline.sh` now archives `33_display_kernel.txt`
+   for it. Until that is read, nothing may be sized on *which* frame freezes.
+2. **13 ms was a midpoint, not a floor.** Boot `2f419930` is already recorded in
+   this file at **-382 ms**: the callback arrived at 16 730 ms with
+   `bootanim_exit=1` and boot completion at 16 348 ms. Across five recorded
+   arrivals (14 470, 16 655, 16 730, 16 781, 17 127 ms) and boot completions of
+   16 348-19 045 ms the two ranges OVERLAP, so a hold that must precede the
+   animation's exit fails on a real share of boots by construction. The three
+   post-change arrivals (14 470, 14 744, 14 860) sit at the low end, which is a
+   first signal and not proof.
+3. **The variance was understated.** This file said "a full second" from two
+   samples of when the animation exits; `/proc/boot_stat` bootcomplete spans
+   2 697 ms across the recorded boots. Anything sized for 1 s of variance is
+   sized short.
+4. **1 729 ms dispatch-to-teardown is not a new floor.** Post-root has measured
+   859 ms (`1cbfb001`) and 1 546 ms (`81578ec8`) against this boot's 888 ms, so
+   this was the good end of a known range, not an improvement.
+
+**One point of the review's that is right and was underweighted.** The hold is a
+PROPERTY: `service.bootanim.exit=0` survives the death of whatever wrote it. So
+the holder dying - which the teardown guarantees, since `system_server` is in
+the zygote's tree - does not end the hold, and the 1 arrives only when the
+restarted framework's WindowManagerService writes it. That is already what this
+design relies on; it had not been stated as the reason it works.

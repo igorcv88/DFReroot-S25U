@@ -152,6 +152,18 @@ echo "[31_boot_reason.txt exit_status=$?]" >> "$OUT"
 } > "$DIR/32_bootanim_assets.txt" 2>> "$DIR/_stderr.txt"
 echo "[32_bootanim_assets.txt exit_status=$?]" >> "$OUT"
 
+# Whether the panel was REPROGRAMMED during the teardown, which is the only
+# reading that separates two mechanics producing the same observation: the panel
+# retaining the last composed frame, versus everything having stopped drawing
+# with nobody reprogramming the display. They are operationally identical and
+# mechanically different, and the difference decides whether "which frame
+# freezes" is a variable this chain controls at all.
+{
+    dmesg 2>/dev/null | grep -aiE 'drm|dpu|panel|modeset|blank|vsync|crtc' \
+        | tail -120
+} > "$DIR/33_display_kernel.txt" 2>> "$DIR/_stderr.txt"
+echo "[33_display_kernel.txt exit_status=$?]" >> "$OUT"
+
 # The app's own records. Root-owned, so this script needs su.
 #
 # `enable` and the three `.prev` names joined the list on 2026-12-19 with the
