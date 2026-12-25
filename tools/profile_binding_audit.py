@@ -4328,17 +4328,46 @@ def audit(json_mode=False):
     # The table is checked for its 500 ms tail because that tail is the timing
     # this device has always worked with: shortening it turns a fallback into a
     # shorter wait tried eight times.
-    settle = re.search(r"static const useconds_t kSettleUs\[8\]\s*=\s*\{([^}]*)\}",
+    settle = re.search(r"static const useconds_t kSettleUs\[(\d+)\]\s*=\s*\{([^}]*)\}",
                        writecost_src)
     if not settle:
-        fail("exp.c no longer declares kSettleUs[8]; the trigger backoff is what "
+        fail("exp.c no longer declares kSettleUs[]; the trigger backoff is what "
              "measures the settle time instead of guessing it.")
     else:
-        vals = [v.strip() for v in settle.group(1).split(",") if v.strip()]
-        if len(vals) != 8:
-            fail("kSettleUs declares %d entries for a loop bounded at 8; the "
-                 "mismatch reads past the table." % (len(vals),))
-        elif vals[-4:] != ["500000"] * 4:
+        declared = int(settle.group(1))
+        vals = [v.strip() for v in settle.group(2).split(",") if v.strip()]
+        if len(vals) != declared:
+            fail("kSettleUs declares %d entries and initialises %d; the "
+                 "mismatch reads past the table." % (declared, len(vals)))
+        # Dominance, not a fixed table. Boot 169b76dd paid 920 ms of its 1 630 ms
+        # native call to the old ramp's head and lost its window by 460 ms, so the
+        # head may be flattened - but only in a way that costs no device an
+        # attempt. The rule is that at every point in wall-clock time the ramp
+        # has fired at least as often as the one that was physically qualified.
+        # Each iteration sleeps settle_us twice, which is why the running sum is
+        # doubled.
+        elif len(vals) == declared:
+            qualified = [30000, 60000, 120000, 250000, 500000, 500000, 500000, 500000]
+            def ends(table):
+                out, acc = [], 0
+                for v in table:
+                    acc += 2 * int(v)
+                    out.append(acc)
+                return out
+            new_ends, old_ends = ends(vals), ends(qualified)
+            if len(new_ends) < len(old_ends):
+                fail("kSettleUs has %d attempts where the qualified ramp had %d; "
+                     "fewer attempts is not a flatter head."
+                     % (len(new_ends), len(old_ends)))
+            else:
+                late = [(i, new_ends[i], old_ends[i]) for i in range(len(old_ends))
+                        if new_ends[i] > old_ends[i]]
+                if late:
+                    fail("kSettleUs reaches attempt(s) %r LATER than the ramp "
+                         "that was physically qualified; a device in trouble "
+                         "would lose attempts it has today."
+                         % ([(i, n, o) for i, n, o in late],))
+        if len(vals) == declared and vals[-4:] != ["500000"] * 4:
             fail("kSettleUs no longer ends in four 500000 entries (%r). That tail "
                  "is the timing this device has always worked with, and it is "
                  "the fallback the backoff is allowed to be fast in front of."
@@ -4351,7 +4380,7 @@ def audit(json_mode=False):
     # the size of the table, so the check follows the shape rather than retiring.
     if "fired >= (int) (sizeof kSettleUs / sizeof kSettleUs[0])" not in writecost_src:
         fail("the firing phase is no longer bounded by kSettleUs's own size; "
-             "kSettleUs[8] is sized for exactly that bound, and an unbounded "
+             "kSettleUs is sized for exactly that bound, and an unbounded "
              "firing phase keeps spawning stage-1 attempts that O_EXCL refuses.")
 
     # The two phases are the point, and either one collapsing back into the other

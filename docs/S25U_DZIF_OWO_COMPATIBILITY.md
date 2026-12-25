@@ -3054,3 +3054,79 @@ init.svc.zygote=running init.svc.bootchecker=running
 init.svc.bootchecker-bootc=stopped` with every crash-recovery key `ABSENT`.
 No rollback followed. That is the first boot-health reading taken in a boot
 where a hold was held, and it is one sample.
+
+### 2026-12-25: SIGSTOP is a bootloop, and the 460 ms was the trigger ramp
+
+Two answers, both read rather than reasoned.
+
+**The deterministic lever is ruled out, with source.** AOSP's
+`WindowManagerService.checkBootAnimationCompleteLocked()`:
+
+```java
+private boolean checkBootAnimationCompleteLocked() {
+    if (SystemService.isRunning(BOOT_ANIMATION_SERVICE)) {
+        mH.removeMessages(H.CHECK_IF_BOOT_ANIMATION_FINISHED);
+        mH.sendEmptyMessageDelayed(H.CHECK_IF_BOOT_ANIMATION_FINISHED,
+                BOOT_ANIMATION_POLL_INTERVAL);     // 50 ms
+        return false;
+    }
+    return true;
+}
+```
+
+There is **no timeout and no attempt counter**. It reposts every 50 ms for as
+long as `init.svc.bootanim` reads `running`, and only a `true` from it reaches
+`SurfaceControl.bootFinished()`, `bootAnimationComplete()` and therefore
+`finishBooting()`. A `bootanimation` left SIGSTOPped is alive, so init keeps the
+service `running` for ever, so the RESTARTED framework's WMS would poll for ever
+and that boot could never complete. Not a one-boot risk - a permanent one.
+Boot 169b76dd also shows the restarted framework starting a FRESH
+`bootanimation` (pid 6587), which it could only do because the old one had
+exited; a stopped one would have made `start bootanim` a no-op and left the new
+SurfaceFlinger with no animation at all. **So the SIGSTOP route is closed**, and
+with it any plan that keeps `init.svc.bootanim` running across the teardown.
+
+**And the 460 ms has a name.** Boot 169b76dd's native profile reports
+`TRIG ok i=3` and `TRIG ok t_ms=920`, with every gate and all six patches done
+at 612 ms of a 1 630 ms call. 920 ms is exactly the old ramp's cumulative settle
+through its fourth attempt - `2 * (30 + 60 + 120 + 250)` ms, since each
+iteration sleeps `settle_us` before firing and again after. So **more than half
+of that native call was the ramp's own waiting**, and the comparison boot
+`782db5bc` took 374 ms for the same call because its trigger landed at `i=0`.
+The 4x variance in the native transaction is this ramp, not the exploit.
+
+`kSettleUs` is therefore flattened at the head and lengthened by two attempts,
+with the four-entry 500 ms tail untouched:
+
+|  | attempt ends at (ms) |
+|---|---|
+| qualified | 60 · 180 · 420 · 920 · 1920 · 2920 · 3920 · 4920 |
+| now | 60 · 120 · 240 · 360 · 600 · 1100 · 2100 · 3100 · 4100 · 5100 |
+
+The property that makes this safe to change is **dominance**: at every point in
+wall-clock time the new ramp has fired at least as often as the one that was
+physically qualified, so no device in trouble loses an attempt it has today. The
+degraded device this ramp was last tuned for succeeded at `i=4` after 1 920 ms;
+by that same 1 920 ms the new table is at `i=6`. Worst case grows 180 ms.
+`tools/profile_binding_audit.py` now checks the dominance arithmetic rather than
+a fixed table, so the head may be tuned again and may not be made slower.
+
+On a boot like 169b76dd this takes 560 ms off the native call, which is more
+than the 460 ms that boot was short by.
+
+**The owed early reading, finally taken.** The hold record from boot 169b76dd
+survived into the next boot and carries it: at `held_at_ms=14664`,
+`sys.boot_completed=ABSENT dev.bootcomplete=ABSENT
+dev.platform_bootcomplete=ABSENT init.svc.zygote=running
+init.svc.bootchecker=running init.svc.bootchecker-bootc=ABSENT`. So in the early
+window **none of the three boot-health flags are set yet** and `bootchecker` is
+`running`, while `bootchecker-bootc` - the service the `dev.bootcomplete=1` rule
+starts - does not exist. That is the direct read of the two `init.svc.*`
+properties that 3.6.2 has recorded as owed since 2026-10-15. It answers what a
+teardown in that window MEETS; it still says nothing about what
+`dev.platform_bootcomplete` does in a boot that goes on to roll back.
+
+`33_display_kernel.txt` answered nothing: collected at 607 s of uptime, the
+kernel ring had rotated to two unrelated DSI clock lines. The mechanism behind
+the frozen frame is still unestablished, and that reading has to be taken soon
+after the boot it is about.
