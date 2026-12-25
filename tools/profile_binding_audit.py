@@ -3882,7 +3882,7 @@ def audit(json_mode=False):
              "reading whether one is running. A write of 0 does not bring back "
              "an exited animation, so an unguarded hold would make the gate "
              "read this app's own output (AGENTS.md 2).")
-    if 'BootAnimationFreezeController.release(\n                    bootId, "the dispatch refused")' \
+    if 'BootAnimationFreezeController.release(\n                    holdToken, bootId, "the dispatch refused")' \
             not in dispatch_src:
         fail("DfrEarlyRootDispatch.kt does not release the hold when it "
              "refuses, so a refused dispatch would leave the animation up for "
@@ -3897,6 +3897,28 @@ def audit(json_mode=False):
     # other having run.
     if "freeze.hold(bootId)" not in early_service_src:
         fail("DfrEarlyRootService.kt no longer re-enters the hold.")
+    # One dispatch may not end another's hold. Boot 782db5bc: the second
+    # dispatch declined to hold and then released the first one's, reporting its
+    # 1 402 ms and 6 writes as its own.
+    if "holdToken != 0" not in dispatch_src or "holdToken != 0" not in early_service_src:
+        fail("a release is no longer scoped to the caller's own hold token. "
+             "Boot 782db5bc had one dispatch end another dispatch's hold.")
+    # A release restores; it does not decide. Boot 782db5bc again: a refusing
+    # dispatch in the restarted boot wrote 1 and cut that boot's own animation
+    # from ~15 s to 8.7 s, with WMS never having asked for the exit.
+    # The call, not the mention: both names appear in the comment that explains
+    # them.
+    if "BootAnimationFreeze.releaseValue(bootAskedToExit)" not in ctl_src:
+        fail("BootAnimationFreezeController no longer distinguishes a boot that "
+             "asked for the exit from one that did not, so a release would end "
+             "an animation the boot still wanted on screen (boot 782db5bc).")
+    # The race is won by the callback, not by the rewrite period. 300 ms lost it
+    # by 299 ms in boot 782db5bc.
+    if ".also { addChangeCallback(it) }" not in ctl_src:
+        fail("BootAnimationFreezeController does not register a property-change "
+             "callback. WindowManagerService writes 1 once and the animation "
+             "re-reads within 50 ms, so a periodic rewrite alone loses the "
+             "race - which boot 782db5bc measured.")
     # bootanimState must not answer from the property this app writes alone.
     env_src = dfr_source("EarlyRootEnv.kt")
     # The literal appears in the comment that explains it, so the READ is what
@@ -3912,7 +3934,7 @@ def audit(json_mode=False):
     # finally so a throw cannot leave a device in an animation whose boot never
     # completes.
     if "finally {" not in early_service_src \
-            or 'freeze.release(bootId, "no teardown was dispatched")' \
+            or 'freeze.release(holdToken, bootId, "no teardown was dispatched")' \
             not in early_service_src:
         fail("DfrEarlyRootService.kt does not release the boot-animation hold "
              "on the paths that do not dispatch a teardown.")

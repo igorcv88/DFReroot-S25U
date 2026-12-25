@@ -89,11 +89,21 @@ public final class BootAnimationFreeze {
     public static final String RELEASE = "1";
 
     /**
-     * How often the hold is rewritten. Below Samsung's observed ~840 ms read
-     * cadence with room for one missed tick, and above the cost of a property
-     * write, which is a socket round trip to init.
+     * How often the hold is rewritten, as a BACKSTOP only.
+     *
+     * <p>300 ms was the first value and boot 782db5bc measured it losing: the
+     * hold read back as held at 14 740 ms and the animation read 1 and exited
+     * 299 ms later. WindowManagerService writes 1 once and the animation
+     * re-reads at up to {@code MAX_CHECK_EXIT_INTERVAL_US} = 50 ms, so any
+     * rewrite period above that loses the race by construction.
+     *
+     * <p>The race is actually won by the property-change callback in
+     * {@code BootAnimationFreezeController}, which rewrites within about a
+     * millisecond of WMS's write. This interval is what covers a callback that
+     * never fires, so it is below the animation's own check interval and not
+     * merely below its logging cadence.
      */
-    public static final long REWRITE_INTERVAL_MS = 300L;
+    public static final long REWRITE_INTERVAL_MS = 25L;
 
     /**
      * The longest this process will hold the animation without being told to
@@ -114,6 +124,31 @@ public final class BootAnimationFreeze {
     public static final String UNKNOWN = "UNKNOWN";
 
     private BootAnimationFreeze() {
+    }
+
+    /**
+     * What to write when the hold ends, or null to write nothing.
+     *
+     * <p>This exists because of a harm boot 782db5bc produced. A second
+     * dispatch in the restarted boot took the hold at 20 646 ms, refused 8 ms
+     * later, and its release wrote 1 - and the animation read that 1 and
+     * exited at 20 659 ms, with the restarted boot's animation cut from the
+     * ~15 s it ran in boot a0c89bba to 8.7 s. WindowManagerService had not
+     * written 1 at all: the hold's read-back was 0. So the release ENDED an
+     * animation the boot still wanted on screen.
+     *
+     * <p>So a release restores, it does not decide. If the boot asked for the
+     * exit while the hold was up - which is observable, because clearing that
+     * write is the hold's whole job - the release hands the exit back by
+     * writing 1. If it never did, the property is left at 0, which is exactly
+     * where the boot had it, and WMS's own write ends the animation when the
+     * boot is ready.
+     *
+     * @param bootAskedToExit whether a write of 1 was observed and cleared
+     *                        while the hold was up
+     */
+    public static String releaseValue(boolean bootAskedToExit) {
+        return bootAskedToExit ? RELEASE : null;
     }
 
     /**

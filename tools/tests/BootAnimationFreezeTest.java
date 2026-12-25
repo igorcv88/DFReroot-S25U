@@ -17,6 +17,7 @@ public final class BootAnimationFreezeTest {
         verdicts();
         budget();
         constants();
+        releaseValue();
         record();
         System.out.println("BootAnimationFreezeTest: " + passed + "/"
                 + (passed + failed) + " passed");
@@ -65,14 +66,35 @@ public final class BootAnimationFreezeTest {
         eq("1", BootAnimationFreeze.RELEASE, "1 is what WMS writes");
         // Below Samsung's observed ~840 ms read cadence, with room for a missed
         // tick: a slower rewrite loses the race against WMS's own write of 1.
+        // 300 ms was the first value and boot 782db5bc measured it losing by
+        // 299 ms. AOSP's BootAnimation re-reads at up to
+        // MAX_CHECK_EXIT_INTERVAL_US = 50 ms, so the backstop has to be below
+        // the animation's CHECK interval, not below its logging cadence.
         yes(BootAnimationFreeze.REWRITE_INTERVAL_MS > 0
-                && BootAnimationFreeze.REWRITE_INTERVAL_MS <= 400,
-                "the rewrite beats the animation's read cadence");
+                && BootAnimationFreeze.REWRITE_INTERVAL_MS < 50,
+                "the backstop rewrite beats the animation's check interval");
         // Has to cover dispatch -> post-root -> exec (~3.5 s measured) and stay
         // far from any plausible firmware boot watchdog.
         yes(BootAnimationFreeze.WATCHDOG_BUDGET_MS >= 10_000L
                 && BootAnimationFreeze.WATCHDOG_BUDGET_MS <= 60_000L,
                 "the budget covers the chain and stays bounded");
+    }
+
+    private static void releaseValue() {
+        // The boot asked for the exit while the hold was up: hand it back.
+        eq(BootAnimationFreeze.RELEASE, BootAnimationFreeze.releaseValue(true),
+                "a cleared write of 1 is handed back on release");
+        // It never asked. Boot 782db5bc: a refusing dispatch wrote 1 here and
+        // cut the restarted boot's own animation from ~15 s to 8.7 s, with
+        // WindowManagerService never having asked for the exit. A release
+        // restores; it does not decide.
+        if (BootAnimationFreeze.releaseValue(false) != null) {
+            failed++;
+            System.out.println("  FAIL - a release must write nothing when the"
+                    + " boot never asked for the exit");
+        } else {
+            passed++;
+        }
     }
 
     private static void record() {

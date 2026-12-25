@@ -140,12 +140,12 @@ class DfrEarlyRootService : Service() {
          * the service can also be reached when the dispatch's own hold was
          * refused, and a second call then changes nothing.
          */
-        freeze.hold(bootId)
+        val holdToken = freeze.hold(bootId)
         try {
             driveGated(bootId, serviceStartMs, callbackGeneration, intentTrigger)
         } finally {
-            if (!freeze.handedOff()) {
-                freeze.release(bootId, "no teardown was dispatched")
+            if (holdToken != 0 && !freeze.handedOff()) {
+                freeze.release(holdToken, bootId, "no teardown was dispatched")
             }
         }
     }

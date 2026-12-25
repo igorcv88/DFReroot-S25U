@@ -118,10 +118,11 @@ object DfrEarlyRootDispatch {
          * gate below refuses on the device's own state.
          */
         val animBefore = EarlyRootEnv.bootanimState()
-        if (animBefore == EarlyRootPolicy.BOOTANIM_RUNNING) {
+        val holdToken = if (animBefore == EarlyRootPolicy.BOOTANIM_RUNNING) {
             BootAnimationFreezeController.hold(bootId)
         } else {
             Log.i(TAG, "[DFR][BOOTANIM] not holding: bootanim_state=$animBefore")
+            0
         }
         var handedToService = false
         try {
@@ -131,9 +132,15 @@ object DfrEarlyRootDispatch {
                 stopThermal, abandoned)
             return handedToService
         } finally {
-            if (!handedToService) {
+            /*
+             * Only OUR hold, and only when this dispatch is the one that ends.
+             * Boot 782db5bc had a second dispatch release the first one's hold
+             * and report its 1 402 ms as its own; the token is what makes that
+             * impossible rather than unlikely.
+             */
+            if (holdToken != 0 && !handedToService) {
                 BootAnimationFreezeController.release(
-                    bootId, "the dispatch refused")
+                    holdToken, bootId, "the dispatch refused")
             }
         }
     }

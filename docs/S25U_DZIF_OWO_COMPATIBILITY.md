@@ -2755,3 +2755,75 @@ same animation; `ro.product.bootanim.file`, `ro.bootanim.quiescent.enabled` and
 so the counter moved DOWN between captures and whatever it tracks is not a
 monotonic incident count. `dev.boot_count=0`. No rollback and no panic record in
 this boot.
+
+### Boot 782db5bc (2026-12-25, 11:39): the hold works, and loses by 299 ms
+
+Build `ci.133` = commit 16e5e12, the hold moved into the dispatch. The owner:
+"Rodou mas a lock screen apareceu por meio segundo."
+
+The chain ran, and it was the fastest recorded: `EARLY_ROOT_DISPATCHED` 14 744,
+`NATIVE_RETURNED` 15 264, `POST_ROOT_COMPLETE` 16 189 (`wait_ms=888`),
+`exec_start` 16 360, `exec_returned` 16 473. Dispatch to teardown: **1.6 s**.
+
+Three facts about the hold, and each one is a defect it exposed.
+
+**1. Samsung's policy allows the write.** `[DFR][BOOTANIM] HOLD=HELD` at
+11:39:09.271, read back as 0 from `u:r:system_server:s0` with no root. That
+question is settled: this app can hold the animation.
+
+**2. The 300 ms rewrite loses the race, by almost exactly its own period.**
+
+```
+11:39:09.271  DFReroot: [DFR][BOOTANIM] HOLD=HELD
+11:39:09.570  BootAnimation: service.bootanim.exit = 1      <- 299 ms later
+11:39:09.612  sf_stop_bootanim: 15026
+```
+
+WindowManagerService writes 1 once, from this same process, and AOSP's
+BootAnimation re-reads at up to `MAX_CHECK_EXIT_INTERVAL_US` = 50 ms. A rewrite
+period above that loses by construction; the ~840 ms figure the first version was
+sized against is Samsung's LOGGING cadence, not its check interval. The race is
+now won by `SystemProperties.addChangeCallback`, which fires on the write itself
+and clears it within about a millisecond, with the periodic rewrite dropped to
+25 ms as a backstop for a callback that never registers.
+
+**3. A refusing dispatch ended an animation the boot still wanted, and ended
+another dispatch's hold.** Two separate defects in one line each:
+
+```
+11:39:10.668  [DFR][BOOTANIM] not holding: bootanim_state=BOOTANIM_EXITED
+11:39:10.671  [DFR][BOOTANIM] RELEASE (the dispatch refused) elapsed_ms=1402 writes=6
+```
+
+The second dispatch declined to hold - correctly - and then released the FIRST
+one's hold, reporting its 1 402 ms and 6 writes as its own. [hold] now returns a
+token and [release] ignores a caller that does not hold it.
+
+And in the restarted boot:
+
+```
+11:39:20.646  [DFR][BOOTANIM] HOLD=HELD
+11:39:20.654  [DFR][BOOTANIM] RELEASE (the dispatch refused) elapsed_ms=8 writes=2
+11:39:20.659  BootAnimation: service.bootanim.exit = 1
+11:39:21.676  sf_stop_bootanim: 27089
+```
+
+A third dispatch held for 8 ms, refused, and its release wrote 1 - and the
+animation read that 1 and exited 5 ms later. The hold's own read-back had been
+0, so WMS had not asked for the exit at all: the release ENDED it. The restarted
+boot's animation ran 8.7 s against the ~15 s it ran in boot a0c89bba, and
+`sf_stop_bootanim` followed immediately, so this write is what completed that
+boot rather than WMS deciding it was ready.
+
+So a release now restores rather than decides: it writes 1 only if a write of 1
+was observed and cleared while the hold was up - which is exactly "the boot asked
+for the exit" - and otherwise leaves the property at 0, where the boot had it.
+`BootAnimationFreeze.releaseValue` is that one line, with its negative case
+tested.
+
+**What the owner saw.** The animation left at 15 026 ms and SurfaceFlinger went
+down with the teardown at about 16 400 ms, so the lock screen was live for
+roughly 1.4 s and then frozen until the restarted boot's animation at 17 400 ms.
+With the callback in place that window is the one thing left between the hold
+and the teardown, and in this boot the hold was taken 284 ms before WMS's write:
+the margin now needed is the callback's latency, not 300 ms.
