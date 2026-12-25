@@ -32,8 +32,16 @@ public class SoftRebootTeardownTest {
          * one that goes stale on purpose: the day an entry is added, it fails
          * and whoever added it writes the positive case beneath it.
          */
-        check("allowlist is empty or the positive case below was written",
-                listed == null);
+        /*
+         * The allowlist is no longer empty, so the positive case below is the
+         * one that matters. This assertion was the tripwire: while the list
+         * was empty it required emptiness, and the day an entry was added it
+         * failed - which is how the verdict/subcommand comparison bug was
+         * found, since an inert feature and an unauthorised one look
+         * identical until something is authorised.
+         */
+        check("an entry exists, so the positive cases below are live",
+                listed != null);
 
         // An unknown digest selects the conventional teardown, not the
         // restricted one. Absence of evidence is not permission.
@@ -87,14 +95,22 @@ public class SoftRebootTeardownTest {
 
         // Case sensitivity: a digest differing only in case is a different
         // string and must not match (AGENTS.md 3.1, same rule).
-        if (listed != null) {
-            eq("upper-case digest does not match",
-                    "DAEMON_NOT_KEEP_SF_CAPABLE",
-                    SoftRebootTeardown.verdict(listed.toUpperCase()));
-            eq("listed digest selects the restricted teardown",
-                    SoftRebootTeardown.RESTRICTED,
-                    SoftRebootTeardown.subcommand(listed));
-        }
+        eq("upper-case digest does not match",
+                "DAEMON_NOT_KEEP_SF_CAPABLE",
+                SoftRebootTeardown.verdict(listed.toUpperCase()));
+        eq("listed digest selects the restricted teardown",
+                SoftRebootTeardown.RESTRICTED,
+                SoftRebootTeardown.subcommand(listed));
+        eq("listed digest verdict", "RESTRICTED_KEEP_SF",
+                SoftRebootTeardown.verdict(listed));
+        // The two strings are different kinds of thing, and conflating them is
+        // precisely the bug this file found: a verdict is never a subcommand.
+        check("the verdict is not the subcommand string",
+                !SoftRebootTeardown.RESTRICTED.equals("RESTRICTED_KEEP_SF"));
+        String dr = SoftRebootTeardown.describe(listed);
+        check("describe agrees with subcommand for a listed digest",
+                dr.contains("teardown=soft-reboot-keep-sf")
+                        && dr.contains("verdict=RESTRICTED_KEEP_SF"));
 
         System.out.println("SoftRebootTeardown: " + checks + " checks, "
                 + failures + " failures");

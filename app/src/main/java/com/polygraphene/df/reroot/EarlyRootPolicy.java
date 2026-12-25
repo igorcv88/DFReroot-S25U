@@ -1136,7 +1136,21 @@ public final class EarlyRootPolicy {
             // list means: permission to ATTEMPT, never evidence of safety.
             artefactKey(
                     "samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys",
-                    "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e04937545439db"));
+                    "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e04937545439db"),
+            // Owner decision 2026-12-25: the OWO pair rebuilt with
+            // `soft-reboot-keep-sf`, a teardown restricted to the zygotes so
+            // SurfaceFlinger survives it. The embedded module is BYTE-IDENTICAL
+            // to the entry above (a7d03cb9...), proven by the promotion tool
+            // rather than assumed, so nothing about the kernel half changed.
+            // The service list it cycles was corrected against the device's own
+            // init.zygote64.rc, which RMGLabs-Payloads commits with digests.
+            // Promotion: https://github.com/igorcv88/RMGLabs-Payloads/actions/runs/51845017963
+            // Authorization is permission to ATTEMPT. No boot has been taken
+            // with this pair, and SurfaceFlinger surviving is a necessary
+            // condition for the visual goal, never a sufficient one.
+            artefactKey(
+                    "samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys",
+                    "8537418b985ee8a586b876cd2562723addb4a123d54fa0ccd86ba6eccb14834d"));
 
     private EarlyRootPolicy() {}
 

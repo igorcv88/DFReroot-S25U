@@ -6338,7 +6338,16 @@ def audit(json_mode=False):
         fail("SoftRebootTeardown no longer defines the conventional teardown; "
              "the owner required it kept as the alternative for module sets "
              "the restricted form cannot serve")
-    if "RESTRICTED.equals(verdict(" not in teardown_src:
+    # VERDICT_RESTRICTED, not RESTRICTED: the first version of subcommand()
+    # compared the verdict against the SUBCOMMAND string, which is never equal,
+    # so the restricted teardown could never be selected. An empty allowlist
+    # made that look exactly like "nothing is authorised yet".
+    if "RESTRICTED.equals(verdict(" in teardown_src \
+            and "VERDICT_RESTRICTED.equals(verdict(" not in teardown_src:
+        fail("subcommand() compares the verdict against the SUBCOMMAND string; "
+             "they are different kinds of value and the comparison can never "
+             "hold, so the restricted teardown would never be selected")
+    if "VERDICT_RESTRICTED.equals(verdict(" not in teardown_src:
         fail("subcommand() no longer derives from verdict(); the two could "
              "then disagree, and the log would say one thing while the daemon "
              "was asked for another (3.7)")

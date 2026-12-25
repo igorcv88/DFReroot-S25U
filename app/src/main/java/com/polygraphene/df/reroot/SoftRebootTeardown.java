@@ -68,7 +68,13 @@ public final class SoftRebootTeardown {
      * across a zygote restart. A daemon that tears userspace down less
      * completely than init does is not a daemon to authorise.
      */
-    private static final Set<String> KEEP_SF_CAPABLE_DAEMONS = Set.of();
+    private static final Set<String> KEEP_SF_CAPABLE_DAEMONS = Set.of(
+            // Owner decision 2026-12-25. Built from the corrected service
+            // list: seven services, read off the device's own
+            // init.zygote64.rc, plus the three onrestart commands that are
+            // not restarts - including the zygote_kwl wakelock init holds
+            // across a zygote restart.
+            "8537418b985ee8a586b876cd2562723addb4a123d54fa0ccd86ba6eccb14834d");
 
     /**
      * The subcommand to pass, given the digest of the daemon actually pinned
@@ -78,7 +84,16 @@ public final class SoftRebootTeardown {
      *                         pinned for this device
      */
     public static String subcommand(String pinnedKsudSha256) {
-        return RESTRICTED.equals(verdict(pinnedKsudSha256)) ? RESTRICTED : CONVENTIONAL;
+        /*
+         * VERDICT_RESTRICTED, not RESTRICTED. The first version of this line
+         * compared the verdict against the SUBCOMMAND string, so it was never
+         * equal and the restricted teardown could never be selected - and an
+         * empty allowlist made that indistinguishable from "nothing is
+         * authorised yet". SoftRebootTeardownTest's deliberately-stale
+         * assertion caught it on the first entry added.
+         */
+        return VERDICT_RESTRICTED.equals(verdict(pinnedKsudSha256))
+                ? RESTRICTED : CONVENTIONAL;
     }
 
     /**

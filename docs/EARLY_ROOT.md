@@ -1211,3 +1211,54 @@ list the expensive way:
    and mostly XBL/ABL on 2026-10-12, so it is not a substitute for (2).
 
 `pstore` and `logcat -L` are empty on this firmware and prove nothing.
+
+---
+
+**Owner decision, 2026-12-25 (DZIF OWO, restricted teardown):** authorize the
+OWO pair rebuilt with `soft-reboot-keep-sf`, a teardown restricted to the
+zygotes so SurfaceFlinger survives it, for
+`samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys`
+with daemon SHA-256
+`8537418b985ee8a586b876cd2562723addb4a123d54fa0ccd86ba6eccb14834d`.
+
+The 5,811,816-byte asset matches the C, Kotlin and JSON pins and the C
+test's own literal. It came from the LAB promotion of RMGLabs-Payloads
+`0b0ed17` (run `51845017963`), whose receipt records
+`candidate: keepsf-review` and `physical_validation: NOT_PERFORMED`.
+
+**The embedded module is byte-identical to the previous entry's**,
+`a7d03cb96961916ab2612bd54e2ca7d572bb77ec92abefa123101f43b38c4397`. That is
+proven, not assumed: `promote_managerless_lab.py` compares the built module's
+digest against the one already committed and refuses a candidate that moved
+it. Nothing about the kernel half, SELinux, or the root predicates changed —
+this is a ksud-only patch.
+
+### What this authorization costs, stated plainly
+
+The entry is added **beside** the previous OWO entries, not in place of them.
+Withdrawing an authorization the owner gave is a decision the owner did not
+make, and the earlier pairs stay armable.
+
+The restricted teardown has **no physical evidence**. It has never run on this
+device, or any device. What is established is narrower:
+
+- the service list it cycles was read off the device's own
+  `/system/etc/init/hw/init.zygote64.rc`, committed with digests at
+  `RMGLabs-Payloads/kernelsu/evidence/restricted-teardown/device-rc/`, and CI
+  fails if the two diverge;
+- the three `onrestart` commands that are not restarts are reproduced,
+  including the `zygote_kwl` wakelock init holds across a zygote restart;
+- `soft_reboot()` is unchanged in this build, so the conventional teardown
+  remains available through the `soft-reboot` subcommand and
+  `SoftRebootTeardown` chooses between them from this digest;
+- `surfaceflinger.rc`'s `onrestart restart --only-if-running zygote` explains
+  why the conventional teardown blacks the screen and replays the animation.
+
+**SurfaceFlinger surviving is a necessary condition for the visual goal, never
+a sufficient one.** Whether a single continuous animation is actually achieved
+is answered by a physical boot and by nothing in this repository.
+
+The first keepsf builds, `f3e76055…` and the first promoted `1f506729…`, are
+deliberately absent from both allowlists: they predate the correction, cycle
+six of the seven services init cycles and take no wakelock.
+`tools/profile_binding_audit.py` fails by name if either is added.
