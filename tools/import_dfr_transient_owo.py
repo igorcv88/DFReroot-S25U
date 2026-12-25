@@ -19,16 +19,52 @@ import re
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ksud_contract  # noqa: E402  (needs the path above)
+
 ROOT = Path(__file__).resolve().parent.parent
-NAME = "ksud-pa3q-S938BXXUCDZIF-OWO-dfreroot-transient-review-v3.3.0"
-KO = ("android15-6.6_kernelsu-pa3q-S938BXXUCDZIF-OWO-"
-      "dfreroot-managerless-review-v3.3.0.ko")
+# Which reviewed dfreroot candidate this run imports. Both are built by the
+# same workflow from the same patch chain; keepsf adds the zygote-only teardown
+# patch, so its daemon carries a second subcommand and nothing else differs.
+#
+# The candidate is named explicitly rather than sniffed, because the build
+# provenance cannot tell them apart: ksu_patches lists neither
+# managerless-app-grants nor restricted-teardown, so two different binaries
+# produce provenance that reads identically but for the digest and the name.
+# What actually binds the keepsf candidate to its patch is REQUIRED_MARKERS
+# below, read out of the compiled bytes.
+CANDIDATES = {
+    "transient": (
+        "ksud-pa3q-S938BXXUCDZIF-OWO-dfreroot-transient-review-v3.3.0",
+        "android15-6.6_kernelsu-pa3q-S938BXXUCDZIF-OWO-"
+        "dfreroot-managerless-review-v3.3.0.ko",
+    ),
+    "keepsf": (
+        "ksud-pa3q-S938BXXUCDZIF-OWO-dfreroot-keepsf-review-v3.3.0",
+        "android15-6.6_kernelsu-pa3q-S938BXXUCDZIF-OWO-"
+        "dfreroot-managerless-review-v3.3.0.ko",
+    ),
+}
+NAME = None  # bound from --candidate in main()
+KO = None
 TARGET = "pa3q-S938BXXUCDZIF"
 KERNEL = "6.6.127-android15-8-p33f4ffe-abogkiS938BXXUCDZIF-4k"
 # The predecessor this import replaces: the audited managerless Secure Late-Load
 # daemon from run 43296818818, pinned in f1597e1.
-OLD = "be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591"
-OLD_SIZE = "5819432"
+# The predecessor is DERIVED from the bundled asset's own bytes and then
+# required to be named by every pin site, rather than hardcoded.
+#
+# It used to be a constant, and the constant went stale: it still named the
+# be457826 daemon after the 51395669856 import moved the tree to d717d192, so
+# the tool would have refused every tree it was pointed at - fail-closed, and
+# useless. Deriving it is not weaker, because what the constant actually
+# protected was "the tree is the one I think it is", and requiring all five
+# copies to agree proves that directly. A disagreement refuses, which is the
+# AGENTS.md 3.10 drift the audits also catch.
+#
+# --expect-predecessor still asserts one explicitly when the caller knows it.
+OLD = None  # derived in main()
+OLD_SIZE = None
 META = Path("tools/dzif_owo_profile.json")
 C = Path("app/src/main/jni/target_profile.c")
 KT = Path("app/src/main/java/com/polygraphene/df/reroot/KsudStage.kt")
@@ -47,6 +83,18 @@ REQUIRED_MARKERS = (
     b"DFR_PERSISTENT_RESTORECON=SKIPPED",
     b"POST_ROOT_KSU_CONTROL_AFTER_RESTORE",
     b"POST_ROOT_COMPLETE=PASS",
+)
+
+# Only the keepsf candidate. These are the restricted teardown's own literals:
+# the subcommand the app asks for, the Samsung service init cycles that AOSP
+# does not have, and the wakelock init holds across a zygote restart. A build
+# without the patch has none of them, so importing a plain managerless daemon
+# under the keepsf name is refused by its bytes rather than by its filename.
+KEEPSF_MARKERS = (
+    b"soft-reboot-keep-sf",
+    b"perfmond",
+    b"zygote_kwl",
+    b"abort_fuse",
 )
 
 
@@ -120,7 +168,44 @@ def main():
     ap.add_argument("--run-id", required=True, type=int)
     ap.add_argument("--verify-only", action="store_true",
                     help="validate the CI artifact and capability report without modifying the worktree")
+    ap.add_argument("--candidate", choices=sorted(CANDIDATES), required=True,
+                    help="which reviewed dfreroot candidate this artifact is")
+    ap.add_argument("--expect-predecessor", metavar="SHA256",
+                    help="assert the bundled asset being replaced is this digest")
     args = ap.parse_args()
+
+    global NAME, KO, OLD, OLD_SIZE
+    NAME, KO = CANDIDATES[args.candidate]
+
+    # Derive the predecessor from the asset, then require every pin to name it.
+    # Done before anything reads OLD, and before the artifact is touched, so a
+    # tree whose five copies disagree refuses without having looked at the
+    # candidate at all.
+    asset_path = ROOT / ASSET
+    require(asset_path.is_file(), "the OWO asset is not bundled")
+    old_bytes = asset_path.read_bytes()
+    OLD, OLD_SIZE = digest(old_bytes), str(len(old_bytes))
+    if args.expect_predecessor:
+        require(OLD == args.expect_predecessor,
+                "bundled OWO asset is %s, --expect-predecessor says %s"
+                % (OLD, args.expect_predecessor))
+    pin_sites = {
+        str(META): json.loads((ROOT / META).read_text(encoding="utf-8")),
+        str(C): (ROOT / C).read_text(encoding="utf-8"),
+        str(KT): (ROOT / KT).read_text(encoding="utf-8"),
+        str(TEST_C): (ROOT / TEST_C).read_text(encoding="utf-8"),
+    }
+    meta = pin_sites.pop(str(META))
+    require(meta.get("id") == "S25U_DZIF_OWO"
+            and meta.get("ksud_sha256") == OLD
+            and meta.get("ksud_size") == int(OLD_SIZE),
+            "the JSON profile does not pin the bundled OWO asset")
+    for where, text in pin_sites.items():
+        needle = split_c_hex(OLD) if where == str(TEST_C) else OLD
+        require(needle in text,
+                "%s does not pin the bundled OWO asset %s" % (where, OLD))
+        require(OLD_SIZE in text,
+                "%s does not pin the bundled asset's size %s" % (where, OLD_SIZE))
 
     directory = args.artifact_dir.resolve(strict=True)
     verify_sidecars(directory)
@@ -154,6 +239,33 @@ def main():
             "embedded module does not match provenance")
     require(all(marker in binary for marker in REQUIRED_MARKERS),
             "transient/closeout strings missing from compiled daemon")
+
+    # The contract the app blocks on, read out of the candidate's bytes before
+    # it is bundled. tools/ksud_contract.py holds the run that failed for want
+    # of this: an rmg-profile daemon passed every identity gate, completed the
+    # whole native chain, and then timed out at POST_ROOT because it does not
+    # contain /data/system/dfreroot-post-root at all. The audits catch it after
+    # the fact; refusing it here means it never reaches the worktree.
+    verdict, contract_failures = ksud_contract.evaluate(binary)
+    require(verdict == "PASS",
+            "candidate daemon fails the DFR contract: "
+            + "; ".join(contract_failures))
+
+    # And, for keepsf, the restricted teardown's own literals - because the
+    # provenance cannot distinguish the candidates (see CANDIDATES above).
+    if args.candidate == "keepsf":
+        absent = [m.decode() for m in KEEPSF_MARKERS if m not in binary]
+        require(not absent,
+                "candidate was imported as keepsf but its bytes carry no "
+                "restricted teardown (%s absent); the provenance names neither "
+                "the managerless nor the teardown patch, so these literals are "
+                "what bind the candidate to its build"
+                % ", ".join(absent))
+    else:
+        require(b"soft-reboot-keep-sf" not in binary,
+                "candidate carries the restricted teardown but was imported as "
+                "%s; import it as keepsf or the app would select a teardown "
+                "the pins do not describe" % args.candidate)
 
     # Audit the exact bytes before accepting the sidecar's claimed identity.
     # String markers alone do not show that the restricted native capability
