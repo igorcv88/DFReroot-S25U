@@ -394,12 +394,25 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         timing.at("exec_returned_ms", now())
         AutoRootStore.writeSoftRebootTiming(timing.format(true))
         /*
-         * Reaching this line means the teardown did not take this process, so
-         * the animation is covering a restart that is not coming. Released now
-         * rather than left to the watchdog: 45 s of animation over a working
-         * framework is the failure this hold must never produce.
+         * ONLY on a failed exec, and the difference cost a physical boot.
+         *
+         * The first draft released here unconditionally, reasoning that a
+         * process still alive means the teardown did not happen. Boot 92038a97
+         * refuted it: `BOOTANIM_HOLD=HELD` at 22:14:32.841,
+         * `BOOTANIM_RELEASE=DONE (exec returned rc=0)` 252 ms later, and the
+         * framework restart after that. ksud daemonises and returns 0, THEN
+         * tears userspace down - so rc=0 is the path the hold exists for, and
+         * releasing on it took the animation away immediately before the
+         * teardown it was covering. The hold worked; its release defeated it.
+         *
+         * A non-zero rc is the real "the restart is not coming": released at
+         * once rather than left to the watchdog, because an animation over a
+         * working framework is the failure this must never produce.
          */
-        releaseBootAnimation(transport, animationHeld, bootId, "exec returned rc=${outcome.rc}")
+        if (outcome.rc != 0) {
+            releaseBootAnimation(
+                transport, animationHeld, bootId, "exec failed rc=${outcome.rc}")
+        }
         /*
          * Reaching this line at all means the teardown did not take this process,
          * so the record must stop implying one. Every outcome below is a fact this

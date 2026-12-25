@@ -2412,3 +2412,56 @@ evidence about the chain's own internal intervals. It is **not** a sample for
 the boot-animation question, whose quantity is the gap between the scheduler's
 hand-off and `sf_stop_bootanim`, and whose other two samples come from ordinary
 boots.
+
+### Boot 92038a97 (2026-12-24): the hold works, and its release defeated it
+
+First physical run of the boot-animation hold and of the phase record.
+
+**The hold itself: PASS.** `BOOTANIM_HOLD=HELD rc=0`. SELinux Enforcing did not
+refuse `setprop service.bootanim.exit 0` or `setprop ctl.start bootanim` from
+the chain's own root shell, which was the open question.
+
+**The defect, measured rather than reasoned.** The release ran 252 ms later:
+
+```
+22:14:32.841 BOOTANIM_HOLD=HELD rc=0
+22:14:33.093 BOOTANIM_RELEASE=DONE (exec returned rc=0)
+```
+
+ksud daemonises, returns 0 and tears userspace down **afterwards**, so rc=0 is
+the successful dispatch, not evidence that the teardown did not happen. The
+first draft released on every exec return, on the premise that a surviving
+process means no teardown. The animation was therefore taken down immediately
+before the teardown it existed to cover: net effect zero. Fixed to release only
+on `rc != 0`, with an audit guard naming this boot.
+
+**What the hold would have covered**, from this boot's own clocks:
+
+| event | elapsed ms |
+|---|---|
+| job entered | 15 465 |
+| native returned | 16 913 |
+| `sf_stop_bootanim` (first boot) | 16 939 |
+| post-root complete | 18 206 |
+| hold taken | 19 247 |
+| exec | 19 260 |
+| restarted `boot_progress_start` | 20 964 |
+| restarted `boot_progress_enable_screen` | 33 341 |
+| restarted `sf_stop_bootanim` | 36 572 |
+
+19 247 -> 36 572 is 17.3 s with nothing of ours on screen. That is the interval
+the hold covers once it is not released, and it is far longer than the 2-2.5 s
+the three earlier boots suggested: this boot's restart took 15.6 s from
+`boot_progress_start` to the restarted animation being dismissed.
+
+The 45 s watchdog therefore has 2.6x the observed need, not the 20x the earlier
+table implied. One sample.
+
+**Also in this capture, and unexplained:** `sys.rescue_boot_count=2` and
+`crashrecovery.rescue_boot_count=2`. The collector first read these in this
+boot, so there is no baseline and nothing here says when they were incremented.
+No RescueParty or rollback line appears in this boot's log,
+`post_crash_recovery_seen=0`, and `dumpsys dropbox` lists only `_RP` (ordinary
+reboot) entries with one `SYSTEM_FSCK` at 20:54:30 - which is the 27.8 s mount
+of boot 36e94b66, now attributed. Watch the counters across the next boots
+before reading anything into them.

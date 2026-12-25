@@ -3853,8 +3853,22 @@ def audit(json_mode=False):
                  "will clear the flag again.")
         if srr.count("releaseBootAnimation(") < 3:
             fail("the boot-animation hold is released on fewer paths than it "
-                 "was. A refusal after the hold and an exec that returns are "
-                 "both 'the restart is not coming'.")
+                 "was. A policy refusal and a FAILED exec are both 'the "
+                 "restart is not coming'.")
+        # Boot 92038a97: ksud daemonises, returns 0, and THEN tears userspace
+        # down, so an unconditional release here removes the animation 252 ms
+        # before the teardown it was covering - measured, not reasoned.
+        exec_at = srr.find("transport.execPinnedDaemon(")
+        after_exec = srr[exec_at:] if exec_at >= 0 else ""
+        rel_at = after_exec.find("releaseBootAnimation(")
+        if rel_at >= 0:
+            guard = after_exec[:rel_at]
+            if "outcome.rc != 0" not in guard:
+                fail("the boot-animation hold is released on EVERY exec return "
+                     "again. rc=0 is the successful dispatch: ksud daemonises, "
+                     "returns, and tears userspace down afterwards, so that "
+                     "release lands immediately before the teardown the hold "
+                     "exists to cover (boot 92038a97).")
     hold_fn = hold_src.split("public static String holdCommand()", 1)[-1]
     hold_fn = hold_fn.split("public static String releaseCommand()", 1)[0]
     watchdog = hold_fn.find("setsid")
