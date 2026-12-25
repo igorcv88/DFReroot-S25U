@@ -133,7 +133,11 @@ grab 30_thermalservice.txt dumpsys thermalservice
 # shutdown re-arm the journal and trace of the boot that just ran are one suffix
 # away, and reading only the live names would report an absence that is a
 # rename.
-for p in trace arm cycle journal incident enable \
+# `rearm` joined on 2026-12-25 after boot a982437d: the shutdown re-arm writes
+# its own record (EarlyRootStore.REARM_PATH) - when it ran, by which delivery,
+# and its outcome - and no collector read it, so a boot whose job never came
+# could not say whether the shutdown re-arm had even run.
+for p in trace arm cycle journal incident enable rearm \
          trace.prev cycle.prev journal.prev; do
     cat "/data/system/dfreroot-early-root-$p" > "$DIR/40_$p.txt" 2>> "$DIR/_stderr.txt"
     echo "[40_$p.txt exit_status=$?]" >> "$OUT"
@@ -182,9 +186,18 @@ echo "[20_jobscheduler.txt exit_status=$? reduced_from_bytes=$(wc -c < "$DIR/20_
 {
     for f in /data/system/job/jobs_*.xml /data/system/job/jobs.xml; do
         [ -e "$f" ] || continue
-        n=$(grep -c 'com.polygraphene.df.reroot' "$f" 2>/dev/null)
-        echo "$f mtime=$(stat -c %Y "$f" 2>/dev/null) lines_naming_us=${n:-0}"
-        grep 'com.polygraphene.df.reroot' "$f" 2>/dev/null | cut -c1-400
+        # JobStore writes through Xml.resolveSerializer, which is BINARY XML
+        # (ABX) on current builds: a text grep would count bytes, not jobs.
+        # abx2xml decodes it; a text store passes through cat unchanged.
+        if command -v abx2xml >/dev/null 2>&1 && abx2xml "$f" - > "$DIR/.jobs.xml" 2>/dev/null; then
+            how=abx2xml
+        else
+            cat "$f" > "$DIR/.jobs.xml" 2>/dev/null; how=raw
+        fi
+        n=$(grep -c '<job .*package="com.polygraphene.df.reroot"' "$DIR/.jobs.xml" 2>/dev/null)
+        echo "$f mtime=$(stat -c %Y "$f" 2>/dev/null) decoded=$how jobs_naming_us=${n:-0}"
+        grep '<job .*package="com.polygraphene.df.reroot"' "$DIR/.jobs.xml" 2>/dev/null | cut -c1-400
+        rm -f "$DIR/.jobs.xml"
     done
 } > "$DIR/43_persisted_jobs.txt" 2>> "$DIR/_stderr.txt"
 echo "[43_persisted_jobs.txt exit_status=$?]" >> "$OUT"
