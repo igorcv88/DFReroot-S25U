@@ -2315,3 +2315,29 @@ shutdown measures it:
 Cost: up to 3 s of shutdown, on system_server's main looper, only when the
 re-arm armed. The job store writes on `IoThread`, so this wait cannot block the
 write it waits for.
+
+### Boot 36e94b66 (2026-12-24): first boot after the persistence wait
+
+- Shutdown re-arm of boot 08293447: `outcome=ARMED persist=CONFIRMED
+  persist_wait_ms=1643`. The job store write landed 1.6 s after the arm.
+- The early job ran: entered 46 398, native 47 006 -> 47 549, post-root 48 535,
+  soft reboot dispatched 48 547, SELinux Enforcing, journal COMPLETE.
+- The whole boot was ~27 s late: `mount_all /vendor/etc/fstab.qcom --late`
+  (the /data mount) took 27 823 ms against 701-937 ms in the three earlier
+  captures. Cause not recorded: the collector dropped vold's fsck lines. Fixed
+  in the collector (fsck/libfs_mgr lines, boot reason properties, DropBox
+  SYSTEM_FSCK/LAST_KMSG listing in 31_boot_reason.txt).
+
+Chain position against the boot animation, three early runs:
+
+| boot | ams_ready | job entered | sf_stop_bootanim | dispatch | dispatch - anim end |
+|---|---|---|---|---|---|
+| e8146b67 | 15 265 | 17 139 | 18 627 | 19 728 | +1 101 |
+| 93e2e678 | 14 819 | 16 945 | 18 391 | 19 246 | +855 |
+| 36e94b66 | 44 592 | 46 398 | 47 982 | 48 547 | +565 |
+
+The job arrives 1.8-2.1 s after AMS ready and 1.4-1.6 s before the animation
+ends in all three, including the 27 s late boot. Job to dispatch is 2.1-2.6 s
+and dispatch to framework teardown about 1.4 s, so the lock screen is visible
+for roughly 2-2.5 s. In all three boots the native step had already returned
+(root available) BEFORE the animation ended.

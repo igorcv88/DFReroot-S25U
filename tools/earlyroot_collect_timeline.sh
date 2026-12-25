@@ -125,6 +125,16 @@ grab 12_enhanced_boot_stat.txt cat /proc/enhanced_boot_stat
 grab 13_boot_stat.txt cat /proc/boot_stat
 grab 20_jobscheduler.raw.txt dumpsys jobscheduler
 grab 30_thermalservice.txt dumpsys thermalservice
+# Why a boot was slow before zygote (boot 36e94b66: mount_all --late took
+# 27.8 s against ~0.8 s in every other recorded boot) and how the previous boot
+# ended. The vold fsck lines are also kept by the logcat filter above.
+{
+    for k in sys.boot.reason sys.boot.reason.last ro.boot.bootreason persist.sys.boot.reason.history; do
+        echo "$k=$(getprop $k)"
+    done
+    dumpsys dropbox 2>/dev/null | grep -aE 'SYSTEM_(FSCK|LAST_KMSG|BOOT|RESTART|SHUTDOWN)' | tail -20
+} > "$DIR/31_boot_reason.txt" 2>> "$DIR/_stderr.txt"
+echo "[31_boot_reason.txt exit_status=$?]" >> "$OUT"
 
 # The app's own records. Root-owned, so this script needs su.
 #
@@ -252,7 +262,7 @@ echo "[11_timeline.txt exit_status=$? lines=$(wc -l < "$DIR/11_timeline.txt" 2>/
 #   scheduler     any line naming this package, JobStore, the job namespace
 #                 (added after a982437d, whose job never ran and whose
 #                 filtered capture could not say why)
-grep -aE 'beginning of|polygraphene|JobStore|dfr-early-root|DFReroot|DirtyFrag|KernelSU|ksud|ksuinit|boot_progress_[a-z_]+|wm_boot_animation_done|sf_stop_bootanim|wm_set_keyguard_shown|KeyguardViewMediator|BootAnimation|LOCKED_BOOT_COMPLETED|finishBooting|am_proc_(start|bound|died)|Process [0-9]+ created for com\.android\.networkstack|NetworkStackClient|Zygote|am_crash|am_anr|AndroidRuntime|DEBUG *:|crash_dump|F libc|tombstone|Watchdog|Internal error|Kernel panic|Unable to handle kernel|PackageWatchdog|RescueParty|RollbackManager|CrashRecovery|bootchecker|avc: +denied.*(dfreroot|df_reroot|polygraphene|ksu)' \
+grep -aE 'beginning of|polygraphene|JobStore|dfr-early-root|DFReroot|DirtyFrag|KernelSU|ksud|ksuinit|boot_progress_[a-z_]+|wm_boot_animation_done|sf_stop_bootanim|wm_set_keyguard_shown|KeyguardViewMediator|BootAnimation|LOCKED_BOOT_COMPLETED|finishBooting|am_proc_(start|bound|died)|Process [0-9]+ created for com\.android\.networkstack|NetworkStackClient|Zygote|am_crash|am_anr|AndroidRuntime|DEBUG *:|crash_dump|F libc|tombstone|Watchdog|Internal error|Kernel panic|Unable to handle kernel|PackageWatchdog|RescueParty|RollbackManager|CrashRecovery|bootchecker|libfs_mgr|fsck|ShutdownThread|ShutdownCheckPoints|REARM|avc: +denied.*(dfreroot|df_reroot|polygraphene|ksu)' \
     "$DIR/10_logcat.txt" > "$DIR/10_logcat_filtered.txt" 2>> "$DIR/_stderr.txt"
 echo "[10_logcat_filtered.txt exit_status=$? lines=$(wc -l < "$DIR/10_logcat_filtered.txt" 2>/dev/null) of $(wc -l < "$DIR/10_logcat.txt" 2>/dev/null) raw]" >> "$OUT"
 
