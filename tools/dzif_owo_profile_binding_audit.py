@@ -38,6 +38,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
+
+import ksud_contract  # noqa: E402  (needs the path above)
 import ko_audit  # noqa: E402
 from profile_binding_audit import parse_c_profile  # noqa: E402
 import verify_dzif_owo_avb  # noqa: E402
@@ -252,52 +254,12 @@ def main():
     asset_bytes = asset.read_bytes() if asset.is_file() else None
 
     # --- the shipped daemon must carry the DFR contract, not RMG's ----------
-    #
-    # This gate exists because a run failed for want of it on 2026-12-25. The
-    # OWO asset was replaced with a daemon promoted to the LAB feed, which the
-    # promotion workflow builds with staging_profile=rmg. Every identity gate
-    # passed - the digest matched the C profile, the JSON profile, KsudStage
-    # and the staged copy - and the native chain completed. Then POST_ROOT
-    # timed out at 120 s with "stale boot_id", because an RMG-profile daemon
-    # contains none of the DFR post-root machinery and therefore never wrote
-    # /data/system/dfreroot-post-root.
-    #
-    # A digest proves WHICH bytes shipped. It cannot prove those bytes
-    # implement the contract the app waits on (AGENTS.md 3.5: a boolean is not
-    # evidence; bind claims to bytes). So the bytes are read.
-    #
-    # These are the daemon's own compiled-in literals. An RMG-profile build
-    # carries /data/local/tmp/.ksud-stage and
-    # /data/local/tmp/.rmg-ksu-late-load-ready in their place, which is also
-    # the world-writable path AGENTS.md 3.6 forbids the chain to depend on.
-    DFR_CONTRACT_STRINGS = (
-        b"/data/system/dfreroot-post-root",
-        b"/data/system/dfreroot-ksu-ready",
-        b"/data/system/dfreroot-ko-loaded",
-    )
-    RMG_CONTRACT_STRINGS = (
-        b"/data/local/tmp/.ksud-stage",
-        b"/data/local/tmp/.rmg-ksu-late-load-ready",
-    )
-    if asset_bytes is not None:
-        missing = [t.decode() for t in DFR_CONTRACT_STRINGS
-                   if t not in asset_bytes]
-        present = [t.decode() for t in RMG_CONTRACT_STRINGS
-                   if t in asset_bytes]
-        checks["ksud_dfr_contract"] = "PASS" if not missing and not present \
-            else "FAIL"
-        if missing:
-            fail("the shipped OWO daemon does not carry the DFR post-root "
-                 "contract (%s absent); an RMG-profile build never writes the "
-                 "record the app waits on, so POST_ROOT times out with a "
-                 "stale boot_id while every identity gate passes"
-                 % ", ".join(missing))
-        if present:
-            fail("the shipped OWO daemon stages through a world-writable path "
-                 "(%s); that is the contract the dfreroot staging profile "
-                 "exists to avoid (AGENTS.md 3.6)" % ", ".join(present))
-    else:
-        checks["ksud_dfr_contract"] = "UNVERIFIED"
+    # tools/ksud_contract.py states why, with the run that failed for want of
+    # it. A digest proves which bytes shipped, never what they implement.
+    verdict, contract_failures = ksud_contract.evaluate(asset_bytes)
+    checks["ksud_dfr_contract"] = verdict
+    for msg in contract_failures:
+        fail(msg)
     if asset_digest != ksud_sha:
         fail("assets/%s digests %s, the OWO profile pins %s"
              % (KSUD_OWO_ASSET, asset_digest, ksud_sha))

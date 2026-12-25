@@ -36,6 +36,8 @@ ROOT = os.path.dirname(HERE)
 # ko_audit's COMPATIBLE verdict is the only thing that authorises setting
 # ko_verified=1, so this tool also guards the rule that verdict rests on.
 sys.path.insert(0, HERE)
+
+import ksud_contract  # noqa: E402  (needs the path above)
 import ko_audit  # noqa: E402
 PROFILE_C = os.path.join(ROOT, "app", "src", "main", "jni", "target_profile.c")
 JNI_DIR = os.path.join(ROOT, "app", "src", "main", "jni")
@@ -465,6 +467,15 @@ def audit(json_mode=False):
                      % (len(blob), ksud_size_c))
             else:
                 r["checks"]["ZZIC_KSUD_BINDING"] = "PASS"
+            # And whether those bytes implement the contract the app waits on,
+            # which the digest cannot say; see tools/ksud_contract.py for the
+            # run that failed for want of this. Outside the chain above on
+            # purpose: a size or digest mismatch already refused, and this
+            # question is asked of whatever bytes are actually bundled.
+            verdict, contract_failures = ksud_contract.evaluate(blob)
+            r["checks"]["ksud_dfr_contract"] = verdict
+            for msg in contract_failures:
+                fail(msg)
             # The whole point of the dfreroot staging contract: this binary must
             # stage from a path this app is allowed to name.
             if b"/data/system/dfreroot-ksud" not in blob:
