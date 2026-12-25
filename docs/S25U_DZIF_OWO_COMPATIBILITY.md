@@ -2257,3 +2257,29 @@ Readings:
 - **The dispatch interval is still not decomposed.** Collected at 116 s, the
   main buffer had again rotated past it. A collector cannot recover it reliably;
   only a durable per-phase record written by the receiver can.
+
+## Boot `a982437d` (2026-12-24 20:12, cold device): the early job never ran
+
+Shutdown re-arm of `93e2e678` wrote `EARLY_ROOT_ARMED` with
+`schedule_result=1` at wall 01:12:31.6Z; this boot started about 01:12:45Z. The
+boot was the fastest on record (cold: AMS ready 12 212, animation end 15 634,
+firmware bootcomplete 15 846). No `EARLY_ROOT_JOB_ENTERED` was ever written. The
+locked-boot trigger arrived at 16 643, found `sys.boot_completed=1`, and refused
+`EARLY_ROOT_BOOT_ALREADY_COMPLETED` (cycle `BOUND`, `claim_elapsed_ms=-1`). Auto
+Root then rooted the boot: post-root `total_ms=582`, against 1 047 – 1 546 in
+the warm boots. At collection (35.9 s) the scheduler held **no** registered job
+block for this package.
+
+What is not known: whether the job was never restored or was restored and
+removed. The filtered capture kept no scheduler lines. Read from AOSP: `JobStore`
+persists asynchronously, `JOB_PERSIST_DELAY = 2000L` after the schedule call,
+and `JobSchedulerService` has no shutdown flush. A re-arm whose `system_server`
+dies within 2 s of `schedule()` would therefore never reach disk. That fits this
+boot and is **a candidate, not a finding**: the Samsung build was not read, and
+the earlier shutdown re-arms that did run are not timed against it. The
+collector now archives the on-disk job store, `PersistStats` and the scheduler's
+lines for this package, so the next such boot can tell the two apart.
+
+Even on time, the structure would not have fitted. AMS ready to dispatch measured
+4 421 ms (`93e2e678`) and 4 456 ms (`e8146b67`), against an AMS-to-animation-end
+window of 3 422 ms here.

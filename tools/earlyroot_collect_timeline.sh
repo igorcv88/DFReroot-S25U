@@ -164,8 +164,30 @@ awk -v pkg='com.polygraphene.df.reroot' '
     inreg { if (blk != "") blk = blk $0 "\n"; next }
     function flush() { if (blk != "" && index(blk, pkg)) { printf "%s", blk; ours++ } blk = "" }
     END { flush(); printf "\n[dfr] registered job blocks naming %s: %d\n", pkg, ours + 0 }
+    # PersistStats sits at the very end of the dump; kept because a boot whose
+    # job never ran has to be able to say whether persisted jobs were loaded.
+    /^PersistStats:/ { print }
 ' "$DIR/20_jobscheduler.raw.txt" > "$DIR/20_jobscheduler.txt" 2>> "$DIR/_stderr.txt"
 echo "[20_jobscheduler.txt exit_status=$? reduced_from_bytes=$(wc -c < "$DIR/20_jobscheduler.raw.txt" 2>/dev/null)]" >> "$OUT"
+
+# --- the persisted job store --------------------------------------------
+# Boot a982437d (2026-12-24) is why: the shutdown re-arm reported
+# schedule_result=1, the next boot never entered the job, and at 36 s the
+# scheduler held no block for this package. "Never restored" and "restored
+# then cancelled" read the same in the dump. The on-disk store separates them
+# when read BEFORE the job would have run or been cancelled: AOSP JobStore
+# writes persisted jobs asynchronously, JOB_PERSIST_DELAY = 2000 ms after the
+# schedule call, so an arm whose process dies sooner is never on disk.
+# That mechanism is a candidate for a982437d, not a finding.
+{
+    for f in /data/system/job/jobs_*.xml /data/system/job/jobs.xml; do
+        [ -e "$f" ] || continue
+        n=$(grep -c 'com.polygraphene.df.reroot' "$f" 2>/dev/null)
+        echo "$f mtime=$(stat -c %Y "$f" 2>/dev/null) lines_naming_us=${n:-0}"
+        grep 'com.polygraphene.df.reroot' "$f" 2>/dev/null | cut -c1-400
+    done
+} > "$DIR/43_persisted_jobs.txt" 2>> "$DIR/_stderr.txt"
+echo "[43_persisted_jobs.txt exit_status=$?]" >> "$OUT"
 
 # The soft-reboot records. earlyroot_collect_pass.sh has always fetched these and
 # this collector never did, which boot f8ccd848 made expensive: that run chained
@@ -214,7 +236,10 @@ echo "[11_timeline.txt exit_status=$? lines=$(wc -l < "$DIR/11_timeline.txt" 2>/
 #   boot health   PackageWatchdog RescueParty RollbackManager CrashRecovery
 #                 bootchecker
 #   policy        avc denials naming this chain's domains or files
-grep -aE 'beginning of|DFReroot|DirtyFrag|KernelSU|ksud|ksuinit|boot_progress_[a-z_]+|wm_boot_animation_done|sf_stop_bootanim|wm_set_keyguard_shown|KeyguardViewMediator|BootAnimation|LOCKED_BOOT_COMPLETED|finishBooting|am_proc_(start|bound|died)|Process [0-9]+ created for com\.android\.networkstack|NetworkStackClient|Zygote|am_crash|am_anr|AndroidRuntime|DEBUG *:|crash_dump|F libc|tombstone|Watchdog|Internal error|Kernel panic|Unable to handle kernel|PackageWatchdog|RescueParty|RollbackManager|CrashRecovery|bootchecker|avc: +denied.*(dfreroot|df_reroot|polygraphene|ksu)' \
+#   scheduler     any line naming this package, JobStore, the job namespace
+#                 (added after a982437d, whose job never ran and whose
+#                 filtered capture could not say why)
+grep -aE 'beginning of|polygraphene|JobStore|dfr-early-root|DFReroot|DirtyFrag|KernelSU|ksud|ksuinit|boot_progress_[a-z_]+|wm_boot_animation_done|sf_stop_bootanim|wm_set_keyguard_shown|KeyguardViewMediator|BootAnimation|LOCKED_BOOT_COMPLETED|finishBooting|am_proc_(start|bound|died)|Process [0-9]+ created for com\.android\.networkstack|NetworkStackClient|Zygote|am_crash|am_anr|AndroidRuntime|DEBUG *:|crash_dump|F libc|tombstone|Watchdog|Internal error|Kernel panic|Unable to handle kernel|PackageWatchdog|RescueParty|RollbackManager|CrashRecovery|bootchecker|avc: +denied.*(dfreroot|df_reroot|polygraphene|ksu)' \
     "$DIR/10_logcat.txt" > "$DIR/10_logcat_filtered.txt" 2>> "$DIR/_stderr.txt"
 echo "[10_logcat_filtered.txt exit_status=$? lines=$(wc -l < "$DIR/10_logcat_filtered.txt" 2>/dev/null) of $(wc -l < "$DIR/10_logcat.txt" 2>/dev/null) raw]" >> "$OUT"
 
