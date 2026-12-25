@@ -3772,6 +3772,40 @@ def audit(json_mode=False):
              "shutdown path owes - ACTION_SHUTDOWN does not reach a manifest "
              "receiver as of API 28.")
 
+    # The persistence wait (boot a982437d). Kotlin cannot be compiled here, so
+    # its SHAPE is guarded: it runs only for an ARMED attempt, after arm() has
+    # returned and before the outcome write, its verdict reaches that write,
+    # and nothing outside the receiver consumes it - it is a reading taken to
+    # give the job store time and record what happened, never a gate.
+    if "awaitJobPersisted(" not in body:
+        fail("the shutdown re-arm no longer waits for the job to reach the "
+             "job store. JobStore persists 2 000 ms after schedule(), so a "
+             "receiver that returns at once can let system_server die first; "
+             "boot a982437d is the candidate case.")
+    else:
+        wait_at = body.index("awaitJobPersisted(")
+        armed_gate = body.rfind("if (outcome == EarlyRootPolicy.ATTEMPT_ARMED)",
+                                0, wait_at)
+        if armed_gate < 0 or "REARM_RESULT" not in body[:wait_at] \
+                or "val postFailure" not in body[wait_at:]:
+            fail("the persistence wait moved: it must run only for an ARMED "
+                 "attempt, after arm() returned and before the outcome write.")
+        if "persist, persistWaitMs)" not in body.split("val postFailure", 1)[-1]:
+            fail("the persistence verdict no longer reaches the re-arm record; "
+                 "a wait whose result is only logged is undiagnosable once the "
+                 "buffer rotates.")
+    wait_fn = recv.split("private fun awaitJobPersisted(", 1)
+    if len(wait_fn) == 2:
+        wfn = wait_fn[1].split("\n    /**", 1)[0]
+        if "PERSIST_WAIT_BUDGET_MS" not in wfn:
+            fail("awaitJobPersisted no longer bounds itself by "
+                 "PERSIST_WAIT_BUDGET_MS; an unbounded wait holds the whole "
+                 "shutdown on system_server's main looper.")
+    if "awaitJobPersisted(" in early or "PERSIST_CONFIRMED" in early.replace(
+            "r.persist", ""):
+        fail("DfrEarlyRoot references the persistence verdict as an input. It "
+             "is a diagnostic reading, not a gate (AGENTS.md 2).")
+
     # A record nothing surfaces is a record nobody reads.
     if "lastRearmState()" not in early:
         fail("the status page no longer reports the last re-arm. The record "

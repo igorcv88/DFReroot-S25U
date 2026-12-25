@@ -1669,7 +1669,8 @@ public final class EarlyRootPolicy {
      * that parser is shared by every record in this file and its strictness is
      * the point. The optional half exists for exactly this.
      */
-    private static final Set<String> REARM_ATTEMPT_OPTIONAL = Set.of("detail");
+    private static final Set<String> REARM_ATTEMPT_OPTIONAL =
+            Set.of("detail", "persist", "persist_wait_ms");
 
     /**
      * Written BEFORE {@code arm()} is called, for the reason
@@ -1694,13 +1695,143 @@ public final class EarlyRootPolicy {
     public static String formatRearmAttempt(String rearmBootId, String action,
                                      String delivery, String outcome,
                                      long elapsedMs, String detail) {
+        return formatRearmAttempt(rearmBootId, action, delivery, outcome, elapsedMs,
+                detail, null, -1L);
+    }
+
+    /**
+     * As above, plus the persistence reading of an ARMED attempt.
+     *
+     * {@code persist} is one of the PERSIST_* values or null (not taken: the
+     * attempt was not ARMED, or the record is the PENDING pre-write).
+     * {@code persistWaitMs} is written only beside a verdict and only when
+     * non-negative. Both are optional on read, so every record written before
+     * them still parses (see the optional half of {@link #parse}).
+     */
+    public static String formatRearmAttempt(String rearmBootId, String action,
+                                     String delivery, String outcome,
+                                     long elapsedMs, String detail,
+                                     String persist, long persistWaitMs) {
+        String persistLines = "";
+        if (isPersistVerdict(persist)) {
+            persistLines = "persist=" + persist + "\n"
+                    + (persistWaitMs >= 0 ? "persist_wait_ms=" + persistWaitMs + "\n" : "");
+        }
         return "rearm_boot_id=" + rearmBootId + "\n"
                 + "action=" + action + "\n"
                 + "delivery=" + delivery + "\n"
                 + "outcome=" + outcome + "\n"
                 + "elapsed_ms=" + elapsedMs + "\n"
                 /* Omitted when empty; see REARM_ATTEMPT_OPTIONAL. */
-                + (oneLine(detail).isEmpty() ? "" : "detail=" + oneLine(detail) + "\n");
+                + (oneLine(detail).isEmpty() ? "" : "detail=" + oneLine(detail) + "\n")
+                + persistLines;
+    }
+
+    /*
+     * ---------------------------------------------------------------------
+     * Did the shutdown re-arm reach the disk?
+     *
+     * Boot a982437d (2026-12-24): the shutdown re-arm reported schedule_result=1,
+     * the next boot never entered the job, and at 36 s the scheduler held no job
+     * for this package. AOSP's JobStore writes persisted jobs ASYNCHRONOUSLY,
+     * JOB_PERSIST_DELAY = 2000 ms after schedule(), and JobSchedulerService does
+     * not flush at shutdown. ShutdownThread, meanwhile, waits for ACTION_SHUTDOWN
+     * receivers to finish - up to MAX_BROADCAST_TIME = 10 000 ms - before it
+     * shuts the activity manager down. So a receiver that returns at once can
+     * let system_server die inside those 2 s, and the job exists only in a
+     * process that is about to stop existing. That is the CANDIDATE for
+     * a982437d, not a finding.
+     *
+     * The re-arm therefore waits, inside the budget ShutdownThread already
+     * grants, until the job is ON DISK - and records whether it saw it.
+     *
+     * What "on disk" is evidenced by: the arming's GENERATION. It is 128 random
+     * bits minted by arm() and written into the job's persisted extras, so its
+     * bytes appear in the job store only once THIS arming has been written.
+     * A job id or package name would also match a stale copy of an earlier
+     * arming; the generation cannot. It is a byte search rather than a parse
+     * because the store is binary XML (Xml.resolveSerializer) on current
+     * builds, whose string values are stored as plain UTF-8 - a parser for it
+     * is hidden API, and a byte search needs none.
+     *
+     * The verdicts are three and never collapse (AGENTS.md 3.7):
+     *   CONFIRMED   - the generation was read back from the store;
+     *   UNCONFIRMED - the budget ran out without seeing it. Absence of evidence,
+     *                 not evidence of absence: a store format that does not
+     *                 carry extras as plain bytes reads the same. If an
+     *                 UNCONFIRMED shutdown is followed by an early run, the
+     *                 detector is wrong, not the scheduler;
+     *   UNCHECKABLE - there was nothing to look for or nowhere to look (no
+     *                 generation in arm()'s line, store directory unreadable).
+     *
+     * None of them refuses anything. The job was scheduled before the wait
+     * began; the wait only gives the scheduler time and records what happened.
+     * ---------------------------------------------------------------------
+     */
+    public static final String PERSIST_CONFIRMED = "CONFIRMED";
+    public static final String PERSIST_UNCONFIRMED = "UNCONFIRMED";
+    public static final String PERSIST_UNCHECKABLE = "UNCHECKABLE";
+
+    /**
+     * The wait ceiling. JOB_PERSIST_DELAY is 2 000 ms, so 3 000 leaves a second
+     * for the write itself on a busy shutdown, and stays well inside the
+     * 10 000 ms ShutdownThread allows ALL shutdown receivers together - this one
+     * runs on system_server's main looper, so every millisecond here is also a
+     * millisecond other in-process receivers wait. Raising it is a decision
+     * about the shutdown budget, not a tuning knob.
+     */
+    public static final long PERSIST_WAIT_BUDGET_MS = 3000L;
+    /** Re-read interval while waiting. */
+    public static final long PERSIST_POLL_MS = 100L;
+
+    static boolean isPersistVerdict(String v) {
+        return PERSIST_CONFIRMED.equals(v) || PERSIST_UNCONFIRMED.equals(v)
+                || PERSIST_UNCHECKABLE.equals(v);
+    }
+
+    /**
+     * The generation of the arming {@code arm()} just made, read from its own
+     * report line ({@code "... generation=<32 hex> ..."}). Null when absent or
+     * not exactly 32 lowercase hex characters: anything shorter could match
+     * unrelated bytes, and the point of the token is that it cannot.
+     */
+    public static String generationFromArmLine(String armLine) {
+        if (armLine == null) return null;
+        int at = armLine.indexOf("generation=");
+        if (at < 0) return null;
+        int start = at + "generation=".length();
+        int end = start;
+        while (end < armLine.length() && !Character.isWhitespace(armLine.charAt(end))) end++;
+        String g = armLine.substring(start, end);
+        return isGenerationToken(g) ? g : null;
+    }
+
+    static boolean isGenerationToken(String g) {
+        if (g == null || g.length() != 32) return false;
+        for (int i = 0; i < g.length(); i++) {
+            char c = g.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    /**
+     * True when {@code token}'s ASCII bytes occur in {@code data[0, length)}.
+     * A token that is not a generation never matches: the search must not be
+     * reachable with a short or empty needle, which would match everything.
+     */
+    public static boolean storeContainsGeneration(byte[] data, int length, String token) {
+        if (data == null || !isGenerationToken(token)) return false;
+        int n = Math.min(length, data.length);
+        byte[] needle = token.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        outer:
+        for (int i = 0; i + needle.length <= n; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (data[i + j] != needle[j]) continue outer;
+            }
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -1723,9 +1854,20 @@ public final class EarlyRootPolicy {
         public final String outcome;
         public final long elapsedMs;
         public final String detail;
+        /** A PERSIST_* verdict, or null when none was recorded. */
+        public final String persist;
+        /** Milliseconds waited for that verdict, or -1 when not recorded. */
+        public final long persistWaitMs;
 
         RearmAttempt(String rearmBootId, String action, String delivery, String outcome,
               long elapsedMs, String detail) {
+            this(rearmBootId, action, delivery, outcome, elapsedMs, detail, null, -1L);
+        }
+
+        RearmAttempt(String rearmBootId, String action, String delivery, String outcome,
+              long elapsedMs, String detail, String persist, long persistWaitMs) {
+            this.persist = persist;
+            this.persistWaitMs = persistWaitMs;
             this.rearmBootId = rearmBootId;
             this.action = action;
             this.delivery = delivery;
@@ -1772,8 +1914,23 @@ public final class EarlyRootPolicy {
              */
             if (elapsedMs < 0) return null;
             String detail = values.get("detail");
+            /*
+             * The persistence lines are optional, but not free-form: an
+             * unknown verdict, a wait without a verdict or a negative wait is
+             * a record this build did not write, and is refused as a whole.
+             */
+            String persist = values.get("persist");
+            String waitRaw = values.get("persist_wait_ms");
+            long persistWaitMs = -1L;
+            if (persist != null && !isPersistVerdict(persist)) return null;
+            if (waitRaw != null) {
+                if (persist == null) return null;
+                persistWaitMs = Long.parseLong(waitRaw);
+                if (persistWaitMs < 0) return null;
+            }
             return new RearmAttempt(rearmBootId.trim(), action.trim(), delivery.trim(),
-                    outcome, elapsedMs, detail == null ? "" : detail);
+                    outcome, elapsedMs, detail == null ? "" : detail,
+                    persist, persistWaitMs);
         } catch (NumberFormatException e) {
             return null;
         }

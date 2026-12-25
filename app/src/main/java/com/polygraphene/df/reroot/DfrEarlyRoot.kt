@@ -890,7 +890,10 @@ object DfrEarlyRoot {
         val r = EarlyRootPolicy.parseRearmAttempt(record)
             ?: return "EARLY_ROOT_LAST_REARM=MALFORMED"
         val head = "EARLY_ROOT_LAST_REARM=${r.outcome} boot_id=${r.rearmBootId}" +
-            " action=${r.action} via=${r.delivery} elapsed_ms=${r.elapsedMs}"
+            " action=${r.action} via=${r.delivery} elapsed_ms=${r.elapsedMs}" +
+            // Whether the job reached the disk before the shutdown went on; see
+            // EarlyRootPolicy PERSIST_*. Absent on records from older builds.
+            (r.persist?.let { " persist=$it waited_ms=${r.persistWaitMs}" } ?: "")
         return when {
             /*
              * PENDING is the shape worth naming rather than rendering as a

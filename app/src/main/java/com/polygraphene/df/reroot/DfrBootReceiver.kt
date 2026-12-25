@@ -248,6 +248,8 @@ class DfrBootReceiver : BroadcastReceiver() {
         }
         var outcome = EarlyRootPolicy.ATTEMPT_THREW
         var detail: String
+        var persist: String? = null
+        var persistWaitMs = -1L
         try {
             val line = DfrEarlyRoot.rearmForNextBoot(appContext)
             outcome =
@@ -258,6 +260,21 @@ class DfrBootReceiver : BroadcastReceiver() {
                 }
             detail = line
             Log.i(TAG, "[DFR][EARLY_ROOT] REARM_RESULT $line")
+            /*
+             * Only an ARMED attempt has a job to wait for. The wait happens
+             * AFTER schedule() and BEFORE this receiver returns, because the
+             * return is what lets ShutdownThread move on and take system_server
+             * - and the job store's delayed write - down with it. See
+             * EarlyRootPolicy PERSIST_* for the mechanism, the budget and why
+             * none of the verdicts refuses anything.
+             */
+            if (outcome == EarlyRootPolicy.ATTEMPT_ARMED) {
+                val reading = awaitJobPersisted(EarlyRootPolicy.generationFromArmLine(line))
+                persist = reading.first
+                persistWaitMs = reading.second
+                Log.i(TAG, "[DFR][EARLY_ROOT] REARM_PERSIST=$persist" +
+                    " waited_ms=$persistWaitMs")
+            }
         } catch (t: Throwable) {
             // Never silent, for the reason the Auto Root failure path gives: a
             // device the owner believes re-arms itself and does not is worse
@@ -273,9 +290,67 @@ class DfrBootReceiver : BroadcastReceiver() {
          * recorded" rather than as a clean state.
          */
         val postFailure = EarlyRootStore.writeRearm(
-            bootId, action, delivery(), outcome, elapsed, detail)
+            bootId, action, delivery(), outcome, elapsed, detail, persist, persistWaitMs)
         if (postFailure != null) {
             Log.e(TAG, "[DFR][EARLY_ROOT] REARM_OUTCOME_LOST $postFailure")
+        }
+    }
+
+    /**
+     * Wait, bounded, until the job store on disk carries this arming.
+     *
+     * Returns a PERSIST_* verdict and the milliseconds spent. Never throws and
+     * never refuses: the job is already scheduled, so the worst a failure here
+     * can do is record UNCHECKABLE or UNCONFIRMED and let the shutdown go on.
+     *
+     * Synchronous on this looper, for the reason the shutdown branch already
+     * runs synchronously: returning is what releases ShutdownThread. It reads
+     * every `jobs*.xml` under the store directory (split per-uid files and the
+     * single legacy file alike) because which one holds uid 1000's jobs is the
+     * platform's choice, and reads them whole - a store of a few hundred jobs is
+     * small, and the generation can sit anywhere in it.
+     */
+    private fun awaitJobPersisted(generation: String?): Pair<String, Long> {
+        val start = monotonicNow()
+        if (generation == null || start < 0) {
+            return Pair(EarlyRootPolicy.PERSIST_UNCHECKABLE, -1L)
+        }
+        val dir = java.io.File(JOB_STORE_DIR)
+        var sawAnyFile = false
+        while (true) {
+            val files = try {
+                dir.listFiles()?.filter { it.name.startsWith("jobs") && it.name.endsWith(".xml") }
+            } catch (_: Throwable) {
+                null
+            }
+            if (files != null) {
+                for (f in files) {
+                    val bytes = try {
+                        f.readBytes()
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    sawAnyFile = true
+                    if (EarlyRootPolicy.storeContainsGeneration(bytes, bytes.size, generation)) {
+                        return Pair(EarlyRootPolicy.PERSIST_CONFIRMED, monotonicNow() - start)
+                    }
+                }
+            }
+            val waited = monotonicNow() - start
+            if (waited < 0) return Pair(EarlyRootPolicy.PERSIST_UNCHECKABLE, -1L)
+            if (waited >= EarlyRootPolicy.PERSIST_WAIT_BUDGET_MS) {
+                // Nothing readable at all is a different fact from "read and not
+                // there" (AGENTS.md 3.7): the first says nothing about the job.
+                return Pair(
+                    if (sawAnyFile) EarlyRootPolicy.PERSIST_UNCONFIRMED
+                    else EarlyRootPolicy.PERSIST_UNCHECKABLE,
+                    waited)
+            }
+            try {
+                Thread.sleep(EarlyRootPolicy.PERSIST_POLL_MS)
+            } catch (_: InterruptedException) {
+                return Pair(EarlyRootPolicy.PERSIST_UNCHECKABLE, monotonicNow() - start)
+            }
         }
     }
 
@@ -728,6 +803,8 @@ class DfrBootReceiver : BroadcastReceiver() {
 
     companion object {
         const val TAG = "DFReroot"
+        /** JobStore's directory: `new File(systemDir, "job")` in AOSP. */
+        private const val JOB_STORE_DIR = "/data/system/job"
         const val EXTRA_RECEIVER_UPTIME_MS = "dfr_receiver_uptime_ms"
 
         /**

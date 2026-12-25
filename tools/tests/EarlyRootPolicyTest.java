@@ -2356,6 +2356,7 @@ public class EarlyRootPolicyTest {
                         + " enablement authorises arming, never running");
 
         rearmRecord();
+        rearmPersistence();
     }
 
     /*
@@ -2368,6 +2369,73 @@ public class EarlyRootPolicyTest {
      * element, because a parser that accepts a record missing the field the
      * diagnosis rests on is worse than one that refuses.
      */
+    /**
+     * The shutdown re-arm's persistence reading (boot a982437d). One case per
+     * element: the token extraction, the byte search, the record lines, and the
+     * refusals that keep a hand-written or foreign record from parsing.
+     */
+    private static void rearmPersistence() {
+        String gen = "0123456789abcdef0123456789abcdef";
+        String line = "[*] EARLY_ROOT_ARMED job_id=1145459282 namespace=dfr-early-root "
+                + "schedule_result=1 persisted=1 generation=" + gen + " min_latency_ms=10000";
+        check(gen.equals(EarlyRootPolicy.generationFromArmLine(line)),
+                "the generation is read out of arm()'s own line");
+        check(EarlyRootPolicy.generationFromArmLine("[*] EARLY_ROOT_ARMED persisted=1") == null,
+                "no generation= field: nothing to look for");
+        check(EarlyRootPolicy.generationFromArmLine("generation=abc123") == null,
+                "a short token is refused: it could match unrelated bytes");
+        check(EarlyRootPolicy.generationFromArmLine(
+                        "generation=0123456789ABCDEF0123456789ABCDEF") == null,
+                "uppercase is not what arm() mints, so it is not a generation");
+        check(EarlyRootPolicy.generationFromArmLine(null) == null, "null line");
+
+        byte[] store = ("\u0000ABX\u0001<extras>dfr_generation" + gen + "</extras>")
+                .getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        check(EarlyRootPolicy.storeContainsGeneration(store, store.length, gen),
+                "the generation's bytes are found inside a binary store");
+        check(!EarlyRootPolicy.storeContainsGeneration(store, store.length - 20, gen),
+                "only the first `length` bytes count");
+        check(!EarlyRootPolicy.storeContainsGeneration(store, store.length,
+                        "ffffffffffffffffffffffffffffffff"),
+                "another arming's generation is not this one");
+        check(!EarlyRootPolicy.storeContainsGeneration(store, store.length, ""),
+                "an empty needle never matches (it would match everything)");
+        check(!EarlyRootPolicy.storeContainsGeneration(null, 0, gen), "no data");
+
+        String rec = EarlyRootPolicy.formatRearmAttempt("boot-1",
+                "android.intent.action.ACTION_SHUTDOWN", "registered",
+                EarlyRootPolicy.ATTEMPT_ARMED, 900, "", EarlyRootPolicy.PERSIST_CONFIRMED, 2104);
+        EarlyRootPolicy.RearmAttempt r = EarlyRootPolicy.parseRearmAttempt(rec);
+        check(r != null && EarlyRootPolicy.PERSIST_CONFIRMED.equals(r.persist)
+                        && r.persistWaitMs == 2104,
+                "a CONFIRMED reading round-trips with its wait");
+        EarlyRootPolicy.RearmAttempt legacy = EarlyRootPolicy.parseRearmAttempt(
+                EarlyRootPolicy.formatRearmAttempt("boot-1", "a", "registered",
+                        EarlyRootPolicy.ATTEMPT_ARMED, 1, ""));
+        check(legacy != null && legacy.persist == null && legacy.persistWaitMs == -1,
+                "a record with no persistence lines still parses (older builds)");
+        check(!EarlyRootPolicy.formatRearmAttempt("b", "a", "registered",
+                        EarlyRootPolicy.ATTEMPT_REFUSED, 1, "x", "MAYBE", 5)
+                        .contains("persist"),
+                "an unknown verdict is never written");
+        String base = "rearm_boot_id=b\naction=a\ndelivery=registered\noutcome="
+                + EarlyRootPolicy.ATTEMPT_ARMED + "\nelapsed_ms=1\n";
+        check(EarlyRootPolicy.parseRearmAttempt(base + "persist=MAYBE\n") == null,
+                "an unknown verdict refuses the record");
+        check(EarlyRootPolicy.parseRearmAttempt(base + "persist_wait_ms=5\n") == null,
+                "a wait with no verdict refuses: it describes nothing");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        base + "persist=UNCONFIRMED\npersist_wait_ms=-3\n") == null,
+                "a negative wait refuses");
+        check(EarlyRootPolicy.parseRearmAttempt(
+                        base + "persist=UNCONFIRMED\npersist_wait_ms=3000\n") != null,
+                "UNCONFIRMED at the budget parses");
+        check(EarlyRootPolicy.PERSIST_WAIT_BUDGET_MS > 2000L
+                        && EarlyRootPolicy.PERSIST_WAIT_BUDGET_MS <= 5000L,
+                "the budget clears JOB_PERSIST_DELAY (2 000 ms) and stays well"
+                        + " inside ShutdownThread's 10 000 ms for all receivers");
+    }
+
     private static void rearmRecord() {
         String ok = EarlyRootPolicy.formatRearmAttempt(
                 "boot-1", "android.intent.action.SHUTDOWN", "registered",

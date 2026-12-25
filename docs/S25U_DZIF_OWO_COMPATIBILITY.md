@@ -2283,3 +2283,35 @@ lines for this package, so the next such boot can tell the two apart.
 Even on time, the structure would not have fitted. AMS ready to dispatch measured
 4 421 ms (`93e2e678`) and 4 456 ms (`e8146b67`), against an AMS-to-animation-end
 window of 3 422 ms here.
+
+### 2026-12-25: the shutdown re-arm now waits for the job store (owner decision)
+
+The owner approved one change for the a982437d candidate: after an ARMED
+shutdown re-arm, `DfrBootReceiver.awaitJobPersisted` holds the shutdown
+broadcast, at most `EarlyRootPolicy.PERSIST_WAIT_BUDGET_MS` = 3 000 ms, until the
+arming's 128-bit generation appears in a `/data/system/job/jobs*.xml` file.
+The re-arm stays at shutdown (§3.11). No gate changed.
+
+Grounds, read from AOSP source:
+
+- `JobStore.JOB_PERSIST_DELAY = 2000L`: `schedule()` only posts the write, on
+  `IoThread`, 2 s later. `JobSchedulerService` has no shutdown flush.
+- `ShutdownThread` sends `ACTION_SHUTDOWN` with a completion callback and waits
+  `MAX_BROADCAST_TIME` = 10 000 ms for it before `am.shutdown()`. A receiver that
+  returns at once lets the shutdown continue inside the 2 s window.
+
+Not established. The Samsung build is unread, and the mechanism is a candidate
+for a982437d, not a finding. The re-arm record now carries
+`persist=CONFIRMED|UNCONFIRMED|UNCHECKABLE` and `persist_wait_ms`, so every
+shutdown measures it:
+
+| reading after the next boot | meaning |
+|---|---|
+| `CONFIRMED`, `persist_wait_ms` ≈ 2 000, early run happened | the delay is real and the wait covered it |
+| `CONFIRMED` and still no early run | the job reached disk; the loss is elsewhere (restore or removal at boot) |
+| `UNCONFIRMED`, early run happened | the detector is wrong (store format does not carry extras as plain bytes); the record is not evidence |
+| `UNCONFIRMED`, no early run | consistent with a write that never landed within 3 s |
+
+Cost: up to 3 s of shutdown, on system_server's main looper, only when the
+re-arm armed. The job store writes on `IoThread`, so this wait cannot block the
+write it waits for.
