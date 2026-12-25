@@ -2206,3 +2206,54 @@ on the same visible path, after the chain has finished. It has one sample and
 its largest part is unattributed. The next step is to make it attributable — a
 durable multi-phase timing record across the receiver, or a capture that keeps
 those main-buffer lines — not to change it.
+
+## Boot `93e2e678` (2026-12-24 19:59), and the dispatch that is now the critical path
+
+Build `2.0.46-dzif-ci.122`, standing enablement, armed at shutdown of
+`4b1124fe`. First archive from the filtered collector: 97 KB, 3 178 of 244 886
+logcat lines kept. Complete chain, SELinux Enforcing, boot health converged after
+the restart, no rollback. Auto Root is opted in: both of its triggers refused
+with `Early Integrated Root already reached phase COMPLETE`, not `OPTED_OUT`.
+
+| boundary | `93e2e678` | `e8146b67` |
+|---|---|---|
+| AMS ready | 14 825 | 15 272 |
+| `JOB_ENTERED` | 16 945 | 17 139 |
+| `BEFORE_NATIVE` | 17 545 | 17 714 |
+| `wm_boot_animation_done` | 18 398 | 18 629 |
+| firmware bootcomplete | 18 992 | 19 102 |
+| `NATIVE_RETURNED` | 19 081 (native 1 535) | 18 330 (native 615) |
+| `POST_ROOT_COMPLETE` | 19 208 (app waited 81) | 19 690 (app waited 1 315) |
+| `CHAIN_SOFT_REBOOT` | 19 246 | 19 728 |
+| restarted framework `boot_progress_start` | 21 894 | 22 421 |
+
+Readings:
+
+- **Native 1 535 ms is a poll quantum, and it did not delay the dispatch.**
+  `TRIG ok i=0 t_ms=1060 polls=1`: the first fire claimed `/dev/df` but the
+  helper marker was not yet present at 60 ms, so the loop entered its poll
+  phase, which sleeps `kPollUs` twice (1 000 ms) per round (`exp.c`). Post-root
+  reports `total_ms=1047` and completed at 19 208, which places ksud's start near
+  18 161, about 616 ms after `BEFORE_NATIVE` - the same position as in boots
+  whose native returned at ~600 ms. That placement is inferred from
+  `total_ms`, not from a ksud log line (the main buffer begins at 20:00:12.7,
+  after the restart). If it holds, the native return was not on the critical
+  path: BEFORE_NATIVE to POST_ROOT_COMPLETE was 1 663 ms here against 1 976 and
+  1 733 (`4b1124fe`).
+- **Arrival on `PRIORITY_HIGH`, three samples: 17 139, 18 873 (`4b1124fe`),
+  16 945.** All three sit at or above the top of the earlier range
+  (14 470 - 17 127). No sign of an improvement. Not conclusive either way.
+- **A collection-independent exposure bound.** The two `boot_progress_start` and
+  `wm_boot_animation_done` events survive in the events buffer when the main
+  buffer has rotated. Restarted-framework start minus first animation end:
+  **3 496 ms** here, **3 792 ms** in `e8146b67`. Dispatch to restarted
+  `boot_progress_start`: 2 648 and 2 693 ms - stable across the two boots, and
+  larger than everything before it in either.
+- **The early boot-health read §3.6.2 called owed.** Pre-exec read at
+  19 391 ms: `init.svc.bootchecker=running`, `init.svc.bootchecker-bootc` absent,
+  `dev.platform_bootcomplete` absent. Post: both stopped, both flags seen,
+  converged. One clean early dispatch with the watchdog live; it says nothing
+  about a run that rolls back.
+- **The dispatch interval is still not decomposed.** Collected at 116 s, the
+  main buffer had again rotated past it. A collector cannot recover it reliably;
+  only a durable per-phase record written by the receiver can.
