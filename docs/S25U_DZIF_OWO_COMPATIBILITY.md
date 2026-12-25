@@ -2920,3 +2920,49 @@ the holder dying - which the teardown guarantees, since `system_server` is in
 the zygote's tree - does not end the hold, and the 1 arrives only when the
 restarted framework's WindowManagerService writes it. That is already what this
 design relies on; it had not been stated as the reason it works.
+
+### 2026-12-25: "zero samples" is wrong too. The residual is DWELL TIME, not novelty
+
+The entry above corrected an overclaim of safety with an overclaim of novelty,
+and the evidence against it was in this same file the whole time. Both errors
+were mine and both were avoidable by reading the record rather than the last
+three captures.
+
+**Boot `69b64fad`, recorded above at line ~1920:** callback at 14 470 ms, the
+whole chain - dispatch, hop, native, post-root, soft-reboot dispatch - completed
+at 16 456 ms with **`bootanim_exit=0` at every single step**. That is a teardown
+dispatched with the animation still on screen and the boot not complete. It is
+exactly the state the previous entry called unsampled. Boot `1cbfb001` is a
+second, weaker instance: the chain dispatched the teardown at 19 020 ms and
+`/proc/boot_stat` bootcomplete reads 19 045 ms, so `finishBooting` had not run
+either - by 25 ms.
+
+So the state has **two captured samples, neither of which rolled back**, and the
+claim that the hold creates a state with no samples is retracted.
+
+**And the rule cuts both ways.** Two clean runs do not see a non-deterministic
+branch, which is as true of these two as it was of the two cited for safety. Two
+samples are not evidence of safety. What they establish is that the state is
+reachable without a rollback, not that it is safe.
+
+**The honest residual is quantitative, and it is stronger than the categorical
+one it replaces.** In `69b64fad` nothing was BLOCKING `finishBooting`; the boot
+simply had not reached it yet, and the gap between `POST_ROOT_COMPLETE` (16 453)
+and the teardown dispatch (16 456) was **3 ms**. A hold does not put the device
+in a new state - it extends residence in that state from milliseconds to the
+whole dispatch-to-teardown interval, which measured 1 729 ms in boot 782db5bc.
+Same state, roughly 500x the dwell, and with `dev.bootcomplete` deliberately
+held at 0 rather than merely not yet written. That is what has no sample, and
+saying so needs no claim that the state itself is unprecedented.
+
+**A second correction, same source, same file.** The previous entry read the
+three post-change arrivals (14 470, 14 744, 14 860 ms) as evidence of a floor
+near 14.8 s. `69b64fad`'s 14 470 ms is PRE-`PRIORITY_HIGH` and 274-390 ms
+EARLIER than either post-change boot, and JobScheduler restores a persisted
+latency as `nowElapsed + max(storedRtc - nowWallclock, 0)`, so a long time off
+gives zero added latency and therefore the earliest possible arrival. If a floor
+exists it is at or below 14 470 ms, and the two post-change boots are not
+sitting on it. That weakens BOTH explanations - structural floor and
+`PRIORITY_HIGH` tightening - rather than choosing between them, and leaves the
+short-shutdown test (arm, reboot immediately, so the 10 s latency is not
+consumed) as the thing that separates them.
