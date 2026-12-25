@@ -52,6 +52,14 @@ class DfrEarlyRootService : Service() {
 
     private val started = AtomicBoolean(false)
 
+    /*
+     * The boot animation that is running NOW, kept up so the teardown freezes
+     * the panel on it instead of on the lock screen. Cosmetic: it never refuses
+     * a run, and every path that does not hand off to the teardown releases it
+     * in the finally below. See BootAnimationFreeze for what it costs.
+     */
+    private val freeze = BootAnimationFreezeController()
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -118,12 +126,31 @@ class DfrEarlyRootService : Service() {
     /** One pass: re-derive the gate, claim the boot's single attempt, run once. */
     private fun drive(serviceStartMs: Long, callbackGeneration: String,
                       intentTrigger: String) {
-        val context = applicationContext
         val bootId = DfrRootCoordinator.readBootId()
         if (bootId.isEmpty()) {
             Log.e(TAG, "[DFR][EARLY_ROOT] REFUSED current boot_id unreadable")
             return
         }
+        /*
+         * Held before anything else that can take time. The boot's own
+         * animation exits when WindowManagerService enables the screen - about
+         * 15.9 s in the measured boots, against a dispatch at 14.8 s - so a
+         * hold taken after the gate would arrive after the thing it holds.
+         */
+        freeze.hold(bootId)
+        try {
+            driveGated(bootId, serviceStartMs, callbackGeneration, intentTrigger)
+        } finally {
+            if (!freeze.handedOff()) {
+                freeze.release(bootId, "no teardown was dispatched")
+            }
+        }
+    }
+
+    /** The gate and the attempt, with the animation already held. */
+    private fun driveGated(bootId: String, serviceStartMs: Long,
+                           callbackGeneration: String, intentTrigger: String) {
+        val context = applicationContext
         val entered = EarlyRootStore.trace(
             bootId, EarlyRootPolicy.STEP_SERVICE_ENTERED, serviceStartMs,
             EarlyRootEnv.bootState(context), "pid=${android.os.Process.myPid()}"
@@ -406,6 +433,10 @@ class DfrEarlyRootService : Service() {
         }
         // Persist and dispatch the optional chain before offering a manual action.
         val chainedSoftReboot = chainSoftReboot(context, bootId, result.success)
+        if (chainedSoftReboot) {
+            // From here the release belongs to the restarted framework's WMS.
+            freeze.markHandedOff()
+        }
         try {
             RootNotifier.notifyRunVerdict(context, result, "earlyroot",
                 offerApplyModules = !chainedSoftReboot)

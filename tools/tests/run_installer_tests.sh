@@ -94,6 +94,14 @@ $JAVAC -nowarn -d "$OUT" \
     tools/tests/EarlyRootPolicyTest.java
 java -cp "$OUT" EarlyRootPolicyTest
 
+# The boot-animation hold. Its policy decides whether a device can sit in a boot
+# animation whose boot never completes, so the budget and the read-back verdict
+# are asserted here rather than reviewed.
+$JAVAC -nowarn -d "$OUT" \
+    app/src/main/java/com/polygraphene/df/reroot/BootAnimationFreeze.java \
+    tools/tests/BootAnimationFreezeTest.java
+java -cp "$OUT" BootAnimationFreezeTest
+
 # The soft-reboot phase record: the only instrument that decomposes the
 # dispatch, since the trace beside it keeps just its last phase.
 $JAVAC -nowarn -d "$OUT" \

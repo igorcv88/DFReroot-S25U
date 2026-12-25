@@ -2572,3 +2572,111 @@ teardown, not the animation. `BootAnimationHold` is deleted and
 `service.bootanim.exit` or starts the service again - reading the animation's
 state stays allowed, because that is a pre-existing gate at the point of no
 return. The phase record stays: it is what measures the 3.8 s.
+
+### 2026-12-25: the hold, rebuilt from the owner's observation
+
+The removal above was right about the first attempt and wrong about what to do
+next. Three things arrived after it, two from the owner and one from reading
+the primary sources, and together they name a different mechanism.
+
+**1. The review of the removal.** `D BootAnimation: SurfaceFlinger died,
+exiting...` is BootAnimation reporting a LOST CONNECTION; it does not prove
+SurfaceFlinger died. The conclusion survives for another reason, read in
+`system/core/toolbox/start.cpp`:
+
+```c
+static void ControlDefaultServices(bool start) {
+    std::vector<std::string> services = {
+        "netd", "surfaceflinger", "audioserver", "zygote",
+    };
+```
+
+A bare `stop` stops those four BY NAME, plus `zygote_secondary` unless
+`ro.zygote` is single-arch. `surfaceflinger.rc` is `class core animation`, not
+`main`, so a class-based reading would have concluded the opposite. The shipped
+daemon uses the bare form: strings in
+`ksud-pa3q-S938BXXUCDZIF-OWO-managerless-review-v3.3.0`
+(sha256 95b2cc36...81d8a5) are `emulating soft_reboot!emulated-soft-reboot`,
+`stop failed`, `post-fs-data`, `start failed`, `930s`, `timeout`.
+
+**2. The owner's report, which is the mechanism.** On the rare boots where
+post-root finished BEFORE the boot's own animation exited, the screen froze on
+the frame it was showing, stayed frozen through the teardown, and the lock
+screen then appeared exactly once. Nothing held it. When SurfaceFlinger stops
+composing, the panel keeps scanning out the last frame it was given - which is
+also why a crashed SurfaceFlinger shows a frozen screen rather than a black one.
+
+So the frozen frame is whatever was last composed, and the single variable that
+separates "one lock screen" from the cycle the owner saw is whether the teardown
+begins before the running animation exits. In boot a0c89bba that deadline was
+15 886 ms. `NATIVE_RETURNED` was 15 857 ms - 29 ms inside it - and the teardown
+began at 18 260 ms, 2.4 s outside.
+
+**3. Where "Powered by Android" comes from does not have to be found for
+this.** Three captures load only `/system/media/bootsamsung.qmg` (MAIN) and
+`bootsamsungloop.qmg` (LOOP), with a hole at animation type (1); a hole in an
+enum is not evidence of a resource. Whatever draws that screen draws it before
+the teardown, and the frozen frame is whatever was last composed, so the lever
+is the same either way. `tools/earlyroot_collect_timeline.sh` now archives
+`32_bootanim_assets.txt` (the `.qmg` listing and the bootanim properties) so the
+question is answered from the device rather than argued.
+
+**The correction, and why it is not the removed hold under another name.** AOSP
+policy, `system/sepolicy/private`:
+
+```
+service.bootanim.exit   u:object_r:bootanim_system_prop:s0 exact int
+ctl.bootanim            u:object_r:ctl_bootanim_prop:s0
+system_server.te:   set_prop(system_server, bootanim_system_prop)
+surfaceflinger.te:  set_prop(surfaceflinger, ctl_bootanim_prop)
+```
+
+This app declares `android:process="system"`, so it may write
+`service.bootanim.exit` itself - no root, no shell, no `ctl.start`. It may NOT
+write `ctl.bootanim`: starting the service is SurfaceFlinger's. The removed
+version did exactly the half policy does not grant, which is why it needed a
+root shell and why it replayed the intro from frame 0.
+
+`BootAnimationFreezeController` therefore keeps the animation that is ALREADY
+running alive, from `DfrEarlyRootService` at dispatch - before the readiness
+sweep and before the policy, because the hold has to precede the thing it holds.
+The write repeats every 300 ms: WindowManagerService's own write of 1 lands
+AFTER the hold begins (15.9 s against a 14.8 s dispatch), and Samsung's
+BootAnimation re-reads the property about every 840 ms, so a single write would
+be overwritten.
+
+**What it costs, stated here rather than discovered later.** WMS will not call
+`bootAnimationComplete()` while `init.svc.bootanim` is running, and that call is
+what reaches `finishBooting()`, which sets `sys.boot_completed` AND
+`dev.bootcomplete`. While the hold is up this boot has not completed as far as
+the firmware is concerned - the region 3.6.2 describes, where this device has
+two unexplained `rollback_staged_install(bootchecker_timeout)` reboots. Three
+properties bound it, and none of them is an argument that it is safe:
+
+1. 40 s ceiling in the holding process;
+2. every path that does not dispatch the teardown releases it, in a `finally`,
+   with the same root-free write - so unlike the removed version's release it
+   cannot fail for want of a root shell;
+3. the holder IS `system_server`, so its death restarts the framework and the
+   new WMS writes 1 itself. No state leaves the animation up forever.
+
+It also means Auto Root cannot fire while a hold is up, since `AutoRootPolicy`
+requires `sys.boot_completed`. That is correct rather than incidental: the hold
+only exists on a boot where the early path is running, and if the early path
+refuses, the release restores the ordinary boot and Auto Root's own trigger with
+it.
+
+**The precedent, and its exact weight.** The owner's rare good boots already
+tore userspace down before this boot completed, and none of them rolled back.
+That is precedent on this device for the state the hold creates. It is not
+proof: those runs held nothing and were short, and the two rollbacks have no
+established cause. The hold is cosmetic by construction -
+`tools/profile_binding_audit.py` fails if any policy consumes it - so a run is
+never permitted or refused by it.
+
+**What the next boot should show if this is right:** one lock screen;
+`BOOTANIM_HOLD HELD` in the soft-reboot trace followed by no `BOOTANIM_RELEASE`;
+a single `Bootanim service is started` before the teardown and one after it from
+the restarted framework; and `post_dev_bootcomplete=1` once the restart settles.
+A `BOOTANIM_HOLD NOT_HELD` means Samsung's policy is narrower than AOSP's for
+this property, and the boot proceeds exactly as it did before the change.

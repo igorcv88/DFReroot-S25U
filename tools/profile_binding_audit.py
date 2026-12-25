@@ -95,6 +95,8 @@ COLLECTED_PROPS = [
 ]
 
 
+BOOTANIM_EXIT_PROP = "service.bootanim.exit"
+
 def rel(path):
     """Repo-relative path, so a violation message names a file a reader can open."""
     return os.path.relpath(path, ROOT)
@@ -3806,26 +3808,105 @@ def audit(json_mode=False):
         fail("DfrEarlyRoot references the persistence verdict as an input. It "
              "is a diagnostic reading, not a gate (AGENTS.md 2).")
 
-    srr = soft_reboot_receiver_src
-    # The hold is GONE, deliberately (boot a0c89bba): the teardown kills
-    # SurfaceFlinger, so no boot animation can span it, and the restarted
-    # framework starts its own instance anyway. Anything that reintroduces a
-    # bootanimation hold has to start from that record, not from the premise it
-    # refuted.
-    for name, src in (("DfrSoftRebootReceiver.kt", srr),
-                      ("DfrEarlyRootService.kt", dfr_source("DfrEarlyRootService.kt"))):
-        # Narrow on purpose: READING the animation's state is a pre-existing
-        # gate (EarlyRootPolicy.BOOTANIM_RUNNING at the point of no return).
-        # What is banned is WRITING the exit property or starting the service.
-        if "BootAnimationHold" in src or "ctl.start bootanim" in src \
-                or "service.bootanim.exit" in src:
-            fail("%s touches the boot animation again. Boot a0c89bba measured "
-                 "what that does: SurfaceFlinger dies in the teardown, so the "
-                 "held animation is killed 1 s in and the restarted framework "
-                 "starts a third one from frame 0 - a visible flicker, not "
-                 "coverage. See docs/S25U_DZIF_OWO_COMPATIBILITY.md." % name)
+    # --- the boot-animation hold ---
+    # It writes one property and starts nothing. The first attempt did the
+    # opposite - a root shell that ran `ctl.start bootanim` - and boot a0c89bba
+    # measured the result: the service restarts at frame 0 and the teardown's
+    # bare `stop` takes SurfaceFlinger down by name, so the new animation died
+    # 1 s in. AOSP policy is the boundary that keeps the replacement honest:
+    # set_prop(system_server, bootanim_system_prop) but NOT ctl_bootanim_prop.
+    freeze_src = dfr_source("BootAnimationFreeze.java")
+    ctl_src = dfr_source("BootAnimationFreezeController.kt")
+    early_service_src = dfr_source("DfrEarlyRootService.kt")
+
+    # One writer, because a second one is a second place the release can be
+    # forgotten (AGENTS.md 3.2 at app scale).
+    for name in ("DfrSoftRebootReceiver.kt", "DfrEarlyRootDispatch.kt",
+                 "DfrEarlyRootJobService.kt", "DfrEarlyBootJobService.kt",
+                 "DfrBootReceiver.kt", "DfrAutoRootService.kt",
+                 "DfrRootCoordinator.kt"):
+        src = dfr_source(name)
+        # Reading it is fine - DfrEarlyBootJobService's probe records it as
+        # `bootanim_exit` - so only a WRITE is banned.
+        writes_prop = BOOTANIM_EXIT_PROP in src and (
+            'getMethod("set"' in src or 'SystemProperties.set' in src)
+        if writes_prop:
+            fail("%s writes %s. Exactly one shipped source may: "
+                 "BootAnimationFreezeController.kt." % (name, BOOTANIM_EXIT_PROP))
+
+    # The half policy does not grant. A shipped source that starts the service
+    # is the removed attempt returning, whatever it is called.
+    for name, src in (("BootAnimationFreeze.java", freeze_src),
+                      ("BootAnimationFreezeController.kt", ctl_src),
+                      ("DfrEarlyRootService.kt", early_service_src)):
+        for banned in ("ctl.start", "ctl.bootanim", "setprop "):
+            # The class comments quote the policy lines on purpose, so only
+            # code lines are scanned.
+            for line in src.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("*") or stripped.startswith("//") \
+                        or stripped.startswith("/*"):
+                    continue
+                if banned in stripped:
+                    fail("%s starts the boot animation (%r). AOSP policy grants "
+                         "this uid bootanim_system_prop and NOT "
+                         "ctl_bootanim_prop; starting it is what forced the "
+                         "removed version through a root shell and replayed the "
+                         "intro from frame 0 (boot a0c89bba)."
+                         % (name, banned))
+
+    # The hold must be taken before the thing it holds exits. WMS writes 1 at
+    # about 15.9 s and the dispatch is at about 14.8 s, so a hold taken after
+    # the readiness sweep and the policy would arrive too late.
+    if "freeze.hold(bootId)" not in early_service_src:
+        fail("DfrEarlyRootService.kt no longer holds the boot animation.")
+    else:
+        hold_at = early_service_src.index("freeze.hold(bootId)")
+        for later in ("StageHop.probeReadiness(", "EarlyRootPolicy.evaluate(",
+                      "EarlyRootStore.journalPhase("):
+            if later in early_service_src \
+                    and early_service_src.index(later) < hold_at:
+                fail("DfrEarlyRootService.kt holds the boot animation after %s. "
+                     "The animation exits when WindowManagerService enables the "
+                     "screen, about 1 s after the dispatch, so the hold has to "
+                     "be first." % later)
+
+    # Every path that does not hand off releases it, and the release is in a
+    # finally so a throw cannot leave a device in an animation whose boot never
+    # completes.
+    if "finally {" not in early_service_src \
+            or 'freeze.release(bootId, "no teardown was dispatched")' \
+            not in early_service_src:
+        fail("DfrEarlyRootService.kt does not release the boot-animation hold "
+             "on the paths that do not dispatch a teardown.")
+    if "freeze.markHandedOff()" not in early_service_src:
+        fail("DfrEarlyRootService.kt never marks the handoff, so the finally "
+             "would release the hold just before the teardown freezes the "
+             "panel - which puts the lock screen on screen, the exact state "
+             "the owner reported as the cycle.")
+    elif early_service_src.index("freeze.markHandedOff()") \
+            < early_service_src.index("chainSoftReboot(context, bootId"):
+        fail("DfrEarlyRootService.kt marks the handoff before it is dispatched.")
+
+    # The hold is cosmetic. A verdict that could refuse a run would make a
+    # screen-deep property into a gate.
+    if "BootAnimationFreeze" in dfr_source("EarlyRootPolicy.java") \
+            or "BootAnimationFreeze" in dfr_source("SoftRebootPolicy.java") \
+            or "BootAnimationFreeze" in dfr_source("AutoRootPolicy.java"):
+        fail("a policy consumes the boot-animation hold. It is cosmetic: it "
+             "must never refuse a run that is otherwise permitted.")
+
+    # The bound, and the fail-safe direction of an unreadable clock.
+    if "shouldKeepHolding" not in ctl_src:
+        fail("BootAnimationFreezeController.kt does not bound the hold with "
+             "BootAnimationFreeze.shouldKeepHolding.")
+    if "isDaemon = true" not in ctl_src:
+        fail("BootAnimationFreezeController.kt's rewrite thread is not a "
+             "daemon. The release of last resort is the framework restart that "
+             "follows this process dying, and a non-daemon thread delays it.")
 
     # --- the soft-reboot phase record --------------------------------------
+    srr = soft_reboot_receiver_src
     #
     # Telemetry, and it must stay telemetry: the trace beside it refuses the step
     # it precedes, and a measurement with that power is not a measurement.

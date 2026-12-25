@@ -136,6 +136,22 @@ grab 30_thermalservice.txt dumpsys thermalservice
 } > "$DIR/31_boot_reason.txt" 2>> "$DIR/_stderr.txt"
 echo "[31_boot_reason.txt exit_status=$?]" >> "$OUT"
 
+# Where the screen the owner calls "Powered by Android" comes from. Three
+# captures show only MAIN (bootsamsung.qmg) and LOOP (bootsamsungloop.qmg) and a
+# hole at type (1), so either a third resource exists or that screen is the last
+# frame the panel kept after SurfaceFlinger stopped composing. This settles it
+# without guessing.
+{
+    ls -l /system/media/*.qmg 2>/dev/null
+    ls -l /system/media/bootanimation*.zip /product/media/*.qmg 2>/dev/null
+    for k in ro.product.bootanim.file ro.bootanim.quiescent.enabled \
+             persist.sys.bootanim.type service.bootanim.exit \
+             init.svc.bootanim; do
+        echo "$k=$(getprop $k)"
+    done
+} > "$DIR/32_bootanim_assets.txt" 2>> "$DIR/_stderr.txt"
+echo "[32_bootanim_assets.txt exit_status=$?]" >> "$OUT"
+
 # The app's own records. Root-owned, so this script needs su.
 #
 # `enable` and the three `.prev` names joined the list on 2026-12-19 with the
