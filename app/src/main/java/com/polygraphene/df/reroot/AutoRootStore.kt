@@ -351,6 +351,23 @@ object AutoRootStore {
      */
     const val SOFT_REBOOT_HEALTH_PATH = "/data/system/dfreroot-softreboot-health"
 
+    /**
+     * Where each dispatch step's timestamp goes.
+     *
+     * The trace beside it is SINGLE-SLOT by design and must stay that way: a
+     * failed write there refuses the step it precedes, so it cannot become an
+     * append log without changing when a privileged teardown refuses. The
+     * consequence is that only the LAST phase survives, and the interval the
+     * boot-animation hold exists to cover - dispatch to the restarted framework
+     * - was therefore the one interval nothing decomposed.
+     *
+     * This file is the decomposition, and it is telemetry: it refuses nothing,
+     * and a failure to write it is logged and dropped. The two must not be
+     * merged, because merging them would give a measurement the power to refuse
+     * an operation, which is backwards.
+     */
+    const val SOFT_REBOOT_TIMING_PATH = "/data/system/dfreroot-softreboot-timing"
+
     fun softRebootHealth(): String? = read(SOFT_REBOOT_HEALTH_PATH)
 
     /**
@@ -361,6 +378,23 @@ object AutoRootStore {
      * teardown it precedes, which is exactly what an unsynced write does not.
      */
     fun writeSoftRebootHealth(body: String): String? = write(SOFT_REBOOT_HEALTH_PATH, body)
+
+    /**
+     * Record the dispatch's phase timestamps. Telemetry: never refuses.
+     *
+     * Written twice by design. The first write happens BEFORE the exec, because
+     * a successful teardown kills this process and a record written only
+     * afterwards would exist for exactly the runs that failed - the same
+     * asymmetry AGENTS.md 3.6.1 names for the trace, in a file that must not
+     * refuse anything. The second write, when the exec returns, adds what the
+     * first could not know.
+     */
+    fun writeSoftRebootTiming(body: String) {
+        val failure = write(SOFT_REBOOT_TIMING_PATH, body)
+        if (failure != null) {
+            Log.i(TAG, "[DFR][SOFT_REBOOT] phase timing not recorded: $failure")
+        }
+    }
 
     /**
      * Claim/spend this boot's single soft-reboot attempt, exclusively.

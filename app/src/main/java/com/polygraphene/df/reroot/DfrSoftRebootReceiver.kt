@@ -46,6 +46,10 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
             return
         }
         val requestBootId = intent.getStringExtra(RootNotifier.EXTRA_BOOT_ID) ?: ""
+        // Stamped on the main thread, before the worker exists: the handoff's own
+        // arrival is one of the intervals being decomposed.
+        val receivedMs = now()
+        val sentMs = intent.getLongExtra(EXTRA_SENT_MS, -1L)
         /*
          * onReceive runs on the main thread of a process that is, on this
          * firmware, system_server. Hashing a 6.5 MB binary and opening a shell
@@ -54,7 +58,7 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
          */
         Thread({
             try {
-                dispatch(context.applicationContext, requestBootId)
+                dispatch(context.applicationContext, requestBootId, receivedMs, sentMs)
             } catch (t: Throwable) {
                 Log.e(TAG, "[DFR][SOFT_REBOOT] FAIL unexpected: $t", t)
                 RootNotifier.notifySoftReboot(
@@ -66,7 +70,8 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         }, "dfr-softreboot").start()
     }
 
-    private fun dispatch(context: Context, requestBootId: String) {
+    private fun dispatch(context: Context, requestBootId: String, receivedMs: Long,
+                         sentMs: Long) {
         /*
          * Two taps in quick succession give two receiver threads, and both could
          * clear the policy before either had written the lock. The persistent lock
@@ -87,6 +92,10 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         }
         try {
         val bootId = DfrRootCoordinator.readBootId()
+        val timing = SoftRebootTiming(bootId)
+        timing.at("sent_ms", sentMs)
+        timing.at("received_ms", receivedMs)
+        timing.at("thread_ms", now())
         /*
          * The receiver reached its worker, timestamped.
          *
@@ -194,6 +203,7 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
          * handoff neither has been timed even once.
          */
         AutoRootStore.traceSoftReboot(bootId, "TRANSPORT_READY")
+        timing.at("transport_ready_ms", now())
         /*
          * The first privileged thing this build does. A teardown between this
          * line and the next trace is a teardown caused by the transport itself,
@@ -216,6 +226,7 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         )
         val probe = readings.outcome
         AutoRootStore.traceSoftReboot(bootId, "PROBE_RETURNED rc=${probe.rc}")
+        timing.at("probe_returned_ms", now())
         if (probe.rc == RootTransport.RC_NO_TRANSPORT) {
             Log.e(TAG, "[DFR][SOFT_REBOOT] NO_ROOT_TRANSPORT ${probe.output}")
             RootNotifier.notifySoftReboot(
@@ -245,8 +256,36 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
             )
         }
 
+        /*
+         * Keep the boot animation up across the teardown (BootAnimationHold).
+         *
+         * Issued HERE, and the position is the whole of it: root has just been
+         * proven by the reading above, the claim has not been taken, and the
+         * teardown is the next privileged thing that happens. Earlier is not
+         * possible without a second grant, and later is after the point of no
+         * return.
+         *
+         * It cannot refuse the chain. Every verdict is recorded and discarded;
+         * the soft reboot proceeds exactly as it did before, because a cosmetic
+         * window is not a reason to withhold an operation the owner authorised.
+         */
+        var animationHeld = false
+        timing.at("bootanim_hold_start_ms", now())
+        try {
+            val hold = transport.runAsRoot(
+                BootAnimationHold.holdCommand(), BOOTANIM_TIMEOUT_MS)
+            val verdict = BootAnimationHold.verdict(hold.ran, hold.output)
+            animationHeld = BootAnimationHold.HELD == verdict
+            AutoRootStore.traceSoftReboot(bootId, "BOOTANIM_HOLD $verdict")
+            Log.i(TAG, "[DFR][SOFT_REBOOT] BOOTANIM_HOLD=$verdict rc=${hold.rc}")
+            timing.at("bootanim_hold_done_ms", now())
+        } catch (t: Throwable) {
+            Log.e(TAG, "[DFR][SOFT_REBOOT] BOOTANIM_HOLD=UNKNOWN threw: $t")
+        }
+
         val decision = SoftRebootPolicy.evaluate(inputs)
         if (!decision.allow) {
+            releaseBootAnimation(transport, animationHeld, bootId, "policy refused")
             Log.i(TAG, "[DFR][SOFT_REBOOT] REFUSED ${decision.reason}")
             RootNotifier.notifySoftReboot(
                 context, context.getString(R.string.notif_soft_reboot_refused), decision.reason
@@ -272,6 +311,7 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         }
         lease.markDurableClaimed()
         AutoRootStore.traceSoftReboot(bootId, "CLAIMED")
+        timing.at("claimed_ms", now())
 
         /*
          * Bind the digest to the bytes that run, in the call that runs them.
@@ -339,10 +379,27 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
             )
             return
         }
+        /*
+         * The pre-exec half of the phase record, and the half that matters: a
+         * successful teardown never returns to the line below, so a record
+         * written only afterwards would exist exactly for the runs that failed.
+         * Telemetry - it refuses nothing and its failure is logged and dropped.
+         */
+        timing.at("exec_start_ms", now())
+        AutoRootStore.writeSoftRebootTiming(timing.format(false))
         val outcome = transport.execPinnedDaemon(
             decision.binaryPath, "soft-reboot", TRANSPORT_TIMEOUT_MS
         )
         AutoRootStore.traceSoftReboot(bootId, "EXEC_RETURNED rc=${outcome.rc}")
+        timing.at("exec_returned_ms", now())
+        AutoRootStore.writeSoftRebootTiming(timing.format(true))
+        /*
+         * Reaching this line means the teardown did not take this process, so
+         * the animation is covering a restart that is not coming. Released now
+         * rather than left to the watchdog: 45 s of animation over a working
+         * framework is the failure this hold must never produce.
+         */
+        releaseBootAnimation(transport, animationHeld, bootId, "exec returned rc=${outcome.rc}")
         /*
          * Reaching this line at all means the teardown did not take this process,
          * so the record must stop implying one. Every outcome below is a fact this
@@ -442,6 +499,38 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
      *
      * Returns true when the caller must stop.
      */
+    /** The clock every phase stamp uses; -1 when unreadable, never 0. */
+    private fun now(): Long = try {
+        android.os.SystemClock.elapsedRealtime()
+    } catch (_: Throwable) {
+        -1L
+    }
+
+    /**
+     * Take the boot-animation hold down when the teardown did not happen.
+     *
+     * Best-effort by construction: it runs after a refusal or a failed exec,
+     * where there is nothing left to cover, and its own failure leaves the
+     * watchdog as the floor. Recorded either way, because a hold whose release
+     * failed is the state the owner needs named.
+     */
+    private fun releaseBootAnimation(
+        transport: RootTransport.Prepared, held: Boolean, bootId: String, why: String
+    ) {
+        if (!held) return
+        val released = try {
+            transport.runAsRoot(
+                BootAnimationHold.releaseCommand(), BOOTANIM_TIMEOUT_MS).ran
+        } catch (t: Throwable) {
+            Log.e(TAG, "[DFR][SOFT_REBOOT] BOOTANIM_RELEASE threw: $t")
+            false
+        }
+        AutoRootStore.traceSoftReboot(
+            bootId, "BOOTANIM_RELEASE " + (if (released) "DONE" else "FAILED"))
+        Log.i(TAG, "[DFR][SOFT_REBOOT] BOOTANIM_RELEASE=" +
+            (if (released) "DONE" else "FAILED") + " ($why)")
+    }
+
     private fun refuseWithoutTrace(
         context: Context,
         bootId: String,
@@ -535,5 +624,16 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
          * whether a su shell existed at all, which arrives immediately.
          */
         const val TRANSPORT_TIMEOUT_MS = 20_000L
+
+        /**
+         * The boot-animation hold's ceiling: a few property writes plus the
+         * 0.4 s the service needs to publish its state. A shell that has not
+         * answered in 3 s is one this step gives up on, not one the teardown
+         * waits for.
+         */
+        const val BOOTANIM_TIMEOUT_MS = 3_000L
+
+        /** Elapsed-ms stamp of the handoff, for the phase record only. */
+        const val EXTRA_SENT_MS = "com.polygraphene.df.reroot.extra.SENT_MS"
     }
 }

@@ -3806,6 +3806,99 @@ def audit(json_mode=False):
         fail("DfrEarlyRoot references the persistence verdict as an input. It "
              "is a diagnostic reading, not a gate (AGENTS.md 2).")
 
+    # --- the boot-animation hold -------------------------------------------
+    #
+    # Kotlin cannot be compiled here, so the SHAPE of a step whose worst failure
+    # is a screen the owner cannot dismiss is guarded rather than reviewed.
+    #
+    # The hold keeps bootanimation alive across the teardown, and AOSP's
+    # WindowManagerService.performEnableScreen sets `service.bootanim.exit=1`
+    # ITSELF before it checks whether the animation stopped - which is why the
+    # restarted framework releases this hold on its own first pass, and why the
+    # hold does not sit on `dev.bootcomplete` and therefore on Samsung's
+    # bootchecker rule (AGENTS.md 3.6.2). Every property below is what keeps
+    # that true.
+    srr = soft_reboot_receiver_src
+    hold_src = dfr_source("BootAnimationHold.java")
+    if "BootAnimationHold.holdCommand()" not in srr:
+        fail("the soft-reboot dispatch no longer holds the boot animation. The "
+             "measured gap is 2 s on a 1.5 s window, so the chain cannot be "
+             "made to fit behind the animation; the animation is made to "
+             "last.")
+    else:
+        hold_at = srr.index("BootAnimationHold.holdCommand()")
+        claim_at = srr.find("AutoRootStore.claimSoftReboot(")
+        probe_at = srr.find("probeAndHashAsRoot(")
+        if probe_at < 0 or claim_at < 0 or not (probe_at < hold_at < claim_at):
+            fail("the boot-animation hold moved out of its window. It must run "
+                 "after root is proven by the batched reading and before the "
+                 "one-shot claim: earlier needs a second grant, later is past "
+                 "the point of no return.")
+        # From the declaration to the call, and from the call to the end of its
+        # own block: a `return` anywhere in there is the hold refusing the
+        # chain, whichever side of the call it sits on.
+        decl_at = srr.rfind("var animationHeld = false", 0, hold_at)
+        if decl_at < 0:
+            fail("the boot-animation hold no longer records whether it held. "
+                 "The release path depends on that answer.")
+        hold_region = srr[decl_at:srr.find("val decision", hold_at)]
+        if "return" in hold_region:
+            fail("the boot-animation hold now refuses something. It is cosmetic; "
+                 "a window the owner sees is not a reason to withhold an "
+                 "operation they authorised (AGENTS.md 2 runs the other way).")
+        if "releaseBootAnimation(" not in srr:
+            fail("nothing releases the boot-animation hold when the teardown "
+                 "does not happen. The old framework has mDisplayEnabled=true, "
+                 "so performEnableScreen returns at its first line and NOTHING "
+                 "will clear the flag again.")
+        if srr.count("releaseBootAnimation(") < 3:
+            fail("the boot-animation hold is released on fewer paths than it "
+                 "was. A refusal after the hold and an exec that returns are "
+                 "both 'the restart is not coming'.")
+    hold_fn = hold_src.split("public static String holdCommand()", 1)[-1]
+    hold_fn = hold_fn.split("public static String releaseCommand()", 1)[0]
+    watchdog = hold_fn.find("setsid")
+    clear = hold_fn.find('+ EXIT_PROP + " 0')
+    if watchdog < 0 or clear < 0 or watchdog > clear:
+        fail("BootAnimationHold no longer arms its watchdog before the hold. "
+             "Arming it afterwards leaves a window in which the animation is up "
+             "and nothing is scheduled to take it down.")
+    if "ctl.stop" in hold_src.split("public static String releaseCommand()", 1)[-1]:
+        fail("BootAnimationHold now stops the service through init. The release "
+             "path must be the same property the animation polls, which is the "
+             "one the restarted framework uses.")
+
+    # --- the soft-reboot phase record --------------------------------------
+    #
+    # Telemetry, and it must stay telemetry: the trace beside it refuses the step
+    # it precedes, and a measurement with that power is not a measurement.
+    if "AutoRootStore.writeSoftRebootTiming(" not in srr:
+        fail("the soft-reboot dispatch no longer records its phase timings. The "
+             "trace is single-slot, so dispatch-to-restart - the interval the "
+             "boot-animation hold changes - would again be the one interval "
+             "nothing decomposes.")
+    else:
+        timing_calls = [i for i in range(len(srr))
+                        if srr.startswith("AutoRootStore.writeSoftRebootTiming(", i)]
+        exec_at = srr.find("transport.execPinnedDaemon(")
+        if exec_at < 0 or not any(i < exec_at for i in timing_calls):
+            fail("the phase record is no longer written BEFORE the exec. A "
+                 "successful teardown never returns, so a record written only "
+                 "afterwards exists exactly for the runs that failed.")
+    store_timing = autoroot_store_src.split("fun writeSoftRebootTiming(", 1)
+    if len(store_timing) != 2:
+        fail("AutoRootStore.writeSoftRebootTiming is gone.")
+    elif "return" in store_timing[1].split("\n    }", 1)[0]:
+        fail("the phase record's write now returns a failure a caller could "
+             "refuse on. It is telemetry; the trace is the record that refuses.")
+    for name in ("EarlyRootPolicy.java", "SoftRebootPolicy.java",
+                 "AutoRootPolicy.java", "SoftRebootHealthPolicy.java"):
+        if "SOFT_REBOOT_TIMING_PATH" in dfr_source(name) \
+                or "SoftRebootTiming" in dfr_source(name):
+            fail("%s reads the phase record. No policy may: a gate fed by "
+                 "telemetry is a gate that can be moved by a measurement."
+                 % name)
+
     # A record nothing surfaces is a record nobody reads.
     if "lastRearmState()" not in early:
         fail("the status page no longer reports the last re-arm. The record "

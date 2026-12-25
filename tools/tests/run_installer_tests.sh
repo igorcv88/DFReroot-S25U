@@ -94,6 +94,15 @@ $JAVAC -nowarn -d "$OUT" \
     tools/tests/EarlyRootPolicyTest.java
 java -cp "$OUT" EarlyRootPolicyTest
 
+# The boot-animation hold and the soft-reboot phase record. The hold's failure
+# mode - an animation that never comes down - is worse than the lock screen it
+# removes, so the watchdog ordering is asserted here rather than reviewed.
+$JAVAC -nowarn -d "$OUT" \
+    app/src/main/java/com/polygraphene/df/reroot/BootAnimationHold.java \
+    app/src/main/java/com/polygraphene/df/reroot/SoftRebootTiming.java \
+    tools/tests/BootAnimationHoldTest.java
+java -cp "$OUT" BootAnimationHoldTest
+
 # DFInstaller's root authorization. The permissive cases are the point: the
 # Activity used to decide it had root by substring-testing stdout, stderr and
 # [rc=N] concatenated together, so a refusal that merely echoed uid=0 enabled

@@ -490,6 +490,15 @@ class DfrEarlyRootService : Service() {
                 Intent(context, DfrSoftRebootReceiver::class.java)
                     .setAction(DfrSoftRebootReceiver.ACTION_APPLY_MODULES)
                     .putExtra(RootNotifier.EXTRA_BOOT_ID, bootId)
+                    /*
+                     * When the handoff left. The receiver cannot derive it:
+                     * broadcast delivery to a receiver in this same process is
+                     * still a trip through AMS, and that trip is one of the
+                     * intervals the phase record decomposes. Telemetry only -
+                     * no gate reads it, and its absence changes nothing.
+                     */
+                    .putExtra(DfrSoftRebootReceiver.EXTRA_SENT_MS,
+                        EarlyRootEnv.monotonicNow())
             )
             Log.i(TAG, "[DFR][EARLY_ROOT] SOFT_REBOOT_CHAIN=$verdict boot_id=$bootId" +
                 " (dispatched to DfrSoftRebootReceiver, which re-derives every gate)")

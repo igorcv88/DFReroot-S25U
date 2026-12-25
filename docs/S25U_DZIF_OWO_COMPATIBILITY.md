@@ -2341,3 +2341,74 @@ ends in all three, including the 27 s late boot. Job to dispatch is 2.1-2.6 s
 and dispatch to framework teardown about 1.4 s, so the lock screen is visible
 for roughly 2-2.5 s. In all three boots the native step had already returned
 (root available) BEFORE the animation ended.
+
+### 2026-12-25: holding the boot animation across the teardown (owner decision)
+
+The owner authorised holding the boot animation, on the stated premise that it
+"will not cause a block", and then required that premise be checked against
+Samsung's bootchecker rather than assumed - the third question an earlier draft
+of this change had not asked.
+
+**What was read, in AOSP source, before the code was written:**
+
+`WindowManagerService.performEnableScreen()` runs, in this order: set
+`service.bootanim.exit=1` if `!mBootAnimationStopped`; return early while
+`checkBootAnimationCompleteLocked()` sees `init.svc.bootanim == running`
+(re-posting every 50 ms); then `mActivityManager.bootAnimationComplete()`.
+`ActivityManagerService.bootAnimationComplete()` reaches `finishBooting()`,
+which sets `sys.boot_completed=1` AND `dev.bootcomplete=1`.
+
+So a running boot animation **does** hold back `dev.bootcomplete`, which is the
+property §3.6.2 records Samsung's `dev.platform_bootcomplete` restore as being
+keyed on - the region of the two unexplained
+`reboot,rollback_staged_install(bootchecker_timeout)` reboots. The premise was
+not free.
+
+**Why the hold does not sit on it:** the restarted framework's `system_server`
+is a new process with `mBootAnimationStopped == false`, so its first
+`performEnableScreen` sets the exit property itself *before* it checks. The hold
+is therefore cleared by the restarted framework, not waited out, and what
+remains between that write and `finishBooting()` is the service's own exit
+latency - one 50 ms poll in `BootAnimation.cpp`'s `checkExit()` plus teardown -
+which every ordinary boot on this device already pays.
+
+**Not established:** that Samsung's WMS matches AOSP here, and that a restarted
+framework which never reaches `performEnableScreen` is survivable. The second is
+not, hold or no hold: a framework that never declares boot complete is the
+rollback condition itself. What the hold adds in that case is that the failure
+is hidden behind an animation for 45 s instead of behind a lock screen, and the
+trace says which happened.
+
+The 45 s watchdog is armed in the same shell **before** the hold and detached
+with `setsid`, so the teardown cannot take it. Its real case is the teardown
+that never happens: the old framework has `mDisplayEnabled == true`, so
+`performEnableScreen` returns at its first line and nothing would clear the flag
+again. That boot also never restarted zygote, so bootchecker has nothing
+pending.
+
+No verdict refuses anything, and `releaseBootAnimation` takes the hold down at
+once on a policy refusal or an exec that returns.
+
+### The soft-reboot phase record, reinstated
+
+Withdrawn on the strength of the three-boot table above and reinstated the same
+day, correctly: the trace is single-slot, so only `phase=EXEC_RETURNED` survives
+a dispatch, and dispatch-to-restart - the exact interval the hold changes - had
+nothing decomposing it. `/data/system/dfreroot-softreboot-timing` carries
+`sent_ms`, `received_ms`, `thread_ms`, `transport_ready_ms`,
+`probe_returned_ms`, `bootanim_hold_start_ms`, `bootanim_hold_done_ms`,
+`claimed_ms`, `exec_start_ms`, `exec_returned_ms`.
+
+It is telemetry and must stay telemetry: it refuses nothing, its write failure
+is logged and dropped, and `tools/profile_binding_audit.py` fails if any policy
+file reads it. The trace keeps the power to refuse; a measurement does not get
+it.
+
+### Reading note on boot 36e94b66
+
+That boot's `/data` mount took 27.8 s, so every absolute timestamp in it is
+shifted. It is evidence that the job fired after a CONFIRMED persistence and
+evidence about the chain's own internal intervals. It is **not** a sample for
+the boot-animation question, whose quantity is the gap between the scheduler's
+hand-off and `sf_stop_bootanim`, and whose other two samples come from ordinary
+boots.
