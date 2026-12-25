@@ -1642,8 +1642,12 @@ def audit(json_mode=False):
     # held the root manager's build and the pinned daemon at different times on this
     # device. Between the candidate hash and the call there is another hash, a policy
     # evaluation and a lock write with an fsync.
+    # The subcommand itself is no longer a literal here: SoftRebootTeardown
+    # decides which teardown to ask for, so this requires the CALL and the
+    # policy that feeds it. Requiring the literal again would force the
+    # selection back into the receiver, which is what put it in two places.
     for signal in ('transport.execPinnedDaemon(',
-                   '"soft-reboot"',
+                   'SoftRebootTeardown.subcommand(',
                    "RootTransport.RC_DIGEST_CHANGED"):
         if signal not in soft_receiver_code:
             fail("DfrSoftRebootReceiver no longer execs ksud through the transport "
@@ -6264,6 +6268,98 @@ def audit(json_mode=False):
     r["checks"]["gate_cd_signals"] = ("all %d present" % len(signals)
                                       if not missing_signals
                                       else "MISSING %d" % len(missing_signals))
+
+    # --- which teardown the soft reboot asks for ---------------------------
+    #
+    # Kotlin cannot be compiled here, so the decision itself lives in a pure
+    # Java unit with its own negative tests and this checks the SHAPE: that the
+    # receiver asks the policy rather than hardcoding a subcommand, that the
+    # policy is driven by the pinned daemon's digest and nothing else, and that
+    # the conventional path the owner asked to keep is still reachable.
+    teardown_src = dfr_source("SoftRebootTeardown.java")
+
+    # One caller, one decision. A second site that passes a subcommand string
+    # is a second place the mode can be decided differently (3.11 at a smaller
+    # scale), so the literal may appear only inside the policy.
+    for name in ("DfrSoftRebootReceiver.kt", "DfrEarlyRootService.kt",
+                 "DfrEarlyRootDispatch.kt", "DfrRootCoordinator.kt",
+                 "DfrAutoRootService.kt", "MainActivity.kt",
+                 "DfrBootReceiver.kt", "RootTransport.kt"):
+        try:
+            src = code_only(dfr_source(name))
+        except Exception:
+            continue
+        if '"soft-reboot-keep-sf"' in src:
+            fail("%s names the restricted teardown subcommand directly; only "
+                 "SoftRebootTeardown may, or the mode is decided in two places"
+                 % name)
+
+    if "SoftRebootTeardown.subcommand(" not in soft_receiver_code:
+        fail("DfrSoftRebootReceiver does not ask SoftRebootTeardown which "
+             "teardown to run; a hardcoded subcommand cannot be gated")
+    # Bound as a pair, not as two independent sightings: the receiver reads
+    # pinnedKsudSha256() elsewhere too (it feeds the policy inputs), so merely
+    # finding that call proves nothing about the teardown selection.
+    for bound in ("val pinnedDigest = KsudStage.pinnedKsudSha256()",
+                  "SoftRebootTeardown.subcommand(pinnedDigest)",
+                  "SoftRebootTeardown.describe(pinnedDigest)"):
+        if bound not in soft_receiver_code:
+            fail("the teardown is not selected from the pinned daemon's digest "
+                 "(%r missing); the whole point is that a daemon which cannot "
+                 "serve the restricted teardown must not be asked for one"
+                 % bound)
+    # The reading is recorded before the exec, for traceSoftReboot's own reason
+    # (3.6.1): a successful teardown never returns to write it afterwards.
+    if "EXEC_TEARDOWN" not in soft_receiver_code:
+        fail("the teardown selection is not traced before the exec; a boot "
+             "that tore down would leave no record of which one it asked for")
+    exec_at = soft_receiver_code.find("transport.execPinnedDaemon(")
+    trace_at = soft_receiver_code.find("EXEC_TEARDOWN")
+    if exec_at >= 0 and trace_at >= 0 and trace_at > exec_at:
+        fail("the teardown selection is traced AFTER the exec; the successful "
+             "run is exactly the one that never reaches it")
+
+    # The policy may read nothing but the digest. A boolean input, a property,
+    # a file or a marker would be the shape 3.6 forbids.
+    for forbidden, why in (
+            ("getprop", "a property would make the mode settable at run time"),
+            ("/data/local/tmp", "3.6: no override may be read from a "
+                                "world-writable path"),
+            ("SystemProperties", "a property would make the mode settable"),
+            ("File(", "a marker file is an override under another name"),
+            ("Settings.", "a settings value is an override under another name")):
+        if forbidden in code_only(teardown_src):
+            fail("SoftRebootTeardown reads %r: %s" % (forbidden, why))
+
+    # The conventional teardown is the owner's required fallback, not a legacy
+    # path: it must remain the value the policy returns when nothing positive
+    # is known.
+    if 'CONVENTIONAL = "soft-reboot"' not in teardown_src:
+        fail("SoftRebootTeardown no longer defines the conventional teardown; "
+             "the owner required it kept as the alternative for module sets "
+             "the restricted form cannot serve")
+    if "RESTRICTED.equals(verdict(" not in teardown_src:
+        fail("subcommand() no longer derives from verdict(); the two could "
+             "then disagree, and the log would say one thing while the daemon "
+             "was asked for another (3.7)")
+    # The allowlist is in source and immutable. Set.of() returns an immutable
+    # set; a mutable collection would be a run-time override.
+    if "KEEP_SF_CAPABLE_DAEMONS = Set.of(" not in teardown_src:
+        fail("the keepsf allowlist is not an immutable in-source Set.of(); it "
+             "is the same mechanism as EARLY_LOAD_AUTHORIZED_ARTEFACTS and "
+             "must not become data")
+    # The two daemons built before the service list was corrected must never be
+    # listed. They omit perfmond and the three non-restart onrestart commands.
+    for stale in ("f3e76055d7fef993c98afecf3ed12cd21e591f14ae1e2ca30345c1aac9d95a9a",
+                  "1f506729dd4922afe0ad8c41eeaff2dd8325e6e80f3419090ff34974a8fdb5e7"):
+        listed = teardown_src.find("KEEP_SF_CAPABLE_DAEMONS = Set.of(")
+        if listed >= 0:
+            body = teardown_src[listed:teardown_src.find(";", listed)]
+            if stale in body:
+                fail("a keepsf daemon built before the service list was "
+                     "corrected is allowlisted (%s...); it cycles six of the "
+                     "seven services init cycles and takes no zygote_kwl "
+                     "wakelock" % stale[:8])
 
     # --- DFInstaller's root authorization is read, never guessed -----------
     #

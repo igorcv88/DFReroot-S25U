@@ -359,8 +359,21 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
          */
         timing.at("exec_start_ms", now())
         AutoRootStore.writeSoftRebootTiming(timing.format(false))
+        /*
+         * Which teardown, decided from the digest of the daemon actually
+         * pinned for this firmware - never from a setting. A daemon that does
+         * not implement `soft-reboot-keep-sf` refuses the argument and exits,
+         * which in the early window means a teardown was announced and never
+         * happened, so absence of positive evidence selects the conventional
+         * form. SoftRebootTeardown carries the reason; this is only the call.
+         */
+        val pinnedDigest = KsudStage.pinnedKsudSha256()
+        val teardown = SoftRebootTeardown.subcommand(pinnedDigest)
+        AutoRootStore.traceSoftReboot(
+            bootId, "EXEC_TEARDOWN " + SoftRebootTeardown.describe(pinnedDigest)
+        )
         val outcome = transport.execPinnedDaemon(
-            decision.binaryPath, "soft-reboot", TRANSPORT_TIMEOUT_MS
+            decision.binaryPath, teardown, TRANSPORT_TIMEOUT_MS
         )
         AutoRootStore.traceSoftReboot(bootId, "EXEC_RETURNED rc=${outcome.rc}")
         timing.at("exec_returned_ms", now())
@@ -444,7 +457,7 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
                 Log.e(TAG, "[DFR][SOFT_REBOOT] FAIL rc=${outcome.rc} ${outcome.output}")
                 RootNotifier.notifySoftReboot(
                     context, context.getString(R.string.notif_soft_reboot_failed),
-                    "ksud soft-reboot exited ${outcome.rc}: ${outcome.output}"
+                    "ksud $teardown exited ${outcome.rc}: ${outcome.output}"
                 )
             }
         }

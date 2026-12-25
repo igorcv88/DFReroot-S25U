@@ -109,6 +109,15 @@ $JAVAC -nowarn -d "$OUT" \
     tools/tests/SoftRebootTimingTest.java
 java -cp "$OUT" SoftRebootTimingTest
 
+# Which teardown the soft reboot asks for. The negative cases ARE the gate:
+# the allowlist is empty, so every digest must select the conventional
+# teardown, and the two keepsf daemons built before the service list was
+# corrected must be refused by name.
+$JAVAC -nowarn -d "$OUT" \
+    app/src/main/java/com/polygraphene/df/reroot/SoftRebootTeardown.java \
+    tools/tests/SoftRebootTeardownTest.java
+java -cp "$OUT" SoftRebootTeardownTest
+
 # DFInstaller's root authorization. The permissive cases are the point: the
 # Activity used to decide it had root by substring-testing stdout, stderr and
 # [rc=N] concatenated together, so a refusal that merely echoed uid=0 enabled
