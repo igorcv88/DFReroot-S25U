@@ -453,6 +453,12 @@ class DfrBootReceiver : BroadcastReceiver() {
                  * the question. BOOT_COMPLETED is the first point at which a
                  * converged answer is even possible.
                  */
+                /*
+                 * BOTH broadcasts, unlike the soft-reboot health record below.
+                 * A hold holds `dev.bootcomplete` at 0, so BOOT_COMPLETED may
+                 * never arrive in a boot a hold went wrong in.
+                 */
+                completeBootanimHoldRecord(if (booted) "BOOT_COMPLETED" else "LOCKED_BOOT_COMPLETED")
                 if (booted) completeSoftRebootHealth()
                 if (locked) recordLockedBoot(arrivalMs) else retryPendingFinalize()
                 /*
@@ -528,6 +534,59 @@ class DfrBootReceiver : BroadcastReceiver() {
      * it, and on 2026-10-01 that left the device's own `bootchecker_timeout`
      * rollback with nothing in this app to correlate it against.
      */
+    /**
+     * The post half of a boot-animation hold's record, written unconditionally.
+     *
+     * Unconditional is the whole point. The soft-reboot health record is scoped
+     * to boots where a teardown was dispatched, which is correct for the
+     * teardown's question and blind to the hold's: a hold pins
+     * `dev.bootcomplete` at 0, so it can cause a `bootchecker_timeout` in a boot
+     * that never dispatched anything. Under a gate, that boot would leave no
+     * reading - which is exactly how this device's two rollbacks came to have
+     * none. If this ever grows a condition, the next rollback is unexplained
+     * again.
+     *
+     * Written by the RESTARTED framework when the hold preceded a teardown, and
+     * by this one when it did not; either way a different reader than the writer
+     * of the pre half, in the same boot (AGENTS.md 3.6.2).
+     */
+    private fun completeBootanimHoldRecord(which: String) {
+        try {
+            val stored = AutoRootStore.bootanimHold() ?: return
+            if (stored == AutoRootPolicy.RECORD_UNREADABLE) {
+                Log.e(TAG, "[DFR][BOOTANIM] a hold record exists and cannot be read")
+                return
+            }
+            val bootId = DfrRootCoordinator.readBootId()
+            if (bootId.isEmpty() || !stored.contains("boot_id=$bootId")) {
+                // A record from an earlier boot says nothing about this one, and
+                // merging the two would be the cross-boot combination 3.8
+                // forbids.
+                return
+            }
+            /*
+             * Appended, never skipped, and taken at BOTH broadcasts.
+             *
+             * LOCKED_BOOT_COMPLETED arrives before `sys.boot_completed` is 1, so
+             * its reading cannot show a converged handshake - but a hold pins
+             * `dev.bootcomplete` at 0, so BOOT_COMPLETED may never arrive in the
+             * boot this record is about. Taking only the late one would leave
+             * the exact boot that went wrong with nothing, which is the gap this
+             * record exists to close. Two readings, each named, and the reader
+             * compares them.
+             */
+            val post = SoftRebootHealth.snapshotDetails(SoftRebootHealth.snapshot())
+            val failure = AutoRootStore.writeBootanimHold(
+                stored + "post_at=" + which +
+                    " post_pid=" + android.os.Process.myPid() + "\n" +
+                    "post=" + post + "\n")
+            Log.i(TAG, "[DFR][BOOTANIM] hold record completed" +
+                (if (failure != null) " FAILED: $failure" else "") + " $post")
+        } catch (t: Throwable) {
+            Log.e(TAG, "[DFR][BOOTANIM] cannot complete the hold record: $t")
+        }
+    }
+
     private fun completeSoftRebootHealth() {
         try {
             /*

@@ -3955,6 +3955,34 @@ def audit(json_mode=False):
         fail("a policy consumes the boot-animation hold. It is cosmetic: it "
              "must never refuse a run that is otherwise permitted.")
 
+    # A hold that cannot be recorded is not taken. The hold pins
+    # dev.bootcomplete at 0, so it can cause a bootchecker_timeout in a boot
+    # that never dispatched a teardown - and the soft-reboot health record
+    # cannot speak for such a boot, because completePostExec refuses without a
+    # pre-exec half. That is how this device's two rollbacks came to have no
+    # record.
+    if "AutoRootStore.writeBootanimHold(" not in ctl_src:
+        fail("BootAnimationFreezeController does not record the hold. An "
+             "unattributable hold is the failure mode AGENTS.md 3.6.2 exists "
+             "to end.")
+    boot_receiver_src = dfr_source("DfrBootReceiver.kt")
+    if "completeBootanimHoldRecord(" not in boot_receiver_src:
+        fail("DfrBootReceiver.kt never completes the hold's record, so the "
+             "absence of its post half would say nothing.")
+    # Unconditional, at BOTH broadcasts: a hold can stop BOOT_COMPLETED from
+    # ever arriving in the boot the record is about.
+    unconditional = 'completeBootanimHoldRecord(if (booted) "BOOT_COMPLETED"' \
+        ' else "LOCKED_BOOT_COMPLETED")'
+    if unconditional not in boot_receiver_src:
+        fail("DfrBootReceiver.kt no longer completes the hold's record at BOTH "
+             "boot broadcasts. A hold pins dev.bootcomplete at 0, so "
+             "BOOT_COMPLETED may never arrive in the boot the record is about, "
+             "and gating on it would leave exactly that boot with no reading.")
+    elif boot_receiver_src.index("if (booted) completeSoftRebootHealth()") \
+            < boot_receiver_src.index(unconditional):
+        fail("DfrBootReceiver.kt completes the hold's record after the "
+             "teardown-scoped record.")
+
     # The bound, and the fail-safe direction of an unreadable clock.
     if "shouldKeepHolding" not in ctl_src:
         fail("BootAnimationFreezeController.kt does not bound the hold with "

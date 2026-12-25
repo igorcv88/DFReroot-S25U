@@ -368,6 +368,37 @@ object AutoRootStore {
      */
     const val SOFT_REBOOT_TIMING_PATH = "/data/system/dfreroot-softreboot-timing"
 
+    /**
+     * What the firmware's boot-health flags said when a boot-animation hold was
+     * taken, and what they said afterwards.
+     *
+     * Separate from [SOFT_REBOOT_HEALTH_PATH] on purpose, and the reason is the
+     * failure this record exists to make visible. That one is written only when
+     * a teardown is dispatched - `completePostExec` refuses without a pre-exec
+     * half - which is the right scope for the teardown's own question. The hold
+     * creates a DIFFERENT failure mode: it pins `dev.bootcomplete` at 0, so it
+     * can cause a `bootchecker_timeout` in a boot where no teardown was ever
+     * dispatched, and under that scoping such a boot would produce no reading
+     * at all. That is exactly how this device's two rollbacks came to have no
+     * record: nothing was recording.
+     *
+     * So this one is written whenever a hold is taken, teardown or not, and the
+     * post half is appended unconditionally when the framework reaches a boot
+     * broadcast in the same boot. The absence of the post half is itself the
+     * observation (AGENTS.md 3.6.2).
+     */
+    const val BOOTANIM_HOLD_PATH = "/data/system/dfreroot-bootanim-hold"
+
+    fun bootanimHold(): String? = read(BOOTANIM_HOLD_PATH)
+
+    /**
+     * Persist the hold's record. Unlike the phase timing beside it, a failure
+     * here REFUSES the hold: the whole hazard is holding the boot incomplete
+     * with nothing able to say that it happened, so a hold that cannot be
+     * recorded is a hold that is not taken.
+     */
+    fun writeBootanimHold(body: String): String? = write(BOOTANIM_HOLD_PATH, body)
+
     fun softRebootHealth(): String? = read(SOFT_REBOOT_HEALTH_PATH)
 
     /**

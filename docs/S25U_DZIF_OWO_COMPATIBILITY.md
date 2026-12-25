@@ -2966,3 +2966,40 @@ sitting on it. That weakens BOTH explanations - structural floor and
 `PRIORITY_HIGH` tightening - rather than choosing between them, and leaves the
 short-shutdown test (arm, reboot immediately, so the 10 s latency is not
 consumed) as the thing that separates them.
+
+### 2026-12-25: the hold now records itself, unconditionally
+
+Closing the one item both sessions agreed was owed. Nobody can produce the
+reading that is missing - what `dev.platform_bootcomplete` does during a boot
+that goes on to roll back - because a rollback is non-deterministic and the two
+that exist have no post-restart record. There is no experiment to run, only a
+capture to guarantee in advance.
+
+The method is AGENTS.md 3.6.2's own and did not need inventing: a pre-operation
+record written by whoever asks for the operation, and a post record written by a
+DIFFERENT pid in the same boot, with the absence of the second half as the
+observation. `AutoRootStore` already does this for the soft reboot.
+
+**What it could not do is speak for the hold.** `completePostExec` refuses
+without a pre-exec half, and the pre-exec half is written only when a teardown
+is dispatched. That scoping is right for the teardown's question and blind to
+the hold's: a hold pins `dev.bootcomplete` at 0, so it can cause a
+`bootchecker_timeout` in a boot where nothing was ever dispatched - and that
+boot, the one that went wrong, would leave no reading at all. Which is exactly
+how this device's two rollbacks came to have none: nothing was recording.
+
+So `/data/system/dfreroot-bootanim-hold` is written **whenever a hold is taken**,
+teardown or not, and a failure to write it ENDS the hold rather than being
+logged and dropped - the hazard is holding the boot incomplete with nothing able
+to attribute it afterwards, so no record means no hold. On that path nothing is
+written back to the property either: the animation was running, so it was 0 or
+unset, and writing 1 would be boot 782db5bc's fourth defect again.
+
+The post half is appended at **both** boot broadcasts, each naming which one it
+came from. `LOCKED_BOOT_COMPLETED` arrives before `sys.boot_completed` is 1 so
+its reading cannot show a converged handshake - but a hold can stop
+`BOOT_COMPLETED` from ever arriving in the boot the record is about, and taking
+only the late reading would leave precisely the failing boot with nothing.
+`tools/profile_binding_audit.py` fails if the record disappears, if the hold
+stops refusing without it, or if either half grows a condition. The collector
+archives it as `42_bootanim-hold.txt`.

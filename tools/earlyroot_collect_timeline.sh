@@ -256,12 +256,19 @@ echo "[43_persisted_jobs.txt exit_status=$?]" >> "$OUT"
 # the logcat in this same archive contains no [DFR][SOFT_REBOOT] line at all over
 # a main buffer that covers the whole window - unexplained, and not a reason to
 # skip collecting the record that does survive.
+# `bootanim-hold` is the hold's own record: the boot-health flags when the hold
+# was taken and what the same boot read afterwards, from a different pid. It is
+# written whenever a hold is taken, teardown or not, because a hold can cause a
+# bootchecker_timeout in a boot that dispatched nothing and the soft-reboot
+# health record cannot speak for such a boot.
+#
 # `softreboot-timing` joined on 2026-12-25 with the boot-animation hold. It is
 # the decomposition the paragraph above says the trace cannot give: telemetry,
 # written once before the exec and once if the exec returns, so `complete=0` in
 # a boot that came back means the teardown took the process - which for this
 # operation is the successful case.
-for p in softreboot-trace softreboot-lock softreboot-health softreboot-timing; do
+for p in softreboot-trace softreboot-lock softreboot-health softreboot-timing \
+         bootanim-hold; do
     cat "/data/system/dfreroot-$p" > "$DIR/42_${p#softreboot-}.txt" 2>> "$DIR/_stderr.txt"
     echo "[42_${p#softreboot-}.txt exit_status=$?]" >> "$OUT"
 done

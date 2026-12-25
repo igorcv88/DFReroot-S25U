@@ -92,6 +92,36 @@ object BootAnimationFreezeController {
         Log.i(TAG, "[DFR][BOOTANIM] HOLD=$verdict")
         AutoRootStore.traceSoftReboot(bootId, "BOOTANIM_HOLD $verdict")
         if (verdict != BootAnimationFreeze.HELD) return 0
+        /*
+         * The pre-operation record, and a failure to write it ENDS the hold.
+         *
+         * This is AGENTS.md 3.6.1's rule applied to the one hazard this hold
+         * carries: it pins dev.bootcomplete at 0, so it can cause a
+         * bootchecker_timeout in a boot where no teardown was ever dispatched -
+         * and the soft-reboot health record cannot speak for that boot, because
+         * completePostExec refuses without a pre-exec half. A hold nobody can
+         * attribute afterwards is precisely how this device's two rollbacks came
+         * to have no record. So: no record, no hold.
+         */
+        val snapshot = SoftRebootHealth.snapshot()
+        val preFailure = AutoRootStore.writeBootanimHold(
+            "boot_id=" + bootId + "\n" +
+                "held_at_ms=" + holdStartMs + "\n" +
+                "pid=" + android.os.Process.myPid() + "\n" +
+                "pre=" + SoftRebootHealth.snapshotDetails(snapshot) + "\n")
+        if (preFailure != null) {
+            /*
+             * Nothing is written back. The property is already where the boot
+             * had it - the animation was running, so it was 0 or unset, and
+             * both mean "not 1" to BootAnimation. Writing 1 here would be
+             * defect 4 of boot 782db5bc again: ending an animation the boot
+             * still wanted on screen.
+             */
+            Log.e(TAG, "[DFR][BOOTANIM] not holding: the record could not be" +
+                " written ($preFailure), and an unattributable hold is the" +
+                " failure that record exists to prevent")
+            return 0
+        }
         holding = true
         token++
         if (token == 0) token = 1
