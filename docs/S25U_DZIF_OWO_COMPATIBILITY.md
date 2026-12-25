@@ -3130,3 +3130,76 @@ teardown in that window MEETS; it still says nothing about what
 kernel ring had rotated to two unrelated DSI clock lines. The mechanism behind
 the frozen frame is still unestablished, and that reading has to be taken soon
 after the boot it is about.
+
+## 2026-12-25 — the device's init .rc files, and what they settled
+
+Collected by the owner in Termux as the shell user, no root, no modification:
+`/system/etc/init/hw/init.zygote{32,64}.rc`, and every file under
+`/system/etc/init`, `/system_ext/etc/init`, `/vendor/etc/init` and
+`/product/etc/init` naming zygote, netd, bootchecker or surfaceflinger. The
+five that answered something are committed with digests and provenance at
+`RMGLabs-Payloads/kernelsu/evidence/restricted-teardown/device-rc/`.
+
+Three device properties were read in the same session:
+
+| property | value |
+|---|---|
+| `ro.zygote` | `zygote64` |
+| `zygote.critical_window.minute` | *(empty)* |
+| `persist.zygote.zygote_next.start_on_boot` | *(empty)* |
+
+### What they corrected
+
+**The restricted teardown's service list was derived from AOSP and was wrong.**
+This firmware's `init.zygote64.rc` names **seven** `onrestart restart` lines,
+not six — `perfmond` is a Samsung addition AOSP does not carry — plus three
+commands that are not restarts at all:
+
+```
+onrestart exec_background - system system -- /system/bin/vdc volume abort_fuse
+onrestart write /sys/power/state on
+onrestart write /sys/power/wake_lock zygote_kwl
+```
+
+The wakelock is load-bearing: the rc's own comment says its name is duplicated
+in `SystemSuspend.cpp`, so init holds it across a zygote restart to keep the
+device from suspending mid-restart. Both daemons built before the correction —
+`f3e76055…` and the promoted `1f506729…` — cycle six of seven and take no
+wakelock. Neither is in
+`SoftRebootTeardown.KEEP_SF_CAPABLE_DAEMONS`, and `profile_binding_audit.py`
+fails by name if either is added.
+
+**`netd.rc` names why `ctl.restart` must never be substituted there.** `service
+netd` carries `onrestart restart zygote` and `onrestart restart
+zygote_secondary`, and zygote's own block restarts netd — so a restart pair
+would have the two restarting each other. A stop/start pair cannot reach it,
+because `Service::Stop()` sets `SVC_DISABLED` and `Reap()` returns before
+`onrestart_.ExecuteAllCommands()`. The patch already refused `ctl.restart`, on
+the weaker ground of SELinux reachability; this is the load-bearing reason.
+
+**`surfaceflinger.rc` confirms the cause of the visual failure.** `onrestart
+restart --only-if-running zygote`: taking SurfaceFlinger down restarts the
+zygote, which is the black screen and the frame-0 replay the conventional
+teardown produces, and the reason the restricted teardown leaves it alone.
+
+**`bootchecker.rc` refuted AGENTS.md §3.6.2's proposed mechanism at its first
+link.** It does react to `init.svc.zygote=restarting`, but that property value
+is written by `NotifyStateChange("restarting")`, the last statement of
+`Service::Reap()`, after the `SVC_DISABLED | SVC_RESET` early return that an
+explicit `ctl.stop` takes. Neither teardown puts the zygote into `restarting`,
+so neither zeroes `dev.platform_bootcomplete` by that rule. **The two
+`rollback_staged_install(bootchecker_timeout)` reboots remain without an
+established cause.** A hypothesis was removed; nothing was explained.
+
+**`zygote_next` is Samsung's, not Zygisk Next.** `/system/bin/zygote_next
+--species android-native-app`, `disabled`, started only by a property that
+reads empty here. Zygisk Next is the KernelSU module `zygisksu`, whose daemon
+is `zygiskd`; a KernelSU module cannot place a file in `/system/etc/init`,
+which init parses before any module mounts. The names share a fragment and
+nothing else.
+
+### Not evidence of anything physical
+
+No boot was taken with the corrected daemon. Nothing here says the restricted
+teardown meets the visual goal, and SurfaceFlinger surviving remains a
+necessary condition, not a sufficient one.
