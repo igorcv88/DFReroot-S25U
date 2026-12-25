@@ -2515,3 +2515,60 @@ one each side.
 
 `sys.rescue_boot_count` and `crashrecovery.rescue_boot_count` both still read 2,
 unchanged from boot 92038a97, so neither of these runs incremented them.
+
+### 2026-12-25, same day: the hold is REMOVED. The premise was wrong.
+
+The owner described what the screen actually did - full Samsung animation, lock
+screen, back to the Samsung animation from the start, lock screen again,
+animation again - and the `BootAnimation` lines in the two captures say why.
+They were in the archive the whole time and the earlier entries in this file
+reasoned from `sf_stop_bootanim` timestamps without reading them. That tag is
+written by `SurfaceFlinger::bootFinished()` whether or not an animation was
+running, so it never said what was on screen.
+
+Boot a0c89bba, three `bootanimation` processes:
+
+| pid | from | to | what it is |
+|---|---|---|---|
+| 2556 | boot | 10:02:59.393 | the boot's own animation; WMS set exit=1 |
+| 6186 | 10:03:01.506 | 10:03:02.468 | OUR hold. Killed by `SurfaceFlinger died, exiting...` |
+| 6784 | 10:03:03.352 | 10:03:18.045 | the RESTARTED framework's own animation |
+
+Three findings, each fatal to the approach on its own:
+
+1. **The teardown kills SurfaceFlinger.** `D BootAnimation: SurfaceFlinger
+   died, exiting...` - so no boot animation can span the restart. Continuity
+   across the teardown is impossible through this mechanism, whatever is held
+   and whenever.
+2. **The restart already has its own animation.** pid 6784 covers
+   10:03:03.352 -> 10:03:18.045 unaided, and pid 6801 did the same in boot
+   92038a97 before any of this existed. There was never a 17 s lock screen
+   during the restart; that number came from reading `sf_stop_bootanim` as if it
+   proved an animation.
+3. **There is no root while the animations that matter are playing.** The
+   owner's own point, and the measurement agrees: the first animation exits at
+   15 886 ms and `NATIVE_RETURNED` is 15 857 ms - 29 ms earlier, with no root
+   shell for another 1.8 s. Nothing can hold an animation that has already
+   exited, and winning the race against WMS's `exit=1` would need a root shell
+   before the animation's next poll.
+
+**What the hold actually did:** replaced ~1 s of the gap with a third animation
+cycle restarted from frame 0 and then killed, which is the flicker the owner
+saw. The animation cannot be resumed; `ctl.start bootanim` always begins at
+`bootsamsung.qmg` (MAIN) and there is no way to select a later part - the
+service plays MAIN then `bootsamsungloop.qmg` (LOOP) on its own.
+
+**The real window, now correctly measured.** Boot 92038a97, with no effective
+hold: the first animation ends at 16 939 and the restart's animation starts at
+~20 752. That is **3.8 s**, and it is the whole of what the owner sees. Its
+composition: post-root 1.35 s (ksud's own `total_ms`), dispatch to exec 1.04 s
+(transport prepare 0.44 s, batched grant, claim), then SurfaceFlinger's death
+and the restart reaching its animation ~0.9 s later. Removing the hold also
+removes its 0.6 s.
+
+So the lever is the chain's own latency between `NATIVE_RETURNED` and the
+teardown, not the animation. `BootAnimationHold` is deleted and
+`tools/profile_binding_audit.py` fails if a shipped source writes
+`service.bootanim.exit` or starts the service again - reading the animation's
+state stays allowed, because that is a pre-existing gate at the point of no
+return. The phase record stays: it is what measures the 3.8 s.

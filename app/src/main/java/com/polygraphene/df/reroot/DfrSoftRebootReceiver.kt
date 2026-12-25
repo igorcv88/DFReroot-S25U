@@ -256,36 +256,8 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
             )
         }
 
-        /*
-         * Keep the boot animation up across the teardown (BootAnimationHold).
-         *
-         * Issued HERE, and the position is the whole of it: root has just been
-         * proven by the reading above, the claim has not been taken, and the
-         * teardown is the next privileged thing that happens. Earlier is not
-         * possible without a second grant, and later is after the point of no
-         * return.
-         *
-         * It cannot refuse the chain. Every verdict is recorded and discarded;
-         * the soft reboot proceeds exactly as it did before, because a cosmetic
-         * window is not a reason to withhold an operation the owner authorised.
-         */
-        var animationHeld = false
-        timing.at("bootanim_hold_start_ms", now())
-        try {
-            val hold = transport.runAsRoot(
-                BootAnimationHold.holdCommand(), BOOTANIM_TIMEOUT_MS)
-            val verdict = BootAnimationHold.verdict(hold.ran, hold.output)
-            animationHeld = BootAnimationHold.HELD == verdict
-            AutoRootStore.traceSoftReboot(bootId, "BOOTANIM_HOLD $verdict")
-            Log.i(TAG, "[DFR][SOFT_REBOOT] BOOTANIM_HOLD=$verdict rc=${hold.rc}")
-            timing.at("bootanim_hold_done_ms", now())
-        } catch (t: Throwable) {
-            Log.e(TAG, "[DFR][SOFT_REBOOT] BOOTANIM_HOLD=UNKNOWN threw: $t")
-        }
-
         val decision = SoftRebootPolicy.evaluate(inputs)
         if (!decision.allow) {
-            releaseBootAnimation(transport, animationHeld, bootId, "policy refused")
             Log.i(TAG, "[DFR][SOFT_REBOOT] REFUSED ${decision.reason}")
             RootNotifier.notifySoftReboot(
                 context, context.getString(R.string.notif_soft_reboot_refused), decision.reason
@@ -394,26 +366,6 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         timing.at("exec_returned_ms", now())
         AutoRootStore.writeSoftRebootTiming(timing.format(true))
         /*
-         * ONLY on a failed exec, and the difference cost a physical boot.
-         *
-         * The first draft released here unconditionally, reasoning that a
-         * process still alive means the teardown did not happen. Boot 92038a97
-         * refuted it: `BOOTANIM_HOLD=HELD` at 22:14:32.841,
-         * `BOOTANIM_RELEASE=DONE (exec returned rc=0)` 252 ms later, and the
-         * framework restart after that. ksud daemonises and returns 0, THEN
-         * tears userspace down - so rc=0 is the path the hold exists for, and
-         * releasing on it took the animation away immediately before the
-         * teardown it was covering. The hold worked; its release defeated it.
-         *
-         * A non-zero rc is the real "the restart is not coming": released at
-         * once rather than left to the watchdog, because an animation over a
-         * working framework is the failure this must never produce.
-         */
-        if (outcome.rc != 0) {
-            releaseBootAnimation(
-                transport, animationHeld, bootId, "exec failed rc=${outcome.rc}")
-        }
-        /*
          * Reaching this line at all means the teardown did not take this process,
          * so the record must stop implying one. Every outcome below is a fact this
          * process observed about the call; a dispatch that succeeds is precisely
@@ -519,31 +471,6 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
         -1L
     }
 
-    /**
-     * Take the boot-animation hold down when the teardown did not happen.
-     *
-     * Best-effort by construction: it runs after a refusal or a failed exec,
-     * where there is nothing left to cover, and its own failure leaves the
-     * watchdog as the floor. Recorded either way, because a hold whose release
-     * failed is the state the owner needs named.
-     */
-    private fun releaseBootAnimation(
-        transport: RootTransport.Prepared, held: Boolean, bootId: String, why: String
-    ) {
-        if (!held) return
-        val released = try {
-            transport.runAsRoot(
-                BootAnimationHold.releaseCommand(), BOOTANIM_TIMEOUT_MS).ran
-        } catch (t: Throwable) {
-            Log.e(TAG, "[DFR][SOFT_REBOOT] BOOTANIM_RELEASE threw: $t")
-            false
-        }
-        AutoRootStore.traceSoftReboot(
-            bootId, "BOOTANIM_RELEASE " + (if (released) "DONE" else "FAILED"))
-        Log.i(TAG, "[DFR][SOFT_REBOOT] BOOTANIM_RELEASE=" +
-            (if (released) "DONE" else "FAILED") + " ($why)")
-    }
-
     private fun refuseWithoutTrace(
         context: Context,
         bootId: String,
@@ -637,14 +564,6 @@ class DfrSoftRebootReceiver : BroadcastReceiver() {
          * whether a su shell existed at all, which arrives immediately.
          */
         const val TRANSPORT_TIMEOUT_MS = 20_000L
-
-        /**
-         * The boot-animation hold's ceiling: a few property writes plus the
-         * 0.4 s the service needs to publish its state. A shell that has not
-         * answered in 3 s is one this step gives up on, not one the teardown
-         * waits for.
-         */
-        const val BOOTANIM_TIMEOUT_MS = 3_000L
 
         /** Elapsed-ms stamp of the handoff, for the phase record only. */
         const val EXTRA_SENT_MS = "com.polygraphene.df.reroot.extra.SENT_MS"
