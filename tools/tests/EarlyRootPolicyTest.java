@@ -766,8 +766,27 @@ public class EarlyRootPolicyTest {
         // post-root timing fields (RMGLabs run 51395669856, source 3826ea63).
         final String OWO_TIMED_KSUD =
                 "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e04937545439db";
+        // Owner decision 2026-12-25: the same pair rebuilt with the zygote-only
+        // teardown, so SurfaceFlinger is not taken down (RMGLabs run
+        // 51848124660). Authorized BESIDE the above, never instead of it.
+        final String OWO_KEEPSF_KSUD =
+                "19599ff7adb63f123017fce67e979e49c57a682d0c2242d96bb5359438558ebb";
         check(EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_TIMED_KSUD),
                 "the timed OWO transient pair may be armed");
+        check(EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_KEEPSF_KSUD),
+                "the keepsf OWO pair may be armed");
+        // Three entries now, and all three still answer. Each addition is one
+        // owner decision about one exact pair; none of them withdrew another.
+        check(EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_KSUD)
+                        && EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_TIMED_KSUD)
+                        && EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_KEEPSF_KSUD),
+                "authorizing the keepsf pair withdrew neither predecessor");
+        check(!EarlyRootPolicy.earlyLoadAuthorized(DZIF_FP, OWO_KEEPSF_KSUD)
+                        && !EarlyRootPolicy.earlyLoadAuthorized(OWO_FP,
+                                OWO_KEEPSF_KSUD.substring(0, 63) + "0")
+                        && !EarlyRootPolicy.earlyLoadAuthorized(OWO_FP,
+                                OWO_KEEPSF_KSUD.toUpperCase(java.util.Locale.ROOT)),
+                "the keepsf entry is exact, case-sensitive and firmware-bound");
         // BOTH, because the entry was added beside the previous pair rather than
         // replacing it: withdrawing an authorization the owner gave is a
         // decision the owner did not make, and the earlier entry is the one with

@@ -32,8 +32,14 @@ public class SoftRebootTeardownTest {
          * one that goes stale on purpose: the day an entry is added, it fails
          * and whoever added it writes the positive case beneath it.
          */
-        check("allowlist is empty or the positive case below was written",
-                listed == null);
+        // This was the tripwire: while the allowlist was empty it REQUIRED
+        // emptiness, so the day an entry was added it failed. That is how the
+        // verdict/subcommand comparison bug was found - an inert feature and an
+        // unauthorised one look identical until something is authorised. It has
+        // now fired twice and done its job both times, so it becomes the
+        // positive assertion it was holding a place for.
+        check("an entry exists, so the positive cases below are live",
+                listed != null);
 
         // An unknown digest selects the conventional teardown, not the
         // restricted one. Absence of evidence is not permission.
@@ -87,19 +93,29 @@ public class SoftRebootTeardownTest {
 
         // Case sensitivity: a digest differing only in case is a different
         // string and must not match (AGENTS.md 3.1, same rule).
-        if (listed != null) {
-            eq("upper-case digest does not match",
-                    "DAEMON_NOT_KEEP_SF_CAPABLE",
-                    SoftRebootTeardown.verdict(listed.toUpperCase()));
-            eq("listed digest selects the restricted teardown",
-                    SoftRebootTeardown.RESTRICTED,
-                    SoftRebootTeardown.subcommand(listed));
-        }
+        eq("upper-case digest does not match",
+                "DAEMON_NOT_KEEP_SF_CAPABLE",
+                SoftRebootTeardown.verdict(listed.toUpperCase()));
+        eq("listed digest selects the restricted teardown",
+                SoftRebootTeardown.RESTRICTED,
+                SoftRebootTeardown.subcommand(listed));
 
         // A verdict is never a subcommand. Conflating them is what made
         // subcommand() unable to ever select the restricted teardown, and the
         // allowlist being empty hid it: an inert feature and an unauthorised
         // one look identical until something is authorised.
+        eq("the authorized keepsf daemon selects the restricted teardown",
+                SoftRebootTeardown.RESTRICTED,
+                SoftRebootTeardown.subcommand(
+                        "19599ff7adb63f123017fce67e979e49c57a682d0c2242d96bb5359438558ebb"));
+        eq("and its verdict says why", "RESTRICTED_KEEP_SF",
+                SoftRebootTeardown.verdict(
+                        "19599ff7adb63f123017fce67e979e49c57a682d0c2242d96bb5359438558ebb"));
+        eq("upper case does not match it",
+                "DAEMON_NOT_KEEP_SF_CAPABLE",
+                SoftRebootTeardown.verdict(
+                        "19599FF7ADB63F123017FCE67E979E49C57A682D0C2242D96BB5359438558EBB"));
+
         check("the verdict constant is not the subcommand constant",
                 !SoftRebootTeardown.RESTRICTED.equals(
                         SoftRebootTeardown.VERDICT_RESTRICTED));

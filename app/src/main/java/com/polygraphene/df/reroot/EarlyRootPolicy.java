@@ -1136,7 +1136,26 @@ public final class EarlyRootPolicy {
             // list means: permission to ATTEMPT, never evidence of safety.
             artefactKey(
                     "samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys",
-                    "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e04937545439db"));
+                    "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e04937545439db"),
+            // Owner decision, 2026-12-25. The same pair rebuilt with the
+            // zygote-only teardown, so SurfaceFlinger is not taken down and the
+            // boot animation is not replayed. RMGLabs run 51848124660, with an
+            // embedded module byte-identical to the entry above.
+            //
+            // Keep every comment inside this list free of a semicolon. The
+            // audit matches the list with a regex bounded by the first one, so
+            // a semicolon anywhere in here truncates the match and the
+            // allowlist reads as ABSENT - the audit then refuses, which is the
+            // right direction and a confusing message. Found twice while
+            // writing this entry, the second time inside a comment explaining
+            // the first.
+            //
+            // Beside, not instead. Also: no boot has been taken with this
+            // daemon, and SurfaceFlinger surviving is a NECESSARY condition for
+            // the visual goal, never a sufficient one.
+            artefactKey(
+                    "samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys",
+                    "19599ff7adb63f123017fce67e979e49c57a682d0c2242d96bb5359438558ebb"));
 
     private EarlyRootPolicy() {}
 

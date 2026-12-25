@@ -68,7 +68,19 @@ public final class SoftRebootTeardown {
      * across a zygote restart. A daemon that tears userspace down less
      * completely than init does is not a daemon to authorise.
      */
-    private static final Set<String> KEEP_SF_CAPABLE_DAEMONS = Set.of();
+    private static final Set<String> KEEP_SF_CAPABLE_DAEMONS = Set.of(
+            // RMGLabs-Payloads run 51848124660, built with staging_profile
+            // dfreroot, dfr_transient, secure_late_load, managerless_app_grants
+            // and restricted_teardown. Its embedded module is
+            // 4b8965cd...4fe8731c, byte-identical to the module inside the
+            // d717d192 daemon that has a physical early-load PASS - proven by
+            // extracting the deflate stream from both binaries, since the
+            // repository pins the daemon and has never recorded its module.
+            //
+            // Being listed here means the daemon IMPLEMENTS the zygote-only
+            // teardown, which is a fact about its bytes. It is not evidence
+            // that the teardown works, and no boot has been taken with it.
+            "19599ff7adb63f123017fce67e979e49c57a682d0c2242d96bb5359438558ebb");
 
     /**
      * The subcommand to pass, given the digest of the daemon actually pinned
