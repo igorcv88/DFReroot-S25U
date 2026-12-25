@@ -3855,21 +3855,58 @@ def audit(json_mode=False):
                          "intro from frame 0 (boot a0c89bba)."
                          % (name, banned))
 
-    # The hold must be taken before the thing it holds exits. WMS writes 1 at
-    # about 15.9 s and the dispatch is at about 14.8 s, so a hold taken after
-    # the readiness sweep and the policy would arrive too late.
-    if "freeze.hold(bootId)" not in early_service_src:
-        fail("DfrEarlyRootService.kt no longer holds the boot animation.")
+    # The hold is taken in the DISPATCH, before every gate that can refuse.
+    # Boot 301262fe is why: evaluateBeforeReadiness refused with
+    # BOOTANIM_ALREADY_EXITED and returned before the service was ever started,
+    # so a hold living in the service never ran - and the margin that boot left
+    # was 13 ms (callback 14 860 ms, animation gone 14 873 ms).
+    dispatch_src = dfr_source("DfrEarlyRootDispatch.kt")
+    if "BootAnimationFreezeController.hold(bootId)" not in dispatch_src:
+        fail("DfrEarlyRootDispatch.kt does not hold the boot animation. A hold "
+             "taken later than this cannot run at all when a gate refuses "
+             "first, which is what boot 301262fe measured.")
     else:
-        hold_at = early_service_src.index("freeze.hold(bootId)")
-        for later in ("StageHop.probeReadiness(", "EarlyRootPolicy.evaluate(",
-                      "EarlyRootStore.journalPhase("):
-            if later in early_service_src \
-                    and early_service_src.index(later) < hold_at:
-                fail("DfrEarlyRootService.kt holds the boot animation after %s. "
-                     "The animation exits when WindowManagerService enables the "
-                     "screen, about 1 s after the dispatch, so the hold has to "
-                     "be first." % later)
+        hold_at = dispatch_src.index("BootAnimationFreezeController.hold(bootId)")
+        for later in ("EarlyRootPolicy.evaluateBeforeReadiness(",
+                      "EarlyRootPolicy.evaluateArmBinding(",
+                      "EarlyRootPolicy.evaluate(",
+                      "context.startService("):
+            if later in dispatch_src and dispatch_src.index(later) < hold_at:
+                fail("DfrEarlyRootDispatch.kt holds the boot animation after "
+                     "%s, which can refuse and return first." % later)
+    # And it may only KEEP an animation, never claim one: the hold is written
+    # only when the device itself still says the animation is up.
+    if "EarlyRootPolicy.BOOTANIM_RUNNING" not in dispatch_src \
+            or "EarlyRootEnv.bootanimState()" not in dispatch_src:
+        fail("DfrEarlyRootDispatch.kt holds the boot animation without first "
+             "reading whether one is running. A write of 0 does not bring back "
+             "an exited animation, so an unguarded hold would make the gate "
+             "read this app's own output (AGENTS.md 2).")
+    if 'BootAnimationFreezeController.release(\n                    bootId, "the dispatch refused")' \
+            not in dispatch_src:
+        fail("DfrEarlyRootDispatch.kt does not release the hold when it "
+             "refuses, so a refused dispatch would leave the animation up for "
+             "the whole watchdog budget.")
+    # The release belongs to whoever ends the sequence, so the controller is one
+    # object: two instances would be two tickers over one property.
+    if "object BootAnimationFreezeController" not in ctl_src:
+        fail("BootAnimationFreezeController is no longer a singleton. The hold "
+             "is taken in the dispatch and released by the service or by the "
+             "restarted framework, so both halves must address one hold.")
+    # The service still re-enters it, so neither half silently depends on the
+    # other having run.
+    if "freeze.hold(bootId)" not in early_service_src:
+        fail("DfrEarlyRootService.kt no longer re-enters the hold.")
+    # bootanimState must not answer from the property this app writes alone.
+    env_src = dfr_source("EarlyRootEnv.kt")
+    # The literal appears in the comment that explains it, so the READ is what
+    # is required, not the mention.
+    if 'get.invoke(null, "init.svc.bootanim")' not in env_src:
+        fail("EarlyRootEnv.bootanimState() reads only service.bootanim.exit, "
+             "which BootAnimationFreezeController writes. Boot 301262fe shows "
+             "the shape that breaks: exit=1 with init.svc.bootanim=stopped. "
+             "After a hold, the property alone would report RUNNING for an "
+             "animation that had already left the screen.")
 
     # Every path that does not hand off releases it, and the release is in a
     # finally so a throw cannot leave a device in an animation whose boot never

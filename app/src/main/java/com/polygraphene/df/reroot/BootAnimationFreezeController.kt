@@ -14,10 +14,18 @@ import android.util.Log
  * property, and if any shipped source names `ctl.bootanim` at all - the first is
  * the asymmetry AOSP policy grants this uid, the second is the half it does not.
  *
- * One instance per run. [hold] is idempotent and [release] is safe to call from
- * any thread, any number of times, including before [hold].
+ * A singleton, because the hold is handed over mid-flight. It is taken in
+ * [DfrEarlyRootDispatch] - the earliest code of ours that runs in a boot, and
+ * the only place early enough to beat the animation's exit - and released by
+ * whichever half still owns it: the dispatch when it refuses, the early-root
+ * service when the chain does not reach the teardown, and the restarted
+ * framework's WindowManagerService when it does. Two instances would mean two
+ * tickers and two half-owners of one property.
+ *
+ * [hold] is idempotent and [release] is safe to call from any thread, any
+ * number of times, including before [hold].
  */
-class BootAnimationFreezeController {
+object BootAnimationFreezeController {
 
     @Volatile
     private var holding = false
@@ -132,7 +140,5 @@ class BootAnimationFreezeController {
         null
     }
 
-    private companion object {
-        const val TAG = "DFReroot"
-    }
+    private const val TAG = "DFReroot"
 }

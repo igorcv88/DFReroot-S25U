@@ -2680,3 +2680,78 @@ a single `Bootanim service is started` before the teardown and one after it from
 the restarted framework; and `post_dev_bootcomplete=1` once the restart settles.
 A `BOOTANIM_HOLD NOT_HELD` means Samsung's policy is narrower than AOSP's for
 this property, and the boot proceeds exactly as it did before the change.
+
+### Boot 301262fe (2026-12-25, 11:19): the hold never ran, and 13 ms is why
+
+Build `2.0.46-dzif-ci.132` = commit 3ed9a37, the build that introduced the hold.
+The owner reported "não rodou". The early path did run; it refused, twice, and
+the hold never executed at all.
+
+```
+11:20:02.268  BootAnimation: service.bootanim.exit = 0
+11:20:02.299  BootAnimation: service.bootanim.exit = 1      <- WMS enabled the screen
+11:20:02.331  DFReroot: REFUSED EARLY_ROOT_BOOTANIM_ALREADY_EXITED ... at 14s
+11:20:02.344  sf_stop_bootanim: 14873
+11:20:03.449  DFReroot: REFUSED EARLY_ROOT_BOOT_ALREADY_COMPLETED ... at 15s
+```
+
+No `[DFR][BOOTANIM]` line anywhere in the capture, and the filter matches the
+`DFReroot` tag, so it was not a filtering artefact.
+
+**Two defects, and the first is mine.** The hold was the first thing
+`DfrEarlyRootService.drive()` did - but `DfrEarlyRootDispatch` evaluates
+`EarlyRootPolicy.evaluateBeforeReadiness` and returns on a refusal BEFORE the
+service is started. So on any boot where the animation had already exited, the
+one thing that would have kept it alive was downstream of the gate that refuses
+because it exited. The hold is now the first statement of `gateAndDispatch`,
+ahead of every gate, with the release handed over at `startService`:
+the dispatch releases when it refuses, the service when the chain does not reach
+the teardown, the restarted framework's WMS when it does.
+`tools/profile_binding_audit.py` fails if the hold moves back behind any gate.
+
+**And it may only ever keep an animation, never claim one.**
+`EarlyRootEnv.bootanimState()` read `service.bootanim.exit` alone - the property
+`BootAnimationFreezeController` now writes. After a hold, that reading would
+have answered RUNNING from this app's own output. This boot shows the exact
+shape it would have misread: `service.bootanim.exit=1` with
+`init.svc.bootanim=stopped`, because a write of 0 does not bring back a process
+that has exited. `bootanimState()` now reads `init.svc.bootanim` too, and either
+reading can only REMOVE the running verdict. The hold is taken only when that
+composite still says RUNNING.
+
+**The timing, which no code change fixes.** The callback arrived at 14 860 ms
+and the animation was gone at 14 873 ms. Thirteen milliseconds. Against boot
+a0c89bba, where the dispatch was at 14 765 ms and the animation exited at
+15 886 ms, the comparison is:
+
+| boot | callback | animation exits | margin |
+|---|---|---|---|
+| a0c89bba | 14 765 ms | 15 886 ms | 1 121 ms |
+| 301262fe | 14 860 ms | 14 873 ms | **13 ms** |
+
+The callback is pinned at about 14.8 s - that is when JobSchedulerService first
+runs any job, not a latency this repository chose; the stored minimum latency is
+already consumed by the time off. What varies is when WindowManagerService
+enables the screen, and that moved by a full second between two boots of the
+same build. So the hold as it stands wins on a slow boot and loses on a fast
+one, which is not determinism.
+
+Closing that needs a hook earlier than JobScheduler, and the only candidate in
+this process is a `directBootAware` ContentProvider declared
+`android:process="system"`: `ActivityManagerService.installSystemProviders()`
+instantiates those inside `system_server` well before jobs run. That is a
+permanent component and it would hold `dev.bootcomplete` back for several
+seconds longer than the current 3 - deeper into the bootchecker region 3.6.2
+describes, where this device's two unexplained rollbacks live. It is the
+owner's decision, not an agent's, and it is not in this change.
+
+**Unrelated readings from the same capture**, recorded because they are cheap
+and this file is where they belong: `/system/media` holds exactly
+`bootsamsung.qmg`, `bootsamsungloop.qmg` and `shutdown.qmg` - no third boot
+resource, so the screen the owner calls "Powered by Android" is drawn by the
+same animation; `ro.product.bootanim.file`, `ro.bootanim.quiescent.enabled` and
+`persist.sys.bootanim.type` are all unset. `sys.rescue_boot_count` reads 1 with
+`sys.prev.rescue_boot_count=0`, where boots 92038a97 and a0c89bba both read 2 -
+so the counter moved DOWN between captures and whatever it tracks is not a
+monotonic incident count. `dev.boot_count=0`. No rollback and no panic record in
+this boot.

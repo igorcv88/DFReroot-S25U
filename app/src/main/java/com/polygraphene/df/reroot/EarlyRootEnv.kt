@@ -113,8 +113,29 @@ object EarlyRootEnv {
         val cls = Class.forName("android.os.SystemProperties")
         val get = cls.getMethod("get", String::class.java)
         val raw = (get.invoke(null, "service.bootanim.exit") as String?)?.trim() ?: ""
-        if (raw == "1") EarlyRootPolicy.BOOTANIM_EXITED
-        else EarlyRootPolicy.BOOTANIM_RUNNING
+        /*
+         * The service state, and it is not redundant with the property.
+         *
+         * Since BootAnimationFreezeController writes `service.bootanim.exit`
+         * itself, that property alone would let this app's own write answer the
+         * question "is the animation on screen" - and a write of 0 does NOT
+         * bring back an animation that has already exited, because the process
+         * is gone. Boot 301262fe is the exact shape: `service.bootanim.exit=1`
+         * with `init.svc.bootanim=stopped`. Reading the property alone after a
+         * hold would have read RUNNING there and passed a gate on this app's
+         * own output, which is AGENTS.md 2 in its purest form.
+         *
+         * So the property can only ever REMOVE the running verdict here, and
+         * `stopped`/`restarting` removes it too. An unset service state leaves
+         * the property deciding, which is the pre-existing behaviour for a
+         * firmware that does not publish it.
+         */
+        val svc = (get.invoke(null, "init.svc.bootanim") as String?)?.trim() ?: ""
+        if (raw == "1" || svc == "stopped" || svc == "restarting") {
+            EarlyRootPolicy.BOOTANIM_EXITED
+        } else {
+            EarlyRootPolicy.BOOTANIM_RUNNING
+        }
     } catch (t: Throwable) {
         Log.e(TAG, "[DFR][EARLY_ROOT] service.bootanim.exit unreadable: $t")
         EarlyBootProbePolicy.UNKNOWN

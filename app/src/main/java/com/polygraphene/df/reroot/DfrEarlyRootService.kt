@@ -53,12 +53,15 @@ class DfrEarlyRootService : Service() {
     private val started = AtomicBoolean(false)
 
     /*
-     * The boot animation that is running NOW, kept up so the teardown freezes
-     * the panel on it instead of on the lock screen. Cosmetic: it never refuses
-     * a run, and every path that does not hand off to the teardown releases it
-     * in the finally below. See BootAnimationFreeze for what it costs.
+     * The hold is TAKEN in DfrEarlyRootDispatch, which runs about a second
+     * earlier and is the only half that can still beat the animation's exit
+     * (boot 301262fe: the callback at 14 860 ms, the animation gone at
+     * 14 873 ms). What this half owns is the RELEASE: from here on, every path
+     * that does not dispatch the teardown puts the boot back the way it found
+     * it. Cosmetic either way - it never refuses a run. See
+     * BootAnimationFreeze for what holding it costs.
      */
-    private val freeze = BootAnimationFreezeController()
+    private val freeze = BootAnimationFreezeController
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -132,10 +135,10 @@ class DfrEarlyRootService : Service() {
             return
         }
         /*
-         * Held before anything else that can take time. The boot's own
-         * animation exits when WindowManagerService enables the screen - about
-         * 15.9 s in the measured boots, against a dispatch at 14.8 s - so a
-         * hold taken after the gate would arrive after the thing it holds.
+         * Idempotent re-entry: the dispatch already holds it. Called anyway so
+         * this path is not silently dependent on the other half having run -
+         * the service can also be reached when the dispatch's own hold was
+         * refused, and a second call then changes nothing.
          */
         freeze.hold(bootId)
         try {

@@ -99,6 +99,60 @@ object DfrEarlyRootDispatch {
             return false
         }
         /*
+         * Hold the running boot animation HERE, before anything else, and hand
+         * the release to whoever ends this sequence.
+         *
+         * This used to be the first thing DfrEarlyRootService did, which was a
+         * defect: EarlyRootPolicy.evaluateBeforeReadiness below refuses with
+         * BOOTANIM_ALREADY_EXITED, and that refusal returns before the service
+         * is ever started - so on boot 301262fe the hold never ran at all. The
+         * numbers from that boot are why this is now first and not merely
+         * earlier: the callback arrived at 14 860 ms and the animation was gone
+         * at 14 873 ms. Thirteen milliseconds. Anything between the two is the
+         * difference between holding it and watching it leave.
+         *
+         * It can only ever KEEP the animation, never produce one: the hold is
+         * taken only when EarlyRootEnv.bootanimState() - which reads
+         * init.svc.bootanim, not just the property this writes - says it is
+         * still running. If it has already exited, nothing is written and the
+         * gate below refuses on the device's own state.
+         */
+        val animBefore = EarlyRootEnv.bootanimState()
+        if (animBefore == EarlyRootPolicy.BOOTANIM_RUNNING) {
+            BootAnimationFreezeController.hold(bootId)
+        } else {
+            Log.i(TAG, "[DFR][BOOTANIM] not holding: bootanim_state=$animBefore")
+        }
+        var handedToService = false
+        try {
+            handedToService = gated(
+                context, trigger, entryStep, entryElapsedMs, callbackJobId,
+                callbackNamespace, schedulerGeneration, bootId, stopReason,
+                stopThermal, abandoned)
+            return handedToService
+        } finally {
+            if (!handedToService) {
+                BootAnimationFreezeController.release(
+                    bootId, "the dispatch refused")
+            }
+        }
+    }
+
+    /** The gate, with the animation already held. */
+    private fun gated(
+        context: Context,
+        trigger: String,
+        entryStep: String,
+        entryElapsedMs: Long,
+        callbackJobId: Int,
+        callbackNamespace: String,
+        schedulerGeneration: String,
+        bootId: String,
+        stopReason: () -> String,
+        stopThermal: () -> String,
+        abandoned: (String) -> Boolean,
+    ): Boolean {
+        /*
          * One read of the arm record for the whole sequence, and it comes before
          * the breadcrumb for a reason that only applies to one of the triggers.
          *
