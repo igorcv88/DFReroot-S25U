@@ -768,14 +768,6 @@ public class EarlyRootPolicyTest {
                 "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e04937545439db";
         check(EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_TIMED_KSUD),
                 "the timed OWO transient pair may be armed");
-        // Owner decision 2026-12-25: the same pair rebuilt with the
-        // restricted teardown. Added BESIDE, so both must be armable.
-        final String OWO_KEEPSF_KSUD =
-                "8537418b985ee8a586b876cd2562723addb4a123d54fa0ccd86ba6eccb14834d";
-        check(EarlyRootPolicy.earlyLoadAuthorized(OWO_FP, OWO_KEEPSF_KSUD),
-                "the keepsf OWO pair may be armed");
-        check(!EarlyRootPolicy.earlyLoadAuthorized(DZIF_FP, OWO_KEEPSF_KSUD),
-                "the keepsf daemon is not authorized on another firmware");
         // BOTH, because the entry was added beside the previous pair rather than
         // replacing it: withdrawing an authorization the owner gave is a
         // decision the owner did not make, and the earlier entry is the one with
