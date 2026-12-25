@@ -2465,3 +2465,53 @@ No RescueParty or rollback line appears in this boot's log,
 reboot) entries with one `SYSTEM_FSCK` at 20:54:30 - which is the 27.8 s mount
 of boot 36e94b66, now attributed. Watch the counters across the next boots
 before reading anything into them.
+
+### Boot a0c89bba (2026-12-25): the hold survives the teardown — PASS
+
+Second physical run, with the release restricted to a failed exec.
+
+```
+10:03:01.806  BOOTANIM_HOLD=HELD rc=0
+```
+
+and no `BOOTANIM_RELEASE` anywhere in the log; the trace's last phase is
+`EXEC_RETURNED rc=0`. The hold outlived the teardown, which is what boot
+92038a97 proved it had to do.
+
+| event | elapsed ms |
+|---|---|
+| job entered | 14 615 |
+| native returned | 15 857 |
+| `sf_stop_bootanim` (first boot) | 15 886 |
+| post-root complete | 17 204 |
+| chain dispatched | 17 220 |
+| probe returned / hold issued | 17 658 |
+| hold verified | 18 254 |
+| exec | 18 260 |
+| restarted `boot_progress_start` | 20 028 |
+| restarted `boot_progress_ams_ready` | 28 892 |
+| restarted `boot_progress_enable_screen` | 32 134 |
+| restarted `sf_stop_bootanim` | 34 541 |
+
+**What changed, measured:** the uncovered window went from 15 886 -> 34 541
+(18.7 s, boot 92038a97's shape) to 15 886 -> ~17 700 (about 1.8 s). The
+`setprop` pair runs at the start of the hold command; the 596 ms between
+`bootanim_hold_start_ms` and `bootanim_hold_done_ms` is mostly the deliberate
+`sleep 0.4` before reading `init.svc.bootanim` back, which is verification, not
+hold latency.
+
+**The residual 1.8 s is structural.** The first animation ends at 15 886 and
+root does not exist until `NATIVE_RETURNED` at 15 857 / `POST_ROOT_COMPLETE` at
+17 204, so nothing can hold the animation before it ends. Moving the hold into
+the early service would buy ~0.5 s at the price of a second grant.
+
+**The bootchecker region, as read after the fact:** `post_dev_bootcomplete=1`,
+`post_dev_platform_bootcomplete=1`, `post_crash_recovery_seen=0`, no
+RescueParty or rollback line, and `enable_screen -> sf_stop_bootanim` in the
+restarted boot is 2 407 ms against 3 231 ms in boot 92038a97, which had no hold
+to clear. The hold did not measurably delay the restarted framework's
+boot-complete handshake, which is what the AOSP reading predicted. Two samples,
+one each side.
+
+`sys.rescue_boot_count` and `crashrecovery.rescue_boot_count` both still read 2,
+unchanged from boot 92038a97, so neither of these runs incremented them.
