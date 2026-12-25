@@ -36,6 +36,8 @@ ROOT = os.path.dirname(HERE)
 # ko_audit's COMPATIBLE verdict is the only thing that authorises setting
 # ko_verified=1, so this tool also guards the rule that verdict rests on.
 sys.path.insert(0, HERE)
+
+import ksud_contract  # noqa: E402  (needs the path above)
 import ko_audit  # noqa: E402
 PROFILE_C = os.path.join(ROOT, "app", "src", "main", "jni", "target_profile.c")
 JNI_DIR = os.path.join(ROOT, "app", "src", "main", "jni")
@@ -94,6 +96,8 @@ COLLECTED_PROPS = [
     "/proc/self/mountinfo", "/vendor/lib64/libstagefrighthw.so",
 ]
 
+
+BOOTANIM_EXIT_PROP = "service.bootanim.exit"
 
 def rel(path):
     """Repo-relative path, so a violation message names a file a reader can open."""
@@ -463,6 +467,15 @@ def audit(json_mode=False):
                      % (len(blob), ksud_size_c))
             else:
                 r["checks"]["ZZIC_KSUD_BINDING"] = "PASS"
+            # And whether those bytes implement the contract the app waits on,
+            # which the digest cannot say; see tools/ksud_contract.py for the
+            # run that failed for want of this. Outside the chain above on
+            # purpose: a size or digest mismatch already refused, and this
+            # question is asked of whatever bytes are actually bundled.
+            verdict, contract_failures = ksud_contract.evaluate(blob)
+            r["checks"]["ksud_dfr_contract"] = verdict
+            for msg in contract_failures:
+                fail(msg)
             # The whole point of the dfreroot staging contract: this binary must
             # stage from a path this app is allowed to name.
             if b"/data/system/dfreroot-ksud" not in blob:
@@ -1640,8 +1653,12 @@ def audit(json_mode=False):
     # held the root manager's build and the pinned daemon at different times on this
     # device. Between the candidate hash and the call there is another hash, a policy
     # evaluation and a lock write with an fsync.
+    # The subcommand itself is no longer a literal here: SoftRebootTeardown
+    # decides which teardown to ask for, so this requires the CALL and the
+    # policy that feeds it. Requiring the literal again would force the
+    # selection back into the receiver, which is what put it in two places.
     for signal in ('transport.execPinnedDaemon(',
-                   '"soft-reboot"',
+                   'SoftRebootTeardown.subcommand(',
                    "RootTransport.RC_DIGEST_CHANGED"):
         if signal not in soft_receiver_code:
             fail("DfrSoftRebootReceiver no longer execs ksud through the transport "
@@ -3772,6 +3789,256 @@ def audit(json_mode=False):
              "shutdown path owes - ACTION_SHUTDOWN does not reach a manifest "
              "receiver as of API 28.")
 
+    # The persistence wait (boot a982437d). Kotlin cannot be compiled here, so
+    # its SHAPE is guarded: it runs only for an ARMED attempt, after arm() has
+    # returned and before the outcome write, its verdict reaches that write,
+    # and nothing outside the receiver consumes it - it is a reading taken to
+    # give the job store time and record what happened, never a gate.
+    if "awaitJobPersisted(" not in body:
+        fail("the shutdown re-arm no longer waits for the job to reach the "
+             "job store. JobStore persists 2 000 ms after schedule(), so a "
+             "receiver that returns at once can let system_server die first; "
+             "boot a982437d is the candidate case.")
+    else:
+        wait_at = body.index("awaitJobPersisted(")
+        armed_gate = body.rfind("if (outcome == EarlyRootPolicy.ATTEMPT_ARMED)",
+                                0, wait_at)
+        if armed_gate < 0 or "REARM_RESULT" not in body[:wait_at] \
+                or "val postFailure" not in body[wait_at:]:
+            fail("the persistence wait moved: it must run only for an ARMED "
+                 "attempt, after arm() returned and before the outcome write.")
+        if "persist, persistWaitMs)" not in body.split("val postFailure", 1)[-1]:
+            fail("the persistence verdict no longer reaches the re-arm record; "
+                 "a wait whose result is only logged is undiagnosable once the "
+                 "buffer rotates.")
+    wait_fn = recv.split("private fun awaitJobPersisted(", 1)
+    if len(wait_fn) == 2:
+        wfn = wait_fn[1].split("\n    /**", 1)[0]
+        if "PERSIST_WAIT_BUDGET_MS" not in wfn:
+            fail("awaitJobPersisted no longer bounds itself by "
+                 "PERSIST_WAIT_BUDGET_MS; an unbounded wait holds the whole "
+                 "shutdown on system_server's main looper.")
+    if "awaitJobPersisted(" in early or "PERSIST_CONFIRMED" in early.replace(
+            "r.persist", ""):
+        fail("DfrEarlyRoot references the persistence verdict as an input. It "
+             "is a diagnostic reading, not a gate (AGENTS.md 2).")
+
+    # --- the boot-animation hold ---
+    # It writes one property and starts nothing. The first attempt did the
+    # opposite - a root shell that ran `ctl.start bootanim` - and boot a0c89bba
+    # measured the result: the service restarts at frame 0 and the teardown's
+    # bare `stop` takes SurfaceFlinger down by name, so the new animation died
+    # 1 s in. AOSP policy is the boundary that keeps the replacement honest:
+    # set_prop(system_server, bootanim_system_prop) but NOT ctl_bootanim_prop.
+    freeze_src = dfr_source("BootAnimationFreeze.java")
+    ctl_src = dfr_source("BootAnimationFreezeController.kt")
+    early_service_src = dfr_source("DfrEarlyRootService.kt")
+
+    # One writer, because a second one is a second place the release can be
+    # forgotten (AGENTS.md 3.2 at app scale).
+    for name in ("DfrSoftRebootReceiver.kt", "DfrEarlyRootDispatch.kt",
+                 "DfrEarlyRootJobService.kt", "DfrEarlyBootJobService.kt",
+                 "DfrBootReceiver.kt", "DfrAutoRootService.kt",
+                 "DfrRootCoordinator.kt"):
+        src = dfr_source(name)
+        # Reading it is fine - DfrEarlyBootJobService's probe records it as
+        # `bootanim_exit` - so only a WRITE is banned.
+        writes_prop = BOOTANIM_EXIT_PROP in src and (
+            'getMethod("set"' in src or 'SystemProperties.set' in src)
+        if writes_prop:
+            fail("%s writes %s. Exactly one shipped source may: "
+                 "BootAnimationFreezeController.kt." % (name, BOOTANIM_EXIT_PROP))
+
+    # The half policy does not grant. A shipped source that starts the service
+    # is the removed attempt returning, whatever it is called.
+    for name, src in (("BootAnimationFreeze.java", freeze_src),
+                      ("BootAnimationFreezeController.kt", ctl_src),
+                      ("DfrEarlyRootService.kt", early_service_src)):
+        for banned in ("ctl.start", "ctl.bootanim", "setprop "):
+            # The class comments quote the policy lines on purpose, so only
+            # code lines are scanned.
+            for line in src.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("*") or stripped.startswith("//") \
+                        or stripped.startswith("/*"):
+                    continue
+                if banned in stripped:
+                    fail("%s starts the boot animation (%r). AOSP policy grants "
+                         "this uid bootanim_system_prop and NOT "
+                         "ctl_bootanim_prop; starting it is what forced the "
+                         "removed version through a root shell and replayed the "
+                         "intro from frame 0 (boot a0c89bba)."
+                         % (name, banned))
+
+    # The hold is taken in the DISPATCH, before every gate that can refuse.
+    # Boot 301262fe is why: evaluateBeforeReadiness refused with
+    # BOOTANIM_ALREADY_EXITED and returned before the service was ever started,
+    # so a hold living in the service never ran - and the margin that boot left
+    # was 13 ms (callback 14 860 ms, animation gone 14 873 ms).
+    dispatch_src = dfr_source("DfrEarlyRootDispatch.kt")
+    if "BootAnimationFreezeController.hold(bootId)" not in dispatch_src:
+        fail("DfrEarlyRootDispatch.kt does not hold the boot animation. A hold "
+             "taken later than this cannot run at all when a gate refuses "
+             "first, which is what boot 301262fe measured.")
+    else:
+        hold_at = dispatch_src.index("BootAnimationFreezeController.hold(bootId)")
+        for later in ("EarlyRootPolicy.evaluateBeforeReadiness(",
+                      "EarlyRootPolicy.evaluateArmBinding(",
+                      "EarlyRootPolicy.evaluate(",
+                      "context.startService("):
+            if later in dispatch_src and dispatch_src.index(later) < hold_at:
+                fail("DfrEarlyRootDispatch.kt holds the boot animation after "
+                     "%s, which can refuse and return first." % later)
+    # And it may only KEEP an animation, never claim one: the hold is written
+    # only when the device itself still says the animation is up.
+    if "EarlyRootPolicy.BOOTANIM_RUNNING" not in dispatch_src \
+            or "EarlyRootEnv.bootanimState()" not in dispatch_src:
+        fail("DfrEarlyRootDispatch.kt holds the boot animation without first "
+             "reading whether one is running. A write of 0 does not bring back "
+             "an exited animation, so an unguarded hold would make the gate "
+             "read this app's own output (AGENTS.md 2).")
+    if 'BootAnimationFreezeController.release(\n                    holdToken, bootId, "the dispatch refused")' \
+            not in dispatch_src:
+        fail("DfrEarlyRootDispatch.kt does not release the hold when it "
+             "refuses, so a refused dispatch would leave the animation up for "
+             "the whole watchdog budget.")
+    # The release belongs to whoever ends the sequence, so the controller is one
+    # object: two instances would be two tickers over one property.
+    if "object BootAnimationFreezeController" not in ctl_src:
+        fail("BootAnimationFreezeController is no longer a singleton. The hold "
+             "is taken in the dispatch and released by the service or by the "
+             "restarted framework, so both halves must address one hold.")
+    # The service still re-enters it, so neither half silently depends on the
+    # other having run.
+    if "freeze.hold(bootId)" not in early_service_src:
+        fail("DfrEarlyRootService.kt no longer re-enters the hold.")
+    # One dispatch may not end another's hold. Boot 782db5bc: the second
+    # dispatch declined to hold and then released the first one's, reporting its
+    # 1 402 ms and 6 writes as its own.
+    if "holdToken != 0" not in dispatch_src or "holdToken != 0" not in early_service_src:
+        fail("a release is no longer scoped to the caller's own hold token. "
+             "Boot 782db5bc had one dispatch end another dispatch's hold.")
+    # A release restores; it does not decide. Boot 782db5bc again: a refusing
+    # dispatch in the restarted boot wrote 1 and cut that boot's own animation
+    # from ~15 s to 8.7 s, with WMS never having asked for the exit.
+    # The call, not the mention: both names appear in the comment that explains
+    # them.
+    if "BootAnimationFreeze.releaseValue(bootAskedToExit)" not in ctl_src:
+        fail("BootAnimationFreezeController no longer distinguishes a boot that "
+             "asked for the exit from one that did not, so a release would end "
+             "an animation the boot still wanted on screen (boot 782db5bc).")
+    # The race is won by the callback, not by the rewrite period. 300 ms lost it
+    # by 299 ms in boot 782db5bc.
+    if ".also { addChangeCallback(it) }" not in ctl_src:
+        fail("BootAnimationFreezeController does not register a property-change "
+             "callback. WindowManagerService writes 1 once and the animation "
+             "re-reads within 50 ms, so a periodic rewrite alone loses the "
+             "race - which boot 782db5bc measured.")
+    # bootanimState must not answer from the property this app writes alone.
+    env_src = dfr_source("EarlyRootEnv.kt")
+    # The literal appears in the comment that explains it, so the READ is what
+    # is required, not the mention.
+    if 'get.invoke(null, "init.svc.bootanim")' not in env_src:
+        fail("EarlyRootEnv.bootanimState() reads only service.bootanim.exit, "
+             "which BootAnimationFreezeController writes. Boot 301262fe shows "
+             "the shape that breaks: exit=1 with init.svc.bootanim=stopped. "
+             "After a hold, the property alone would report RUNNING for an "
+             "animation that had already left the screen.")
+
+    # Every path that does not hand off releases it, and the release is in a
+    # finally so a throw cannot leave a device in an animation whose boot never
+    # completes.
+    if "finally {" not in early_service_src \
+            or 'freeze.release(holdToken, bootId, "no teardown was dispatched")' \
+            not in early_service_src:
+        fail("DfrEarlyRootService.kt does not release the boot-animation hold "
+             "on the paths that do not dispatch a teardown.")
+    if "freeze.markHandedOff()" not in early_service_src:
+        fail("DfrEarlyRootService.kt never marks the handoff, so the finally "
+             "would release the hold just before the teardown freezes the "
+             "panel - which puts the lock screen on screen, the exact state "
+             "the owner reported as the cycle.")
+    elif early_service_src.index("freeze.markHandedOff()") \
+            < early_service_src.index("chainSoftReboot(context, bootId"):
+        fail("DfrEarlyRootService.kt marks the handoff before it is dispatched.")
+
+    # The hold is cosmetic. A verdict that could refuse a run would make a
+    # screen-deep property into a gate.
+    if "BootAnimationFreeze" in dfr_source("EarlyRootPolicy.java") \
+            or "BootAnimationFreeze" in dfr_source("SoftRebootPolicy.java") \
+            or "BootAnimationFreeze" in dfr_source("AutoRootPolicy.java"):
+        fail("a policy consumes the boot-animation hold. It is cosmetic: it "
+             "must never refuse a run that is otherwise permitted.")
+
+    # A hold that cannot be recorded is not taken. The hold pins
+    # dev.bootcomplete at 0, so it can cause a bootchecker_timeout in a boot
+    # that never dispatched a teardown - and the soft-reboot health record
+    # cannot speak for such a boot, because completePostExec refuses without a
+    # pre-exec half. That is how this device's two rollbacks came to have no
+    # record.
+    if "AutoRootStore.writeBootanimHold(" not in ctl_src:
+        fail("BootAnimationFreezeController does not record the hold. An "
+             "unattributable hold is the failure mode AGENTS.md 3.6.2 exists "
+             "to end.")
+    boot_receiver_src = dfr_source("DfrBootReceiver.kt")
+    if "completeBootanimHoldRecord(" not in boot_receiver_src:
+        fail("DfrBootReceiver.kt never completes the hold's record, so the "
+             "absence of its post half would say nothing.")
+    # Unconditional, at BOTH broadcasts: a hold can stop BOOT_COMPLETED from
+    # ever arriving in the boot the record is about.
+    unconditional = 'completeBootanimHoldRecord(if (booted) "BOOT_COMPLETED"' \
+        ' else "LOCKED_BOOT_COMPLETED")'
+    if unconditional not in boot_receiver_src:
+        fail("DfrBootReceiver.kt no longer completes the hold's record at BOTH "
+             "boot broadcasts. A hold pins dev.bootcomplete at 0, so "
+             "BOOT_COMPLETED may never arrive in the boot the record is about, "
+             "and gating on it would leave exactly that boot with no reading.")
+    elif boot_receiver_src.index("if (booted) completeSoftRebootHealth()") \
+            < boot_receiver_src.index(unconditional):
+        fail("DfrBootReceiver.kt completes the hold's record after the "
+             "teardown-scoped record.")
+
+    # The bound, and the fail-safe direction of an unreadable clock.
+    if "shouldKeepHolding" not in ctl_src:
+        fail("BootAnimationFreezeController.kt does not bound the hold with "
+             "BootAnimationFreeze.shouldKeepHolding.")
+    if "isDaemon = true" not in ctl_src:
+        fail("BootAnimationFreezeController.kt's rewrite thread is not a "
+             "daemon. The release of last resort is the framework restart that "
+             "follows this process dying, and a non-daemon thread delays it.")
+
+    # --- the soft-reboot phase record --------------------------------------
+    srr = soft_reboot_receiver_src
+    #
+    # Telemetry, and it must stay telemetry: the trace beside it refuses the step
+    # it precedes, and a measurement with that power is not a measurement.
+    if "AutoRootStore.writeSoftRebootTiming(" not in srr:
+        fail("the soft-reboot dispatch no longer records its phase timings. The "
+             "trace is single-slot, so dispatch-to-restart - the interval the "
+             "boot-animation hold changes - would again be the one interval "
+             "nothing decomposes.")
+    else:
+        timing_calls = [i for i in range(len(srr))
+                        if srr.startswith("AutoRootStore.writeSoftRebootTiming(", i)]
+        exec_at = srr.find("transport.execPinnedDaemon(")
+        if exec_at < 0 or not any(i < exec_at for i in timing_calls):
+            fail("the phase record is no longer written BEFORE the exec. A "
+                 "successful teardown never returns, so a record written only "
+                 "afterwards exists exactly for the runs that failed.")
+    store_timing = autoroot_store_src.split("fun writeSoftRebootTiming(", 1)
+    if len(store_timing) != 2:
+        fail("AutoRootStore.writeSoftRebootTiming is gone.")
+    elif "return" in store_timing[1].split("\n    }", 1)[0]:
+        fail("the phase record's write now returns a failure a caller could "
+             "refuse on. It is telemetry; the trace is the record that refuses.")
+    for name in ("EarlyRootPolicy.java", "SoftRebootPolicy.java",
+                 "AutoRootPolicy.java", "SoftRebootHealthPolicy.java"):
+        if "SOFT_REBOOT_TIMING_PATH" in dfr_source(name) \
+                or "SoftRebootTiming" in dfr_source(name):
+            fail("%s reads the phase record. No policy may: a gate fed by "
+                 "telemetry is a gate that can be moved by a measurement."
+                 % name)
+
     # A record nothing surfaces is a record nobody reads.
     if "lastRearmState()" not in early:
         fail("the status page no longer reports the last re-arm. The record "
@@ -4076,17 +4343,46 @@ def audit(json_mode=False):
     # The table is checked for its 500 ms tail because that tail is the timing
     # this device has always worked with: shortening it turns a fallback into a
     # shorter wait tried eight times.
-    settle = re.search(r"static const useconds_t kSettleUs\[8\]\s*=\s*\{([^}]*)\}",
+    settle = re.search(r"static const useconds_t kSettleUs\[(\d+)\]\s*=\s*\{([^}]*)\}",
                        writecost_src)
     if not settle:
-        fail("exp.c no longer declares kSettleUs[8]; the trigger backoff is what "
+        fail("exp.c no longer declares kSettleUs[]; the trigger backoff is what "
              "measures the settle time instead of guessing it.")
     else:
-        vals = [v.strip() for v in settle.group(1).split(",") if v.strip()]
-        if len(vals) != 8:
-            fail("kSettleUs declares %d entries for a loop bounded at 8; the "
-                 "mismatch reads past the table." % (len(vals),))
-        elif vals[-4:] != ["500000"] * 4:
+        declared = int(settle.group(1))
+        vals = [v.strip() for v in settle.group(2).split(",") if v.strip()]
+        if len(vals) != declared:
+            fail("kSettleUs declares %d entries and initialises %d; the "
+                 "mismatch reads past the table." % (declared, len(vals)))
+        # Dominance, not a fixed table. Boot 169b76dd paid 920 ms of its 1 630 ms
+        # native call to the old ramp's head and lost its window by 460 ms, so the
+        # head may be flattened - but only in a way that costs no device an
+        # attempt. The rule is that at every point in wall-clock time the ramp
+        # has fired at least as often as the one that was physically qualified.
+        # Each iteration sleeps settle_us twice, which is why the running sum is
+        # doubled.
+        elif len(vals) == declared:
+            qualified = [30000, 60000, 120000, 250000, 500000, 500000, 500000, 500000]
+            def ends(table):
+                out, acc = [], 0
+                for v in table:
+                    acc += 2 * int(v)
+                    out.append(acc)
+                return out
+            new_ends, old_ends = ends(vals), ends(qualified)
+            if len(new_ends) < len(old_ends):
+                fail("kSettleUs has %d attempts where the qualified ramp had %d; "
+                     "fewer attempts is not a flatter head."
+                     % (len(new_ends), len(old_ends)))
+            else:
+                late = [(i, new_ends[i], old_ends[i]) for i in range(len(old_ends))
+                        if new_ends[i] > old_ends[i]]
+                if late:
+                    fail("kSettleUs reaches attempt(s) %r LATER than the ramp "
+                         "that was physically qualified; a device in trouble "
+                         "would lose attempts it has today."
+                         % ([(i, n, o) for i, n, o in late],))
+        if len(vals) == declared and vals[-4:] != ["500000"] * 4:
             fail("kSettleUs no longer ends in four 500000 entries (%r). That tail "
                  "is the timing this device has always worked with, and it is "
                  "the fallback the backoff is allowed to be fast in front of."
@@ -4099,7 +4395,7 @@ def audit(json_mode=False):
     # the size of the table, so the check follows the shape rather than retiring.
     if "fired >= (int) (sizeof kSettleUs / sizeof kSettleUs[0])" not in writecost_src:
         fail("the firing phase is no longer bounded by kSettleUs's own size; "
-             "kSettleUs[8] is sized for exactly that bound, and an unbounded "
+             "kSettleUs is sized for exactly that bound, and an unbounded "
              "firing phase keeps spawning stage-1 attempts that O_EXCL refuses.")
 
     # The two phases are the point, and either one collapsing back into the other
@@ -5983,6 +6279,107 @@ def audit(json_mode=False):
     r["checks"]["gate_cd_signals"] = ("all %d present" % len(signals)
                                       if not missing_signals
                                       else "MISSING %d" % len(missing_signals))
+
+    # --- which teardown the soft reboot asks for ---------------------------
+    #
+    # Kotlin cannot be compiled here, so the decision itself lives in a pure
+    # Java unit with its own negative tests and this checks the SHAPE: that the
+    # receiver asks the policy rather than hardcoding a subcommand, that the
+    # policy is driven by the pinned daemon's digest and nothing else, and that
+    # the conventional path the owner asked to keep is still reachable.
+    teardown_src = dfr_source("SoftRebootTeardown.java")
+
+    # One caller, one decision. A second site that passes a subcommand string
+    # is a second place the mode can be decided differently (3.11 at a smaller
+    # scale), so the literal may appear only inside the policy.
+    for name in ("DfrSoftRebootReceiver.kt", "DfrEarlyRootService.kt",
+                 "DfrEarlyRootDispatch.kt", "DfrRootCoordinator.kt",
+                 "DfrAutoRootService.kt", "MainActivity.kt",
+                 "DfrBootReceiver.kt", "RootTransport.kt"):
+        try:
+            src = code_only(dfr_source(name))
+        except Exception:
+            continue
+        if '"soft-reboot-keep-sf"' in src:
+            fail("%s names the restricted teardown subcommand directly; only "
+                 "SoftRebootTeardown may, or the mode is decided in two places"
+                 % name)
+
+    if "SoftRebootTeardown.subcommand(" not in soft_receiver_code:
+        fail("DfrSoftRebootReceiver does not ask SoftRebootTeardown which "
+             "teardown to run; a hardcoded subcommand cannot be gated")
+    # Bound as a pair, not as two independent sightings: the receiver reads
+    # pinnedKsudSha256() elsewhere too (it feeds the policy inputs), so merely
+    # finding that call proves nothing about the teardown selection.
+    for bound in ("val pinnedDigest = KsudStage.pinnedKsudSha256()",
+                  "SoftRebootTeardown.subcommand(pinnedDigest)",
+                  "SoftRebootTeardown.describe(pinnedDigest)"):
+        if bound not in soft_receiver_code:
+            fail("the teardown is not selected from the pinned daemon's digest "
+                 "(%r missing); the whole point is that a daemon which cannot "
+                 "serve the restricted teardown must not be asked for one"
+                 % bound)
+    # The reading is recorded before the exec, for traceSoftReboot's own reason
+    # (3.6.1): a successful teardown never returns to write it afterwards.
+    if "EXEC_TEARDOWN" not in soft_receiver_code:
+        fail("the teardown selection is not traced before the exec; a boot "
+             "that tore down would leave no record of which one it asked for")
+    exec_at = soft_receiver_code.find("transport.execPinnedDaemon(")
+    trace_at = soft_receiver_code.find("EXEC_TEARDOWN")
+    if exec_at >= 0 and trace_at >= 0 and trace_at > exec_at:
+        fail("the teardown selection is traced AFTER the exec; the successful "
+             "run is exactly the one that never reaches it")
+
+    # The policy may read nothing but the digest. A boolean input, a property,
+    # a file or a marker would be the shape 3.6 forbids.
+    for forbidden, why in (
+            ("getprop", "a property would make the mode settable at run time"),
+            ("/data/local/tmp", "3.6: no override may be read from a "
+                                "world-writable path"),
+            ("SystemProperties", "a property would make the mode settable"),
+            ("File(", "a marker file is an override under another name"),
+            ("Settings.", "a settings value is an override under another name")):
+        if forbidden in code_only(teardown_src):
+            fail("SoftRebootTeardown reads %r: %s" % (forbidden, why))
+
+    # The conventional teardown is the owner's required fallback, not a legacy
+    # path: it must remain the value the policy returns when nothing positive
+    # is known.
+    if 'CONVENTIONAL = "soft-reboot"' not in teardown_src:
+        fail("SoftRebootTeardown no longer defines the conventional teardown; "
+             "the owner required it kept as the alternative for module sets "
+             "the restricted form cannot serve")
+    # VERDICT_RESTRICTED, not RESTRICTED: the first version of subcommand()
+    # compared the verdict against the SUBCOMMAND string, which is never equal,
+    # so the restricted teardown could never be selected. An empty allowlist
+    # made that look exactly like "nothing is authorised yet".
+    if "RESTRICTED.equals(verdict(" in teardown_src \
+            and "VERDICT_RESTRICTED.equals(verdict(" not in teardown_src:
+        fail("subcommand() compares the verdict against the SUBCOMMAND string; "
+             "they are different kinds of value and the comparison can never "
+             "hold, so the restricted teardown would never be selected")
+    if "VERDICT_RESTRICTED.equals(verdict(" not in teardown_src:
+        fail("subcommand() no longer derives from verdict(); the two could "
+             "then disagree, and the log would say one thing while the daemon "
+             "was asked for another (3.7)")
+    # The allowlist is in source and immutable. Set.of() returns an immutable
+    # set; a mutable collection would be a run-time override.
+    if "KEEP_SF_CAPABLE_DAEMONS = Set.of(" not in teardown_src:
+        fail("the keepsf allowlist is not an immutable in-source Set.of(); it "
+             "is the same mechanism as EARLY_LOAD_AUTHORIZED_ARTEFACTS and "
+             "must not become data")
+    # The two daemons built before the service list was corrected must never be
+    # listed. They omit perfmond and the three non-restart onrestart commands.
+    for stale in ("f3e76055d7fef993c98afecf3ed12cd21e591f14ae1e2ca30345c1aac9d95a9a",
+                  "1f506729dd4922afe0ad8c41eeaff2dd8325e6e80f3419090ff34974a8fdb5e7"):
+        listed = teardown_src.find("KEEP_SF_CAPABLE_DAEMONS = Set.of(")
+        if listed >= 0:
+            body = teardown_src[listed:teardown_src.find(";", listed)]
+            if stale in body:
+                fail("a keepsf daemon built before the service list was "
+                     "corrected is allowlisted (%s...); it cycles six of the "
+                     "seven services init cycles and takes no zygote_kwl "
+                     "wakelock" % stale[:8])
 
     # --- DFInstaller's root authorization is read, never guessed -----------
     #

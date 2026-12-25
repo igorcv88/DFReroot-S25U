@@ -38,6 +38,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
+
+import ksud_contract  # noqa: E402  (needs the path above)
 import ko_audit  # noqa: E402
 from profile_binding_audit import parse_c_profile  # noqa: E402
 import verify_dzif_owo_avb  # noqa: E402
@@ -249,6 +251,15 @@ def main():
              % (KSUD_OWO_ASSET, asset.stat().st_size, ksud_size))
     asset_digest = sha256(asset)
     checks["ksud_sha256_actual"] = asset_digest
+    asset_bytes = asset.read_bytes() if asset.is_file() else None
+
+    # --- the shipped daemon must carry the DFR contract, not RMG's ----------
+    # tools/ksud_contract.py states why, with the run that failed for want of
+    # it. A digest proves which bytes shipped, never what they implement.
+    verdict, contract_failures = ksud_contract.evaluate(asset_bytes)
+    checks["ksud_dfr_contract"] = verdict
+    for msg in contract_failures:
+        fail(msg)
     if asset_digest != ksud_sha:
         fail("assets/%s digests %s, the OWO profile pins %s"
              % (KSUD_OWO_ASSET, asset_digest, ksud_sha))

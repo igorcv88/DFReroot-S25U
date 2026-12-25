@@ -10,6 +10,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
+
+import ksud_contract  # noqa: E402  (needs the path above)
+sys.path.insert(0, str(TOOLS))
 import ko_audit  # noqa: E402
 
 PROFILE = TOOLS / "dzif_profile.json"
@@ -115,6 +118,13 @@ def main():
     else:
         kd = sha256(ksud)
         checks["ksud_sha256_actual"] = kd
+        # The same gate as the OWO audit, for the same reason; see
+        # tools/ksud_contract.py. A digest says which bytes shipped and
+        # nothing about whether they implement the contract the app blocks on.
+        verdict, contract_failures = ksud_contract.evaluate(ksud.read_bytes())
+        checks["ksud_dfr_contract"] = verdict
+        for msg in contract_failures:
+            fail(msg)
         checks["ksud_size_actual"] = ksud.stat().st_size
         if kd != profile.get("ksud_sha256"):
             fail("bundled ksud-dzif digest does not match the DZIF profile")
