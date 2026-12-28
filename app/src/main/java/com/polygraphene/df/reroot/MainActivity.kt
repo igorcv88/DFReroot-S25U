@@ -65,17 +65,19 @@ class MainActivity : Activity() {
             refreshAutoRoot()
         }
         /*
-         * Early Integrated Root is armed one boot at a time, never switched on.
+         * Early Integrated Root arms one boot at a time, and since 2026-12-19
+         * the owner may also ask the device to keep arming itself.
          *
-         * Auto Root gets a checkbox because "after a full boot" is a settled
-         * state the device returns to every time. The early window is not that:
-         * the page-cache writes land while the firmware's own boot watchdog is
-         * still deciding whether this boot completed, and what that costs has
-         * never been observed here. AGENTS.md 3.6.1 is the rule - an operation
-         * whose worst outcome is not a refusal needs an operation's evidence -
-         * so the owner arms one boot, in the open, and the scheduler consumes
-         * the arming. A persistent form is a promotion for after the first
-         * physical run comes back.
+         * The default is still one boot, and the standing form is a CHECKBOX
+         * INSIDE the confirmation rather than a switch of its own, for one
+         * reason: the body of that dialog is where the owner is told what they
+         * are authorising, and a standing authorisation taken anywhere else
+         * would be taken without that text in front of them. Auto Root's
+         * checkbox sits on the main screen because "after a full boot" is a
+         * settled state; the early window is the one where the page-cache writes
+         * land while the firmware's boot watchdog is still deciding whether this
+         * boot completed, and that asymmetry has not gone away - what changed is
+         * that one such boot has now been measured end to end.
          */
         findViewById<Button>(R.id.btnArmEarlyRoot).setOnClickListener {
             /*
@@ -94,6 +96,34 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (thermal.allow) showArmConfirm(reading)
                     else showTooHot(thermal, reading)
+                }
+            }
+        }
+        /*
+         * The withdrawal, with no confirmation dialog in front of it.
+         *
+         * Every other control here asks first because every other control takes
+         * a risk. This one only ever removes permission, so a confirmation would
+         * add a step to the action the owner is most likely to want immediately
+         * - and it is idempotent: pressing it on a device that is not armed is
+         * the postcondition, not an error.
+         */
+        findViewById<Button>(R.id.btnDisarmEarlyRoot).setOnClickListener {
+            runBg {
+                val line = DfrEarlyRoot.disablePersistent(applicationContext)
+                append(line)
+                runOnUiThread {
+                    refreshEarlyRoot()
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    try {
+                        AlertDialog.Builder(this)
+                            .setTitle(R.string.early_root_disarm_title)
+                            .setMessage(line)
+                            .setPositiveButton(R.string.early_root_arm_close, null)
+                            .show()
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "[DFR][EARLY_ROOT] disarm dialog failed", t)
+                    }
                 }
             }
         }
@@ -413,13 +443,15 @@ class MainActivity : Activity() {
         view.findViewById<TextView>(R.id.armConfirmThermal).text = reading
         val probeBox = view.findViewById<CheckBox>(R.id.armConfirmProbe)
         val softRebootBox = view.findViewById<CheckBox>(R.id.armConfirmSoftReboot)
+        val persistentBox = view.findViewById<CheckBox>(R.id.armConfirmPersistent)
         try {
             AlertDialog.Builder(this)
                 .setTitle(R.string.early_root_confirm_title)
                 .setView(view)
                 .setNegativeButton(R.string.early_root_confirm_cancel, null)
                 .setPositiveButton(R.string.early_root_confirm_reboot_now) { _, _ ->
-                    armThenReboot(probeBox.isChecked, softRebootBox.isChecked)
+                    armThenReboot(probeBox.isChecked, softRebootBox.isChecked,
+                        persistentBox.isChecked)
                 }
                 .show()
         } catch (t: Throwable) {
@@ -442,9 +474,23 @@ class MainActivity : Activity() {
      * it armed would hand them the ten-second race they asked to be rid of,
      * without telling them the clock had started.
      */
-    private fun armThenReboot(alsoArmProbe: Boolean, alsoSoftReboot: Boolean) {
+    private fun armThenReboot(alsoArmProbe: Boolean, alsoSoftReboot: Boolean,
+                              alsoPersist: Boolean) {
         runBg {
-            val line = DfrEarlyRoot.arm(applicationContext, alsoSoftReboot)
+            /*
+             * enablePersistent() ARMS and then records; it is not "arm plus a
+             * flag written somewhere else". So this branch chooses which of the
+             * two entry points to call and nothing downstream has to know which
+             * one ran - including the rollback below, which removes the arming
+             * either way. A standing record left behind by a refused reboot is
+             * the one half-state worth naming: it is deliberate, because the
+             * owner's decision to keep arming is not what the reboot failed at.
+             */
+            val line = if (alsoPersist) {
+                DfrEarlyRoot.enablePersistent(applicationContext, alsoSoftReboot)
+            } else {
+                DfrEarlyRoot.arm(applicationContext, alsoSoftReboot)
+            }
             append(line)
             if (EarlyRootPolicy.armOutcome(line) != EarlyRootPolicy.ARM_OUTCOME_ARMED) {
                 runOnUiThread {

@@ -100,6 +100,60 @@ public final class PostRootStatusTest {
                         PostRootStatus.evaluate(null, boot, 1).reason),
                 "unreadable and absent are distinct reasons");
 
+        /*
+         * The timing keys. They must be accepted, must not be required, and
+         * must not change a single verdict - a record with them and the same
+         * record without them are the same answer. Also tested: an unknown key
+         * that merely LOOKS like one is still refused, because tolerating a
+         * prefix would make a typo in ksud silently invisible.
+         */
+        String timed = record(boot)
+                + "pre_closeout_ms=1180\nenforce_ms=142\ntotal_ms=1322\n"
+                + "kallsyms_ms=301\ninit_module_ms=138\n";
+        expect(PostRootStatus.evaluate(timed, boot, 1).complete,
+                "a record carrying the timing keys passes");
+        expect(PostRootStatus.evaluate(record(boot), boot, 1).complete,
+                "a record WITHOUT them still passes - they are never required");
+        expect(PostRootStatus.evaluate(timed, boot, 1).complete
+                        == PostRootStatus.evaluate(record(boot), boot, 1).complete,
+                "the timing keys change no verdict");
+        expect(PostRootStatus.transportFixAllowed(PostRootStatus.evaluate(timed, boot, 1))
+                        == PostRootStatus.transportFixAllowed(
+                                PostRootStatus.evaluate(record(boot), boot, 1)),
+                "the timing keys change no transport-fix decision");
+        refused(timed.replace("selinux=1", "selinux=0"), boot, 1,
+                "a timed record still refuses on recorded SELinux != 1");
+        refused(record(boot) + "mount_ms=1180\n", boot, 1,
+                "a near-miss key name is still refused, so a ksud typo is loud");
+        refused(record(boot) + "total_ms=1322\ntotal_ms=1322\n", boot, 1,
+                "a duplicated timing key is refused like any other duplicate");
+        /*
+         * The split added on 2026-12-24. Boot 81578ec8 put 439 ms between
+         * ksuinit opening /dev/kmsg and "kernelsu.ko loaded successfully!" -
+         * the largest step of a 1 546 ms post-root phase. Reading ksuinit then
+         * showed that window is init_module alone: the kallsyms pass completes
+         * before open_kmsg_at_end(), the function that logs that line. These
+         * keys therefore confirm on the device what the source says, which is
+         * not the same evidence.
+         *
+         * Each is asserted ALONE as well as together, because ksud will gain
+         * them in one commit and could emit one and not the other if a store
+         * is missed; a pair tested only as a pair would pass that.
+         */
+        expect(PostRootStatus.evaluate(
+                        record(boot) + "kallsyms_ms=301\n", boot, 1).complete,
+                "kallsyms_ms alone is tolerated");
+        expect(PostRootStatus.evaluate(
+                        record(boot) + "init_module_ms=138\n", boot, 1).complete,
+                "init_module_ms alone is tolerated");
+        refused(record(boot) + "kallsyms_time_ms=301\n", boot, 1,
+                "a near-miss on the new keys is refused too, so a ksud typo in "
+                        + "THESE is as loud as a typo in the first three");
+        refused(record(boot) + "init_module_ms=138\ninit_module_ms=138\n", boot, 1,
+                "a duplicated new timing key is refused like any other duplicate");
+        expect(PostRootStatus.TIMING_KEYS.size() == 5,
+                "the timing contract is exactly the five keys ksud will write");
+
         System.out.println("PostRootStatusTest: " + checks + "/" + checks + " passed");
     }
 }

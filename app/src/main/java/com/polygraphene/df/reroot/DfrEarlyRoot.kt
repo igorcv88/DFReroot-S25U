@@ -11,20 +11,43 @@ import android.util.Log
 import java.security.SecureRandom
 
 /**
- * Explicit, one-shot owner arming for Early Integrated Root.
+ * Owner arming for Early Integrated Root, in two forms.
  *
- * Arming is the opt-in, and it is deliberately not a persistent switch. Auto
- * Root has one because "after a full boot" is a state the device returns to
- * every time and the chain there runs on a settled framework. The early window
- * is different in the one way that matters: the page-cache writes land while the
- * firmware's own boot watchdog is still deciding whether this boot completed,
- * and what that costs has never been observed on this device. AGENTS.md 3.6.1 is
- * the rule that applies - an operation whose worst outcome is not a refusal
- * needs an operation's evidence - so the owner arms one boot at a time, in the
- * open, and the scheduler consumes the arming.
+ * An **arming** authorises one boot and is consumed by it. That has not changed
+ * and is still the whole mechanism: [arm] writes one record, the scheduler holds
+ * one job, and the cycle record spends it.
  *
- * A persistent form is a promotion for after the first physical run comes back,
- * not a default to ship ahead of it.
+ * What changed on 2026-12-19 is who presses Arm. Until the first physical early
+ * run came back, this file said a persistent form was "a promotion for after the
+ * first physical run comes back, not a default to ship ahead of it", because
+ * AGENTS.md 3.6.1 governs an operation whose worst outcome is not a refusal and
+ * nothing had been observed. The run came back: boot `099b44dd`, one native
+ * attempt, post-root at 23.289 s, SELinux Enforcing, the chained soft reboot
+ * dispatched 2 ms later and boot health converged. The owner then made the
+ * decision 3.11 reserved for them - a **standing enablement**, so the device
+ * re-arms itself rather than asking for a press before every reboot.
+ *
+ * The two things to understand about that, because they are what keeps it from
+ * being the convenience 3.11 forbids:
+ *
+ *  - a re-arm is this same [arm] function, with every refusal it already had.
+ *    There is no second arming path, so there is no gate that one path enforces
+ *    and the other forgets (3.2);
+ *  - the standing enablement is bound to one (build, firmware, artefact) triple
+ *    and to a clean incident log. Any of those moving voids it, and a void
+ *    enablement is removed rather than left on disk refusing - see
+ *    [EarlyRootPolicy.evaluateRearm].
+ *
+ * And one thing to understand about WHEN it re-arms, because it is a measured
+ * constraint and not a preference. `setMinimumLatency` is persisted by the
+ * JobStore as an RTC bound and restored as `nowElapsed + max(storedRtc -
+ * nowWallclock, 0)`, so the time between arming and reboot is consumed from it.
+ * That is why the manual flow tells the owner to reboot within
+ * [REBOOT_WITHIN_MS], and it is why the re-arm happens at **shutdown** and
+ * nowhere else: an arming refreshed at BOOT_COMPLETED would have its latency
+ * spent by the hours the device then stays up, and the next boot's job would
+ * arrive outside the early window - the 2026-10-13 failure, reproduced on
+ * purpose. See [rearmForNextBoot] for what happens when shutdown never runs.
  */
 object DfrEarlyRoot {
     private const val TAG = "DFReroot"
@@ -239,7 +262,17 @@ object DfrEarlyRoot {
              * live, spent, expired, foreign, malformed and unreadable - six
              * states this message must not collapse into "armed" (AGENTS.md 3.7).
              */
-            val prior = armState(context)
+            /*
+             * The CYCLE line specifically, not armState().
+             *
+             * armState() now prefixes the standing-enablement line, and the
+             * test below is a startsWith against ARM_NO_RECORD. Reading the
+             * composite here would make that test always fail and report
+             * "PREVIOUS ARMING IS STILL ACTIVE" on a device with no arm record
+             * at all - the owner's complaint inverted, which is the exact
+             * failure this message was added to fix.
+             */
+            val prior = armCycleState(context)
             val priorLine = if (prior.startsWith(EarlyRootPolicy.ARM_NO_RECORD)) {
                 "PREVIOUS ARMING: none - this device is not armed."
             } else {
@@ -326,6 +359,52 @@ object DfrEarlyRoot {
                 .setPersisted(true)
                 .setMinimumLatency(MINIMUM_LATENCY_MS)
                 .setOverrideDeadline(OVERRIDE_DEADLINE_MS)
+                .apply {
+                    /*
+                     * Queue position, and the one JobInfo lever this job can
+                     * legally pull. Measured arrival across five recorded boots:
+                     * 14 470, 16 655, 16 730, 16 781 and 17 127 ms - a 2 657 ms
+                     * spread against a firmware that completes its boot anywhere
+                     * in 16 348-19 045 ms, so the ranges overlap and boot
+                     * 2f419930 lost by 382 ms. That device had 628 persisted
+                     * jobs registered at boot (`dumpsys jobscheduler`), which is
+                     * the most likely home of the spread.
+                     *
+                     * PRIORITY_HIGH and not expedited, because expedited is
+                     * refused twice over here. AOSP's JobInfo.enforceValidity():
+                     *
+                     *   if (isExpedited) {
+                     *       if (hasEarlyConstraint) throw ..."An expedited job
+                     *           cannot have a time delay";
+                     *       if (hasLateConstraint)  throw ..."An expedited job
+                     *           cannot have a deadline";
+                     *
+                     * This job carries both - setMinimumLatency is the floor the
+                     * RTC-restore reasoning above needs, setOverrideDeadline the
+                     * ceiling 2026-10-13 bought - so setExpedited(true) would
+                     * throw, and buying it means giving both of those up.
+                     * PRIORITY_HIGH's own rules exclude only prefetch and
+                     * periodic jobs; this is neither.
+                     *
+                     * It is a HINT and not a guarantee, exactly like the deadline
+                     * documented above, and it is not evidence of anything: no
+                     * boot has yet been recorded with it. Do not promote a gate,
+                     * a dossier row or a doc claim on the strength of this line.
+                     *
+                     * Guarded because minSdk is 32 and setPriority arrived in 33.
+                     * On 32 the job keeps PRIORITY_DEFAULT, which is what every
+                     * recorded boot above already measured.
+                     *
+                     * DfrEarlyBootProbe deliberately does NOT get this. It is an
+                     * instrument, its series is only comparable to itself, and it
+                     * was never a priority-matched proxy for this job anyway -
+                     * it carries no deadline, so its arrival is governed
+                     * differently from the first JobStore read onwards.
+                     */
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        setPriority(JobInfo.PRIORITY_HIGH)
+                    }
+                }
                 .setExtras(PersistableBundle().apply {
                     putString(EarlyRootPolicy.EXTRA_GENERATION, generation)
                 })
@@ -409,6 +488,192 @@ object DfrEarlyRoot {
             "thermal_headroom=${EarlyRootPolicy.formatHeadroom(thermalHeadroom)}; " +
             "start the FULL reboot within ${REBOOT_WITHIN_MS / 1000}s. The chain will " +
             "run inside the boot animation; a hard reboot is the recovery boundary."
+    }
+
+    /**
+     * Arm now AND record the owner's standing decision to keep arming.
+     *
+     * Order is the whole safety argument, and it is: arm first, record second.
+     *
+     * [arm] is where every refusal lives - qualification, the early-load
+     * allowlist, the thermal gate, the unresolved-incident latch. Writing the
+     * standing record before it would leave a device standing-enabled for a
+     * triple that cannot arm even once, and the row would say ENABLED over a
+     * feature that refuses every boot. So a refused arming records nothing, and
+     * the owner sees the same refusal they would have seen from the button.
+     *
+     * The reverse failure - armed, but the standing record could not be written
+     * - is reported as exactly that and NOT rolled back. The arming is valid and
+     * the owner asked for it; throwing it away because the second write failed
+     * would spend their reboot to keep two files tidy. The row then reads
+     * "armed, not standing-enabled", which is true.
+     */
+    @Synchronized
+    fun enablePersistent(context: Context, alsoSoftReboot: Boolean): String {
+        val armLine = arm(context, alsoSoftReboot)
+        if (EarlyRootPolicy.armOutcome(armLine) != EarlyRootPolicy.ARM_OUTCOME_ARMED) {
+            return armLine + "\nEARLY_ROOT_PERSISTENT=NOT_ENABLED (the arming was" +
+                " refused, so nothing standing was recorded)"
+        }
+        val wallclock = wallclockNow()
+        if (wallclock < 0) {
+            return armLine + "\n[x] EARLY_ROOT_PERSISTENT=NOT_ENABLED (no wallclock" +
+                " reading to date the decision with; this boot is armed)"
+        }
+        /*
+         * Read into a local and checked, even though arm() already refused an
+         * empty one: this is a SECOND read of a value arm() read earlier, and a
+         * blank here would write a record that parsePersistent refuses - so the
+         * owner would be told the device is standing-enabled and the first
+         * re-arm would silently remove it as malformed. Cheap to check, and the
+         * failure it prevents is invisible until the boot that does not run.
+         */
+        val enabledBootId = DfrRootCoordinator.readBootId()
+        if (enabledBootId.isEmpty()) {
+            return armLine + "\n[x] EARLY_ROOT_PERSISTENT=NOT_ENABLED (boot_id" +
+                " unavailable, so the decision cannot be bound to the boot it was" +
+                " taken in; this boot IS armed)"
+        }
+        val record = EarlyRootPolicy.formatPersistent(
+            enabledBootId, AutoRootStore.versionCode(),
+            AutoRootStore.versionName(), KsudStage.pinnedKsudSha256(),
+            AutoRootStore.deviceFingerprint(), alsoSoftReboot, wallclock
+        )
+        val failure = EarlyRootStore.writeEnable(record)
+        if (failure != null) {
+            return armLine + "\n[x] EARLY_ROOT_PERSISTENT=NOT_ENABLED ($failure);" +
+                " this boot IS armed and will run once, but the device will not" +
+                " re-arm itself"
+        }
+        Log.i(TAG, "[DFR][EARLY_ROOT] PERSISTENT_ENABLED soft_reboot=" +
+            (if (alsoSoftReboot) 1 else 0))
+        return armLine + "\n[*] EARLY_ROOT_PERSISTENT=ENABLED soft_reboot=" +
+            (if (alsoSoftReboot) 1 else 0) +
+            "; the device re-arms itself at shutdown until you disable it."
+    }
+
+    /**
+     * Withdraw the standing decision, and the live arming with it.
+     *
+     * Both halves, for the reason [disarm] gives for its own two: leaving one
+     * behind is worse than either, because the row would report one state and
+     * the device would be in the other. The standing record goes FIRST - if the
+     * process dies between the two, what survives is "not standing-enabled, one
+     * arming still live", which spends one more boot and then stops. The reverse
+     * order fails to "disarmed, still standing-enabled", which re-arms itself at
+     * the next shutdown and never stops.
+     *
+     * ## Why this holds the same monitor as [enablePersistent]
+     *
+     * `MainActivity` runs every one of these on its own background thread, so
+     * Arm and Disarm can be in flight at the same time. Without the monitor the
+     * interleaving is: Disarm deletes the standing record, reports WITHDRAWN,
+     * and the enable that was already past its own arming then writes the record
+     * back. The owner is told the device stopped re-arming itself while the file
+     * that drives the re-arm is present - the one report this pair must never
+     * produce, because a withdrawal the device ignores is worse than one that
+     * fails loudly. Serialising them makes the LAST of the two win and makes the
+     * line it prints true of the state on disk.
+     *
+     * [disarm] is not itself synchronised and does not need to be: its callers
+     * here hold this monitor already, and Java monitors are reentrant.
+     */
+    @Synchronized
+    fun disablePersistent(context: Context): String {
+        val recordFailure = EarlyRootStore.deleteEnable()
+        val recordOutcome =
+            if (recordFailure == null) "persistent=WITHDRAWN"
+            else "persistent=STILL_PRESENT ($recordFailure)"
+        val disarmLine = disarm(context)
+        val prefix = if (recordFailure == null) "[*] EARLY_ROOT_PERSISTENT_DISABLED"
+            else "[x] EARLY_ROOT_PERSISTENT_DISABLE_INCOMPLETE"
+        Log.i(TAG, "[DFR][EARLY_ROOT] PERSISTENT_DISABLE $recordOutcome")
+        return "$prefix $recordOutcome\n$disarmLine"
+    }
+
+    /**
+     * The standing enablement's one action: arm this device for the next boot.
+     *
+     * Called from shutdown and from nowhere else (see the class note for why not
+     * from BOOT_COMPLETED). It is a no-op on a device that was never enabled,
+     * which is every device until the owner says otherwise.
+     *
+     * ## What happens when this does not run
+     *
+     * A kernel panic, or any other power loss that runs no orderly shutdown,
+     * ends the boot without a re-arm. A DISCHARGE is not one of those: at the
+     * battery cutoff the platform runs its ordinary shutdown sequence and
+     * `ACTION_SHUTDOWN` is broadcast, which
+     * `DfrBootReceiver.ensureShutdownReceiverRegistered` is registered to
+     * receive - and on a device whose owner does not reboot, that is the only
+     * unattended shutdown there is, so it had better work.
+     *
+     * When nothing does arrive, the next boot finds the arm record
+     * of the PREVIOUS re-arm, whose cycle that boot already claimed, and every
+     * trigger refuses with `EARLY_ROOT_ARM_ALREADY_CLAIMED`. So the standing
+     * enablement degrades to "no early run", not to "an early run nobody
+     * authorised" - which is the direction §2 requires, and it is stated here
+     * because it is the one property of this mechanism a reader is likely to
+     * assume the other way round.
+     *
+     * ## Why the previous cycle's evidence survives it
+     *
+     * [arm] archives the cycle it replaces, so a re-arm moves this boot's
+     * journal and trace to `<path>.prev`. At shutdown that is harmless and
+     * correct - the boot is over - but it does mean the evidence for the last
+     * early run is one suffix away in the NEXT boot. The collectors read both;
+     * see `tools/earlyroot_collect_pass.sh`.
+     */
+    @Synchronized
+    fun rearmForNextBoot(context: Context): String {
+        /*
+         * Read ONCE, into a local, and decide from that one reading.
+         *
+         * The same rule recordPendingIncident() states for the journal: two
+         * reads of a mutable file are two different answers, and the second one
+         * would be the one that decided. Here the consequence is specific - the
+         * soft-reboot option used for the arming would come from a later read
+         * than the identity comparison that authorised it.
+         */
+        val enableRecord = EarlyRootStore.readEnable()
+        val verdict = EarlyRootPolicy.evaluateRearm(
+            enableRecord, EarlyRootStore.readIncident(),
+            AutoRootStore.versionCode(), AutoRootStore.versionName(),
+            KsudStage.pinnedKsudSha256(), AutoRootStore.deviceFingerprint()
+        )
+        if (!verdict.allow) {
+            /*
+             * A void enablement is removed here, by the layer that found it
+             * void. Reporting it and leaving it would mean the next shutdown
+             * re-derives the same verdict for ever, and the owner's row would
+             * keep saying ENABLED - which is the collapse this record exists to
+             * avoid: a standing authorisation that describes nothing.
+             *
+             * A removal that itself fails is reported and not retried. The
+             * identity gate re-derives the same refusal next time, so the
+             * device stays refused; what is lost is the owner's notice, which
+             * is why the log line names both.
+             */
+            var suffix = ""
+            if (verdict.withdraw) {
+                val removal = EarlyRootStore.deleteEnable()
+                suffix = if (removal == null) " (standing enablement WITHDRAWN)"
+                    else " (standing enablement COULD NOT BE WITHDRAWN: $removal;" +
+                        " it refuses on every later re-arm for the same reason)"
+            }
+            Log.i(TAG, "[DFR][EARLY_ROOT] ATTEMPT_REFUSED ${verdict.code}$suffix")
+            return "[x] ${verdict.code}: ${verdict.reason}$suffix"
+        }
+        /*
+         * Non-null by construction: evaluateRearm only allows on a record that
+         * parsed. The elvis is the fail-closed reading of "cannot happen" - a
+         * refactor that makes it happen must not silently authorise a userspace
+         * teardown nobody asked for.
+         */
+        val armLine = arm(context,
+            EarlyRootPolicy.parsePersistent(enableRecord)?.softReboot ?: false)
+        Log.i(TAG, "[DFR][EARLY_ROOT] REARM ${EarlyRootPolicy.armOutcome(armLine)}")
+        return armLine
     }
 
     /**
@@ -577,7 +842,69 @@ object DfrEarlyRoot {
      * established by [arm], which archives the previous cycle - journal, trace
      * and cycle record together - before writing the new arm record.
      */
-    fun armState(context: Context?): String {
+    fun armState(context: Context?): String =
+        persistentState() + "\n" + lastRearmState() + "\n" + armCycleState(context)
+
+    /**
+     * The standing decision, as its own line above the cycle's.
+     *
+     * Two lines rather than one merged verdict, because they answer different
+     * questions and the owner acts on each separately (3.7): "will a reboot now
+     * produce an early run" is the cycle's line, and "will the device keep doing
+     * this" is this one. A single word cannot carry both, and the pair the owner
+     * most needs to see - standing-enabled, cycle already spent - is precisely
+     * the one a merged verdict would hide.
+     */
+    private fun persistentState(): String {
+        val record = EarlyRootStore.readEnable()
+            ?: return "EARLY_ROOT_PERSISTENT=OFF (arming authorises one boot)"
+        if (record == AutoRootPolicy.RECORD_UNREADABLE) {
+            return "EARLY_ROOT_PERSISTENT=UNKNOWN (the standing record exists and" +
+                " cannot be read; re-arming refuses while that is true)"
+        }
+        val p = EarlyRootPolicy.parsePersistent(record)
+            ?: return "EARLY_ROOT_PERSISTENT=MALFORMED (the next re-arm removes it)"
+        return "EARLY_ROOT_PERSISTENT=ON soft_reboot=${if (p.softReboot) 1 else 0}" +
+            " enabled_boot_id=${p.enabledBootId}" +
+            " (re-armed at shutdown; a shutdown that does not run leaves the next" +
+            " boot unarmed, never armed-by-default)"
+    }
+
+    /**
+     * What the LAST re-arm attempt did. Its own line, for 3.7's reason.
+     *
+     * "the standing record is on" and "the last attempt to act on it ended
+     * like THIS" are different facts, and the pair that matters is exactly the
+     * one a merged verdict hides: enabled, and the last attempt refused. Until
+     * this record existed that second half went to logcat, and on 2026-12-23 a
+     * non-dispatch could not be attributed because of it.
+     */
+    private fun lastRearmState(): String {
+        val record = EarlyRootStore.readRearm()
+            ?: return "EARLY_ROOT_LAST_REARM=NONE_RECORDED (no shutdown has" +
+                " attempted a re-arm since this record was introduced)"
+        if (record == AutoRootPolicy.RECORD_UNREADABLE) {
+            return "EARLY_ROOT_LAST_REARM=UNKNOWN (the record exists and cannot" +
+                " be read; the next shutdown refuses the re-arm while that is true)"
+        }
+        val r = EarlyRootPolicy.parseRearmAttempt(record)
+            ?: return "EARLY_ROOT_LAST_REARM=MALFORMED"
+        val head = "EARLY_ROOT_LAST_REARM=${r.outcome} boot_id=${r.rearmBootId}" +
+            " action=${r.action} via=${r.delivery} elapsed_ms=${r.elapsedMs}"
+        return when {
+            /*
+             * PENDING is the shape worth naming rather than rendering as a
+             * state: the attempt began and nothing wrote its end, so the
+             * process did not survive the shutdown it was running in.
+             */
+            r.pending() -> "$head (the attempt began and its outcome was never" +
+                " written; the process did not survive that shutdown)"
+            r.armed() -> head
+            else -> "$head detail=${r.detail}"
+        }
+    }
+
+    private fun armCycleState(context: Context?): String {
         val record = EarlyRootStore.readArm()
             // The constant, not the literal: the thermal refusal tests this
             // prefix to decide whether to warn about a surviving arming, and

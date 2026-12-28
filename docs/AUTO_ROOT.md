@@ -214,6 +214,30 @@ Four facts carry that, and all four are host-tested:
 - the trigger must arrive within `MAX_BOOT_WINDOW_MS` (10 minutes) of kernel boot,
   measured at the broadcast rather than at the poll.
 
+### Reading a `REFUSED` line that is the protection working
+
+Observed 2026-12-19, in a boot where Early Integrated Root had already rooted
+the device:
+
+```text
+[DFR][AUTOROOT] REFUSED Early Integrated Root already reached phase COMPLETE
+in this boot; a hard reboot is the recovery boundary
+```
+
+**That is the correct outcome and not a functional failure.** It is the §3.11
+cross-journal rule: Auto Root read the early path's per-boot journal, saw that
+the chain had already run in this `boot_id`, and declined to run a second native
+chain. The conventional Auto Root journal still names an earlier boot, which is
+also correct — nothing wrote it in this one.
+
+The line is deliberately left as it is. It already names the specific reason
+rather than collapsing it into a generic refusal, which is what AGENTS.md 3.7
+asks of it; renaming a working protection so that it reads more pleasantly is a
+change with no evidence behind it, and the terminology is not what makes a
+reader think something failed — the word `REFUSED` beside a boot that worked is.
+If that is ever changed, it is a wording change only, and the policy that
+produces it stays exactly where it is.
+
 ### What that does not prove
 
 The first three facts only speak for boots this code has stored something about.

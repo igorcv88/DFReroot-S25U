@@ -427,3 +427,45 @@ combined into a chain that never happened — which is precisely what §3.8 of
 If a gate blocked the run, report the refusal as a refusal and say which evidence
 would unblock it. Do not route around it, and do not "fix" it by setting SELinux
 permissive, editing the device's policy, or removing a validation.
+
+## 10. Reading the early-root collectors (corrected 2026-12-19)
+
+Two conclusions these scripts can print are about the **capture** and not about
+the run. Both were wrong in the 2026-12-19 packet, and both are now worded to
+say what they can actually see.
+
+**`00_answer.txt` and the native chain.** The NATIVE CHAIN section used to print
+"no DirtyFrag marks in this buffer — the native chain never reported" whenever
+the filtered logcat held no marks. For boot `099b44dd` it printed exactly that,
+while the durable trace of the same boot carried
+`EARLY_ROOT_NATIVE_PROFILE native_ms=6299 reported=147 kept=147`. The chain
+reported 147 marks; what was missing was their survival in a 128 KiB ring buffer
+that `system_server` saturates in seconds.
+
+Four distinct readings, and only the last is "it never reported":
+
+1. the marks expired from the ring buffer;
+2. the capture missed the buffer or the filter;
+3. the chain ran and reported — answered by `40_trace.txt` in the archive, which
+   the section now names;
+4. the chain never reported.
+
+The collector no longer picks one. **Per-step durations for marks that did not
+survive are not reconstructable and must not be inferred from `native_ms`.**
+
+**The boot-health property block.** Its header said "3.6.2 baseline, no
+userspace teardown", which was true while the early chain could not reach the
+soft reboot and false the moment it could — on 2026-12-19 it printed over a boot
+whose userspace *had* been torn down and rebuilt 37 s in. Those properties are
+the **live** values at collection time. The before/after pair for a boot with a
+chained soft reboot is the `pre_*`/`post_*` half of the soft-reboot health
+record, written by two different pids; the live block is neither half of it.
+`init.svc.bootchecker-bootc` is now printed beside `init.svc.bootchecker`,
+because printing one of the two is what left AGENTS.md 3.6.2's direct read owed.
+
+**The `.prev` records.** With the standing enablement a re-arm at shutdown
+archives the cycle it replaces, so the journal, trace and cycle record of the
+boot that just ran are at `<path>.prev` in the next boot. Both collectors read
+the live and archived names; reading only the live ones would report an absence
+that is a rename — the same defect the wrong `-early-boot-probe` path produced
+on 2026-10-13.

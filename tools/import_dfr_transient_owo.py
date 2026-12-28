@@ -25,11 +25,20 @@ KO = ("android15-6.6_kernelsu-pa3q-S938BXXUCDZIF-OWO-"
       "dfreroot-managerless-review-v3.3.0.ko")
 TARGET = "pa3q-S938BXXUCDZIF"
 KERNEL = "6.6.127-android15-8-p33f4ffe-abogkiS938BXXUCDZIF-4k"
-OLD = "ea71739be0f800d9669491ae77408dd309e86aa569c8447ff869536e7685fa2c"
-OLD_SIZE = "5822240"
+# The predecessor this import replaces: the audited managerless Secure Late-Load
+# daemon from run 43296818818, pinned in f1597e1.
+OLD = "be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96d92514591"
+OLD_SIZE = "5819432"
 META = Path("tools/dzif_owo_profile.json")
 C = Path("app/src/main/jni/target_profile.c")
 KT = Path("app/src/main/java/com/polygraphene/df/reroot/KsudStage.kt")
+# The host test pins the digest independently, as a drift guard, and this tool
+# did not know about it: the 51395669856 import updated the three files above
+# and left the test asserting the predecessor, so run_tests.sh failed with "the
+# DZIF/OWO daemon pins the audited DFR managerless build". That is the guard
+# doing its job, and the fix is to sync the fourth copy rather than delete it -
+# a test that reads its expectation out of the profile asserts nothing.
+TEST_C = Path("tools/tests/test_target_profile.c")
 ASSET = Path("app/src/main/assets/ksud-dzif-owo")
 REQUIRED_MARKERS = (
     b"DFR_RUNTIME=TRANSIENT",
@@ -39,6 +48,17 @@ REQUIRED_MARKERS = (
     b"POST_ROOT_KSU_CONTROL_AFTER_RESTORE",
     b"POST_ROOT_COMPLETE=PASS",
 )
+
+
+def split_c_hex(value):
+    """Render a 64-char digest the way tools/tests/test_target_profile.c does.
+
+    Two adjacent string literals, split at 55 characters, which is where that
+    file's own line length puts the break. A flat hex string does not occur
+    there, so replace_once would refuse the file as unchanged.
+    """
+    require(len(value) == 64, "digest is not 64 hex characters")
+    return '"%s"\n                  "%s"' % (value[:55], value[55:])
 
 
 def digest(data):
@@ -191,6 +211,14 @@ def main():
         text = replace_once(text, OLD, new_hash, str(path))
         text = replace_once(text, OLD_SIZE, str(new_size), str(path))
         candidates[path] = text.encode("utf-8")
+    # The host test spells the digest as two C string literals so the line fits,
+    # so it is not the flat hex replace_once looks for. Same transition, same
+    # single-occurrence requirement, different rendering.
+    text = (ROOT / TEST_C).read_text(encoding="utf-8")
+    text = replace_once(text, split_c_hex(OLD), split_c_hex(new_hash),
+                        str(TEST_C))
+    text = replace_once(text, OLD_SIZE, str(new_size), str(TEST_C))
+    candidates[TEST_C] = text.encode("utf-8")
     candidates[ASSET] = binary
 
     # Validate everything before touching the worktree. The replacements are
@@ -213,7 +241,8 @@ def main():
 
     print(f"IMPORTED {NAME} from run {args.run_id}")
     print(f"  source={build['source_commit']} sha256={new_hash} bytes={new_size}")
-    print("  updated: OWO asset, C profile, Kotlin spec, JSON profile")
+    print("  updated: OWO asset, C profile, Kotlin spec, JSON profile, "
+          "host test pin")
     print("  root validation and other profiles were not relaxed")
     print("Review git diff; commit the new asset and pins together.")
 

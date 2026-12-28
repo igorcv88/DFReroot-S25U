@@ -207,12 +207,19 @@ static void test_target_detection(void) {
      * tools/dzif_owo_profile_binding_audit.py, and the two values here are
      * what stop the RMG daemon (95b2cc36..., 5797976 bytes) from being
      * substituted for it.
+     *
+     * This is a FOURTH copy of the pin, and tools/import_dfr_transient_owo.py
+     * did not know about it: the import updated the C profile, the Kotlin spec
+     * and the JSON and left this one stale, which failed the suite. That is the
+     * guard working, and the tool now syncs this file too - but the assertion
+     * stays spelled out here rather than read from the profile, because a test
+     * that derives its expectation from the thing under test asserts nothing.
      */
     CHECK(DFR_PROFILE_DZIF_OWO.ksud_sha256 != NULL &&
           !strcmp(DFR_PROFILE_DZIF_OWO.ksud_sha256,
-                  "be45782669c199c63666e15bb7abaa68cbb5dc0a741d4486805ee96"
-                  "d92514591") &&
-          DFR_PROFILE_DZIF_OWO.ksud_size == 5819432,
+                  "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e0493"
+                  "7545439db") &&
+          DFR_PROFILE_DZIF_OWO.ksud_size == 5820488,
           "the DZIF/OWO daemon pins the audited DFR managerless build");
 
     /*

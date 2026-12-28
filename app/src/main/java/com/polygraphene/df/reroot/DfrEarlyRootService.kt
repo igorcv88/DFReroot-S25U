@@ -375,8 +375,18 @@ class DfrEarlyRootService : Service() {
          * the number.
          */
         if (result.postRootComplete) {
+            /*
+             * wait_ms and waited_on, because this step used to say only that the
+             * record arrived. It was 398 ms, 986 ms and 1 235 ms across three
+             * boots, and in the last it was the largest item in the chain - but
+             * the pending reasons went to logcat alone, which had rotated by
+             * collection time. A duration with no cause sends the next change
+             * nowhere (AGENTS.md 3.7).
+             */
             trace(bootId, EarlyRootPolicy.STEP_POST_ROOT_COMPLETE,
-                "boot_id=$bootId ksu=${PostRootStatus.EXPECTED_KSU_VERSION}")
+                "boot_id=$bootId ksu=${PostRootStatus.EXPECTED_KSU_VERSION}" +
+                    " wait_ms=${result.postRootWaitMs}" +
+                    " waited_on=${result.postRootWaitProfile}")
         }
         if (result.success) {
             trace(bootId, EarlyRootPolicy.STEP_SELINUX_ENFORCING,
