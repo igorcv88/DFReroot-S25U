@@ -217,9 +217,9 @@ static void test_target_detection(void) {
      */
     CHECK(DFR_PROFILE_DZIF_OWO.ksud_sha256 != NULL &&
           !strcmp(DFR_PROFILE_DZIF_OWO.ksud_sha256,
-                  "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e0493"
-                  "7545439db") &&
-          DFR_PROFILE_DZIF_OWO.ksud_size == 5820488,
+                  "19599ff7adb63f123017fce67e979e49c57a682d0c2242d96bb5359"
+                  "438558ebb") &&
+          DFR_PROFILE_DZIF_OWO.ksud_size == 5826112,
           "the DZIF/OWO daemon pins the audited DFR managerless build");
 
     /*

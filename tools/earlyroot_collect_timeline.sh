@@ -2,6 +2,23 @@
 # Collect ONE early-root boot's TIMELINE and pack it into a single archive.
 #
 #   su -c 'sh /sdcard/Download/earlyroot_collect_timeline.sh'
+#   su -c 'sh /sdcard/Download/earlyroot_collect_timeline.sh --full'
+#
+# By default the archive carries a FILTERED logcat and a reduced jobscheduler
+# dump, not the raw captures. Boot e8146b67 (2026-12-24) shipped 5.1 MB of
+# gzipped logcat (38 MB, 250 000 lines) and a 1.8 MB jobscheduler dump, and
+# every line any analysis of that boot used came from a few tags:
+#   - the dispatching job is NEVER in a post-soft-reboot jobscheduler dump:
+#     the restarted system_server holds no history of it. The dump only speaks
+#     for us when the job did NOT run, so only its header and our own job
+#     blocks are kept;
+#   - the logcat ring had already dropped the first boot's main buffer before
+#     18:38:00.567 - 45 s of capture held mostly the restarted framework. The
+#     lines that decide anything (DFR, ksud/KernelSU, boot milestones,
+#     process lifecycle, crash and rollback paths) fit in ~50 KB gzipped.
+# --full keeps both raw files exactly as before. Use it when a reading needs a
+# tag the filter below does not name: a filter is a hypothesis about what
+# matters, and the raw capture is how to test that hypothesis.
 #
 # Companion to tools/earlyroot_collect_pass.sh, not a replacement: that one is
 # the per-boot evidence packet (panic records, trace, post-root state, the 3.6.2
@@ -24,6 +41,13 @@
 set -u
 PATH=/system/bin:/system/xbin:/vendor/bin
 export PATH
+
+FULL=0
+case "${1:-}" in
+    --full) FULL=1 ;;
+    "")     ;;
+    *)      echo "usage: $0 [--full]"; exit 2 ;;
+esac
 
 TS=$(date +%Y%m%d_%H%M%S)
 DIR=/sdcard/Download/dfr_timeline_$TS
@@ -50,6 +74,7 @@ say "collected_uptime_s=$(awk '{print $1}' /proc/uptime 2>/dev/null)"
 say "uid=$(id -u 2>/dev/null)"
 say "boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 say "version_name=$(getprop ro.build.version.incremental 2>/dev/null)"
+say "full_capture=$FULL"
 say ""
 
 # --- the raw captures ----------------------------------------------------
@@ -98,8 +123,46 @@ grab 10_logcat.txt logcat -d -b all -v threadtime
 # careful logcat date arithmetic.
 grab 12_enhanced_boot_stat.txt cat /proc/enhanced_boot_stat
 grab 13_boot_stat.txt cat /proc/boot_stat
-grab 20_jobscheduler.txt dumpsys jobscheduler
+grab 20_jobscheduler.raw.txt dumpsys jobscheduler
 grab 30_thermalservice.txt dumpsys thermalservice
+# Why a boot was slow before zygote (boot 36e94b66: mount_all --late took
+# 27.8 s against ~0.8 s in every other recorded boot) and how the previous boot
+# ended. The vold fsck lines are also kept by the logcat filter above.
+{
+    for k in sys.boot.reason sys.boot.reason.last ro.boot.bootreason persist.sys.boot.reason.history; do
+        echo "$k=$(getprop $k)"
+    done
+    dumpsys dropbox 2>/dev/null | grep -aE 'SYSTEM_(FSCK|LAST_KMSG|BOOT|RESTART|SHUTDOWN)' | tail -20
+} > "$DIR/31_boot_reason.txt" 2>> "$DIR/_stderr.txt"
+echo "[31_boot_reason.txt exit_status=$?]" >> "$OUT"
+
+# Where the screen the owner calls "Powered by Android" comes from. Three
+# captures show only MAIN (bootsamsung.qmg) and LOOP (bootsamsungloop.qmg) and a
+# hole at type (1), so either a third resource exists or that screen is the last
+# frame the panel kept after SurfaceFlinger stopped composing. This settles it
+# without guessing.
+{
+    ls -l /system/media/*.qmg 2>/dev/null
+    ls -l /system/media/bootanimation*.zip /product/media/*.qmg 2>/dev/null
+    for k in ro.product.bootanim.file ro.bootanim.quiescent.enabled \
+             persist.sys.bootanim.type service.bootanim.exit \
+             init.svc.bootanim; do
+        echo "$k=$(getprop $k)"
+    done
+} > "$DIR/32_bootanim_assets.txt" 2>> "$DIR/_stderr.txt"
+echo "[32_bootanim_assets.txt exit_status=$?]" >> "$OUT"
+
+# Whether the panel was REPROGRAMMED during the teardown, which is the only
+# reading that separates two mechanics producing the same observation: the panel
+# retaining the last composed frame, versus everything having stopped drawing
+# with nobody reprogramming the display. They are operationally identical and
+# mechanically different, and the difference decides whether "which frame
+# freezes" is a variable this chain controls at all.
+{
+    dmesg 2>/dev/null | grep -aiE 'drm|dpu|panel|modeset|blank|vsync|crtc' \
+        | tail -120
+} > "$DIR/33_display_kernel.txt" 2>> "$DIR/_stderr.txt"
+echo "[33_display_kernel.txt exit_status=$?]" >> "$OUT"
 
 # The app's own records. Root-owned, so this script needs su.
 #
@@ -108,13 +171,74 @@ grab 30_thermalservice.txt dumpsys thermalservice
 # shutdown re-arm the journal and trace of the boot that just ran are one suffix
 # away, and reading only the live names would report an absence that is a
 # rename.
-for p in trace arm cycle journal incident enable \
+# `rearm` joined on 2026-12-25 after boot a982437d: the shutdown re-arm writes
+# its own record (EarlyRootStore.REARM_PATH) - when it ran, by which delivery,
+# and its outcome - and no collector read it, so a boot whose job never came
+# could not say whether the shutdown re-arm had even run.
+for p in trace arm cycle journal incident enable rearm \
          trace.prev cycle.prev journal.prev; do
     cat "/data/system/dfreroot-early-root-$p" > "$DIR/40_$p.txt" 2>> "$DIR/_stderr.txt"
     echo "[40_$p.txt exit_status=$?]" >> "$OUT"
 done
 cat /data/system/dfreroot-post-root > "$DIR/41_post_root.txt" 2>> "$DIR/_stderr.txt"
 echo "[41_post_root.txt exit_status=$?]" >> "$OUT"
+
+# --- the reduced jobscheduler dump --------------------------------------
+# Header (Settings, Aconfig flags - where do_not_force_rush_execution_at_boot
+# lives), the pending queue, and only the registered-job blocks that name this
+# package. The COUNT of our blocks is stated, because zero is a reading (the
+# one-shot job was consumed, or the framework restarted since) and must not
+# look like a block the filter lost.
+awk -v pkg='com.polygraphene.df.reroot' '
+    /^CountQuotaTracker:/ { hdr_done = 1 }
+    !hdr_done { print; next }
+    /^Registered [0-9]+ jobs:/ { inreg = 1; print; next }
+    /^Pending queue:/ { flush(); inreg = 0; inpend = 1; print; next }
+    /^Active jobs:/   { inpend = 0 }
+    inpend { print; next }
+    # BOTH header shapes. JobSchedulerService prints `JOB ` then the unique
+    # id: `JOB #u0a211/999:` without a namespace, but ours is namespaced -
+    # `JOB dfr-early-root:1000/1145459282:` - with no `#`. Matching `JOB #`
+    # alone drops our block or glues it to the block of the job before it, which is the
+    # exact defect tools/tests/test_job_probe_extractor.sh already records.
+    inreg && /^[[:space:]]*JOB[[:space:]]/ { flush(); blk = $0 "\n"; next }
+    inreg && /^[A-Za-z]/ { flush(); inreg = 0; next }
+    inreg { if (blk != "") blk = blk $0 "\n"; next }
+    function flush() { if (blk != "" && index(blk, pkg)) { printf "%s", blk; ours++ } blk = "" }
+    END { flush(); printf "\n[dfr] registered job blocks naming %s: %d\n", pkg, ours + 0 }
+    # PersistStats sits at the very end of the dump; kept because a boot whose
+    # job never ran has to be able to say whether persisted jobs were loaded.
+    /^PersistStats:/ { print }
+' "$DIR/20_jobscheduler.raw.txt" > "$DIR/20_jobscheduler.txt" 2>> "$DIR/_stderr.txt"
+echo "[20_jobscheduler.txt exit_status=$? reduced_from_bytes=$(wc -c < "$DIR/20_jobscheduler.raw.txt" 2>/dev/null)]" >> "$OUT"
+
+# --- the persisted job store --------------------------------------------
+# Boot a982437d (2026-12-24) is why: the shutdown re-arm reported
+# schedule_result=1, the next boot never entered the job, and at 36 s the
+# scheduler held no block for this package. "Never restored" and "restored
+# then cancelled" read the same in the dump. The on-disk store separates them
+# when read BEFORE the job would have run or been cancelled: AOSP JobStore
+# writes persisted jobs asynchronously, JOB_PERSIST_DELAY = 2000 ms after the
+# schedule call, so an arm whose process dies sooner is never on disk.
+# That mechanism is a candidate for a982437d, not a finding.
+{
+    for f in /data/system/job/jobs_*.xml /data/system/job/jobs.xml; do
+        [ -e "$f" ] || continue
+        # JobStore writes through Xml.resolveSerializer, which is BINARY XML
+        # (ABX) on current builds: a text grep would count bytes, not jobs.
+        # abx2xml decodes it; a text store passes through cat unchanged.
+        if command -v abx2xml >/dev/null 2>&1 && abx2xml "$f" - > "$DIR/.jobs.xml" 2>/dev/null; then
+            how=abx2xml
+        else
+            cat "$f" > "$DIR/.jobs.xml" 2>/dev/null; how=raw
+        fi
+        n=$(grep -c '<job .*package="com.polygraphene.df.reroot"' "$DIR/.jobs.xml" 2>/dev/null)
+        echo "$f mtime=$(stat -c %Y "$f" 2>/dev/null) decoded=$how jobs_naming_us=${n:-0}"
+        grep '<job .*package="com.polygraphene.df.reroot"' "$DIR/.jobs.xml" 2>/dev/null | cut -c1-400
+        rm -f "$DIR/.jobs.xml"
+    done
+} > "$DIR/43_persisted_jobs.txt" 2>> "$DIR/_stderr.txt"
+echo "[43_persisted_jobs.txt exit_status=$?]" >> "$OUT"
 
 # The soft-reboot records. earlyroot_collect_pass.sh has always fetched these and
 # this collector never did, which boot f8ccd848 made expensive: that run chained
@@ -132,7 +256,19 @@ echo "[41_post_root.txt exit_status=$?]" >> "$OUT"
 # the logcat in this same archive contains no [DFR][SOFT_REBOOT] line at all over
 # a main buffer that covers the whole window - unexplained, and not a reason to
 # skip collecting the record that does survive.
-for p in softreboot-trace softreboot-lock softreboot-health; do
+# `bootanim-hold` is the hold's own record: the boot-health flags when the hold
+# was taken and what the same boot read afterwards, from a different pid. It is
+# written whenever a hold is taken, teardown or not, because a hold can cause a
+# bootchecker_timeout in a boot that dispatched nothing and the soft-reboot
+# health record cannot speak for such a boot.
+#
+# `softreboot-timing` joined on 2026-12-25 with the boot-animation hold. It is
+# the decomposition the paragraph above says the trace cannot give: telemetry,
+# written once before the exec and once if the exec returns, so `complete=0` in
+# a boot that came back means the teardown took the process - which for this
+# operation is the successful case.
+for p in softreboot-trace softreboot-lock softreboot-health softreboot-timing \
+         bootanim-hold; do
     cat "/data/system/dfreroot-$p" > "$DIR/42_${p#softreboot-}.txt" 2>> "$DIR/_stderr.txt"
     echo "[42_${p#softreboot-}.txt exit_status=$?]" >> "$OUT"
 done
@@ -147,6 +283,28 @@ done
 grep -aE 'boot_progress_[a-z_]+|wm_boot_animation_done|sf_stop_bootanim|am_proc_start|am_proc_bound|Process [0-9]+ created for com\.android\.networkstack|NetworkStackClient|finishBooting|DFReroot|DirtyFrag' \
     "$DIR/10_logcat.txt" > "$DIR/11_timeline.txt" 2>> "$DIR/_stderr.txt"
 echo "[11_timeline.txt exit_status=$? lines=$(wc -l < "$DIR/11_timeline.txt" 2>/dev/null)]" >> "$OUT"
+
+# --- the filtered logcat ------------------------------------------------
+# What ships by default in place of the raw capture. Same format-agnostic rule
+# as the timeline: tag names, no punctuation anchor. `beginning of` is kept so
+# the buffer headers survive and the events-buffer check stays answerable from
+# the archive itself. Groups, so a later edit can see what each is for:
+#   our chain     DFReroot DirtyFrag KernelSU ksud ksuinit
+#   milestones    boot_progress_* wm_boot_animation_done sf_stop_bootanim
+#                 wm_set_keyguard_shown KeyguardViewMediator BootAnimation
+#                 LOCKED_BOOT_COMPLETED finishBooting
+#   processes     am_proc_start/bound/died, the networkstack process, Zygote
+#   failures      am_crash am_anr AndroidRuntime DEBUG crash_dump `F libc`
+#                 tombstone Watchdog, kernel oops/panic lines
+#   boot health   PackageWatchdog RescueParty RollbackManager CrashRecovery
+#                 bootchecker
+#   policy        avc denials naming this chain's domains or files
+#   scheduler     any line naming this package, JobStore, the job namespace
+#                 (added after a982437d, whose job never ran and whose
+#                 filtered capture could not say why)
+grep -aE 'beginning of|polygraphene|JobStore|dfr-early-root|DFReroot|DirtyFrag|KernelSU|ksud|ksuinit|boot_progress_[a-z_]+|wm_boot_animation_done|sf_stop_bootanim|wm_set_keyguard_shown|KeyguardViewMediator|BootAnimation|LOCKED_BOOT_COMPLETED|finishBooting|am_proc_(start|bound|died)|Process [0-9]+ created for com\.android\.networkstack|NetworkStackClient|Zygote|am_crash|am_anr|AndroidRuntime|DEBUG *:|crash_dump|F libc|tombstone|Watchdog|Internal error|Kernel panic|Unable to handle kernel|PackageWatchdog|RescueParty|RollbackManager|CrashRecovery|bootchecker|libfs_mgr|fsck|ShutdownThread|ShutdownCheckPoints|REARM|avc: +denied.*(dfreroot|df_reroot|polygraphene|ksu)' \
+    "$DIR/10_logcat.txt" > "$DIR/10_logcat_filtered.txt" 2>> "$DIR/_stderr.txt"
+echo "[10_logcat_filtered.txt exit_status=$? lines=$(wc -l < "$DIR/10_logcat_filtered.txt" 2>/dev/null) of $(wc -l < "$DIR/10_logcat.txt" 2>/dev/null) raw]" >> "$OUT"
 
 # The capture has to PROVE it holds the events buffer rather than be assumed
 # to. A missing buffer and a boot that never logged a milestone look identical
@@ -437,9 +595,14 @@ say "=== thermal at collection ==="
 grep -aE 'Thermal Status|mName=(SKIN|AP)' "$DIR/30_thermalservice.txt" >> "$OUT" 2>/dev/null
 
 # --- one archive ---------------------------------------------------------
-# The whole point: the logcat is gzipped inside the tarball, so a 33 MB capture
-# leaves as a couple of MB and the owner can actually upload it.
-gzip -f "$DIR/10_logcat.txt" 2>> "$DIR/_stderr.txt"
+# Every reading above ran against the RAW files, so the filters change what
+# ships, never what was computed. Without --full the raw files are deleted
+# rather than archived; with it they are kept, the logcat gzipped as before.
+if [ "$FULL" -eq 1 ]; then
+    gzip -f "$DIR/10_logcat.txt" 2>> "$DIR/_stderr.txt"
+else
+    rm -f "$DIR/10_logcat.txt" "$DIR/20_jobscheduler.raw.txt"
+fi
 ARCHIVE=/sdcard/Download/dfr_timeline_$TS.tar.gz
 tar -czf "$ARCHIVE" -C /sdcard/Download "dfr_timeline_$TS" 2>> "$DIR/_stderr.txt"
 RC=$?

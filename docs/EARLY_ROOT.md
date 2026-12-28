@@ -1211,3 +1211,54 @@ list the expensive way:
    and mostly XBL/ABL on 2026-10-12, so it is not a substitute for (2).
 
 `pstore` and `logcat -L` are empty on this firmware and prove nothing.
+
+---
+
+**Owner decision, 2026-12-25 (DZIF OWO, restricted teardown — the CORRECT
+build):** authorize the OWO pair rebuilt with `soft-reboot-keep-sf`, the
+teardown restricted to the zygotes so SurfaceFlinger survives it, for
+`samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUCDZIF_OWOCDZIF:user/release-keys`
+with daemon SHA-256
+`19599ff7adb63f123017fce67e979e49c57a682d0c2242d96bb5359438558ebb`,
+from RMGLabs-Payloads run `51848124660` on source `1636ecb`.
+
+Built with `staging_profile=dfreroot`, `dfr_transient`, `secure_late_load`,
+`managerless_app_grants` and `restricted_teardown`. The first attempt at this
+authorization named `8537418b…`, which was the same patch chain built with
+`staging_profile=rmg`: see the entry below it, and §12.
+
+### What is proven about this pair, and what is not
+
+**The embedded module is byte-identical to the pair with a physical PASS.**
+Both carry `4b8965cdd3c733315c84767d3d26c1f71eaec9071b07d13fa08940bd4fe8731c`.
+That is not taken from a sidecar: the repository pins the daemon and has never
+recorded which module it embeds, so the deflate stream was extracted from the
+`d717d192` asset's own bytes (offset 148488, 3 634 632 bytes) and hashed. The
+build reports the same digest at offset 149128. Nothing about the kernel half,
+SELinux or the root predicates changed.
+
+Note in passing: none of the three `.ko` files committed in RMGLabs-Payloads is
+inside the working daemon. The module `4b8965cd…` was built in a review-only
+run, which by definition commits nothing, so it exists only inside the daemons
+that embed it.
+
+**The daemon carries the DFR contract.** `tools/ksud_contract.py` reads the
+three `/data/system/dfreroot-*` record paths out of the asset and refuses
+either `/data/local/tmp` staging path. The importer refuses before the asset
+reaches the worktree; all three profile audits refuse afterwards.
+
+**The service list it cycles was read off this device.** From its own
+`/system/etc/init/hw/init.zygote64.rc`, committed with digests at
+`RMGLabs-Payloads/kernelsu/evidence/restricted-teardown/device-rc/`. CI fails
+if the declaration and the rc diverge. The three `onrestart` commands that are
+not restarts are reproduced, including the `zygote_kwl` wakelock init holds
+across a zygote restart and never releases.
+
+**No boot has been taken with this pair.** The restricted teardown has never
+run on this device or any device. SurfaceFlinger surviving is a **necessary**
+condition for a single continuous boot animation, never a sufficient one, and
+whether the goal is met is answered by a physical boot and by nothing here.
+
+Both predecessors stay authorized. Withdrawing an authorization the owner gave
+is a decision the owner did not make, and `d717d192` is the entry with a
+physical early-load PASS behind it (boot `099b44dd`).

@@ -52,6 +52,17 @@ class DfrEarlyRootService : Service() {
 
     private val started = AtomicBoolean(false)
 
+    /*
+     * The hold is TAKEN in DfrEarlyRootDispatch, which runs about a second
+     * earlier and is the only half that can still beat the animation's exit
+     * (boot 301262fe: the callback at 14 860 ms, the animation gone at
+     * 14 873 ms). What this half owns is the RELEASE: from here on, every path
+     * that does not dispatch the teardown puts the boot back the way it found
+     * it. Cosmetic either way - it never refuses a run. See
+     * BootAnimationFreeze for what holding it costs.
+     */
+    private val freeze = BootAnimationFreezeController
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -118,12 +129,31 @@ class DfrEarlyRootService : Service() {
     /** One pass: re-derive the gate, claim the boot's single attempt, run once. */
     private fun drive(serviceStartMs: Long, callbackGeneration: String,
                       intentTrigger: String) {
-        val context = applicationContext
         val bootId = DfrRootCoordinator.readBootId()
         if (bootId.isEmpty()) {
             Log.e(TAG, "[DFR][EARLY_ROOT] REFUSED current boot_id unreadable")
             return
         }
+        /*
+         * Idempotent re-entry: the dispatch already holds it. Called anyway so
+         * this path is not silently dependent on the other half having run -
+         * the service can also be reached when the dispatch's own hold was
+         * refused, and a second call then changes nothing.
+         */
+        val holdToken = freeze.hold(bootId)
+        try {
+            driveGated(bootId, serviceStartMs, callbackGeneration, intentTrigger)
+        } finally {
+            if (holdToken != 0 && !freeze.handedOff()) {
+                freeze.release(holdToken, bootId, "no teardown was dispatched")
+            }
+        }
+    }
+
+    /** The gate and the attempt, with the animation already held. */
+    private fun driveGated(bootId: String, serviceStartMs: Long,
+                           callbackGeneration: String, intentTrigger: String) {
+        val context = applicationContext
         val entered = EarlyRootStore.trace(
             bootId, EarlyRootPolicy.STEP_SERVICE_ENTERED, serviceStartMs,
             EarlyRootEnv.bootState(context), "pid=${android.os.Process.myPid()}"
@@ -406,6 +436,10 @@ class DfrEarlyRootService : Service() {
         }
         // Persist and dispatch the optional chain before offering a manual action.
         val chainedSoftReboot = chainSoftReboot(context, bootId, result.success)
+        if (chainedSoftReboot) {
+            // From here the release belongs to the restarted framework's WMS.
+            freeze.markHandedOff()
+        }
         try {
             RootNotifier.notifyRunVerdict(context, result, "earlyroot",
                 offerApplyModules = !chainedSoftReboot)
@@ -490,6 +524,15 @@ class DfrEarlyRootService : Service() {
                 Intent(context, DfrSoftRebootReceiver::class.java)
                     .setAction(DfrSoftRebootReceiver.ACTION_APPLY_MODULES)
                     .putExtra(RootNotifier.EXTRA_BOOT_ID, bootId)
+                    /*
+                     * When the handoff left. The receiver cannot derive it:
+                     * broadcast delivery to a receiver in this same process is
+                     * still a trip through AMS, and that trip is one of the
+                     * intervals the phase record decomposes. Telemetry only -
+                     * no gate reads it, and its absence changes nothing.
+                     */
+                    .putExtra(DfrSoftRebootReceiver.EXTRA_SENT_MS,
+                        EarlyRootEnv.monotonicNow())
             )
             Log.i(TAG, "[DFR][EARLY_ROOT] SOFT_REBOOT_CHAIN=$verdict boot_id=$bootId" +
                 " (dispatched to DfrSoftRebootReceiver, which re-derives every gate)")

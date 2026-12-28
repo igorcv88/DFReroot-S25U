@@ -2147,3 +2147,1059 @@ settled here:
 So this is recorded as a measured answer to a question the code already asked,
 and as the strongest remaining candidate for the post-root half - not as an
 approved change. It belongs to RMGLabs-Payloads, not to this repository.
+
+## Boot `e8146b67` (2026-12-24 18:37): first boot on `PRIORITY_HIGH`, ~3 s of lock screen
+
+Build `2.0.46-dzif-ci.117` (CI run 117, head `ac38b39`, which contains
+`17293fd`, so the dispatching job asked for `PRIORITY_HIGH`). Chain complete:
+`cycle CLAIMED`, `journal phase=COMPLETE`, `attempts=1`, `native_started=1`,
+`POST_ROOT_COMPLETE`, `transport_fix=kdp-cred-1`, SELinux Enforcing. The owner
+reported ~3 s of lock screen.
+
+Clock mapping: the restarted framework logged `LOCKED_BOOT_COMPLETED`
+`elapsed_ms=37714` at wall 18:38:18.028, so ktime 0 = 18:37:40.314. Wall-clock
+rows below are converted with that one anchor (a few ms of error).
+
+| boundary | ktime ms | source |
+|---|---|---|
+| AMS ready | 15 272 | `enhanced_boot_stat` |
+| `JOB_ENTERED` | **17 139** | trace — later than every prior arrival (14 470 – 17 127) |
+| `NATIVE_RETURNED` | 18 330 | trace; native 615 ms, `TRIG ok i=0 t_ms=60` |
+| `wm_boot_animation_done` | 18 635 | `enhanced_boot_stat` |
+| firmware bootcomplete | 19 102 | `enhanced_boot_stat` |
+| `POST_ROOT_COMPLETE` | 19 690 | trace; `pre_closeout_ms=1287`, app waited 1 315 |
+| `CHAIN_SOFT_REBOOT` | 19 728 | trace |
+| first receiver log line (`DFR_SU_STEP=OK`) | ~20 273 | logcat 18:38:00.587 |
+| ksud `command: SoftReboot` | ~20 607 | logcat 18:38:00.921 |
+| `EXEC_OUTCOME=RETURNED` | ~20 642 | logcat 18:38:00.956 |
+| `zygisk_lsposed/emulated-soft-reboot.sh` exec | ~20 658 | logcat 18:38:00.972 |
+| ksud `init_event: stop` (framework teardown) | ~21 123 | logcat 18:38:01.437 |
+
+Readings, measured:
+
+- **Arrival.** `PRIORITY_HIGH` did not produce an early callback in this boot.
+  Relative to AMS ready the entry was 1 867 ms, against 2 042 and 1 968 in the
+  earlier reference boots, so the absolute lateness here is mostly a late AMS
+  ready. One boot; the prior spread already covers it. Nothing is promoted.
+- **Post-root, 1 287 ms**, against 1 546 in `81578ec8`. Its run-1 module
+  sepolicy timings are **not recoverable**: the main logcat buffer in this
+  capture begins at 18:38:00.567, after the late-load run.
+- **Run 2 module sepolicy, second sample:** `zygisksu` 01.724→01.811 = 87 ms,
+  `zygisk_lsposed` 01.812→01.895 = 83 ms, **170 ms** total, against 177 ms in
+  `81578ec8`. Two samples now agree for run 2. Run 1 still has one (530 ms), so
+  the 3x gap is still not a property.
+- **Dispatch to teardown, ~1 395 ms — not decomposed in any earlier record.**
+  From `CHAIN_SOFT_REBOOT` to ksud's `stop`:
+  - ~545 ms from the dispatch to the receiver's first log line (the broadcast
+    hand-off and the first root transport). The main-buffer lines that would
+    split it fell before 18:38:00.567 and are gone, and the soft-reboot trace
+    is single-slot. **Unattributed.**
+  - ~334 ms from that line to ksud's `SoftReboot` command: precheck/digest,
+    the pre-exec boot-health record, the second transport.
+  - ~516 ms inside ksud before `stop`, of which ≤ 465 ms lies between the exec
+    of `zygisk_lsposed/emulated-soft-reboot.sh` and `stop`. Whether that script
+    is the cost or only the last line before it has **not been read**.
+
+What this changes about the plan, stated as a hypothesis: the deferral
+candidate above attacks ≤ 530 ms of post-root; this interval is ~1.4 s and sits
+on the same visible path, after the chain has finished. It has one sample and
+its largest part is unattributed. The next step is to make it attributable — a
+durable multi-phase timing record across the receiver, or a capture that keeps
+those main-buffer lines — not to change it.
+
+## Boot `93e2e678` (2026-12-24 19:59), and the dispatch that is now the critical path
+
+Build `2.0.46-dzif-ci.122`, standing enablement, armed at shutdown of
+`4b1124fe`. First archive from the filtered collector: 97 KB, 3 178 of 244 886
+logcat lines kept. Complete chain, SELinux Enforcing, boot health converged after
+the restart, no rollback. Auto Root is opted in: both of its triggers refused
+with `Early Integrated Root already reached phase COMPLETE`, not `OPTED_OUT`.
+
+| boundary | `93e2e678` | `e8146b67` |
+|---|---|---|
+| AMS ready | 14 825 | 15 272 |
+| `JOB_ENTERED` | 16 945 | 17 139 |
+| `BEFORE_NATIVE` | 17 545 | 17 714 |
+| `wm_boot_animation_done` | 18 398 | 18 629 |
+| firmware bootcomplete | 18 992 | 19 102 |
+| `NATIVE_RETURNED` | 19 081 (native 1 535) | 18 330 (native 615) |
+| `POST_ROOT_COMPLETE` | 19 208 (app waited 81) | 19 690 (app waited 1 315) |
+| `CHAIN_SOFT_REBOOT` | 19 246 | 19 728 |
+| restarted framework `boot_progress_start` | 21 894 | 22 421 |
+
+Readings:
+
+- **Native 1 535 ms is a poll quantum, and it did not delay the dispatch.**
+  `TRIG ok i=0 t_ms=1060 polls=1`: the first fire claimed `/dev/df` but the
+  helper marker was not yet present at 60 ms, so the loop entered its poll
+  phase, which sleeps `kPollUs` twice (1 000 ms) per round (`exp.c`). Post-root
+  reports `total_ms=1047` and completed at 19 208, which places ksud's start near
+  18 161, about 616 ms after `BEFORE_NATIVE` - the same position as in boots
+  whose native returned at ~600 ms. That placement is inferred from
+  `total_ms`, not from a ksud log line (the main buffer begins at 20:00:12.7,
+  after the restart). If it holds, the native return was not on the critical
+  path: BEFORE_NATIVE to POST_ROOT_COMPLETE was 1 663 ms here against 1 976 and
+  1 733 (`4b1124fe`).
+- **Arrival on `PRIORITY_HIGH`, three samples: 17 139, 18 873 (`4b1124fe`),
+  16 945.** All three sit at or above the top of the earlier range
+  (14 470 - 17 127). No sign of an improvement. Not conclusive either way.
+- **A collection-independent exposure bound.** The two `boot_progress_start` and
+  `wm_boot_animation_done` events survive in the events buffer when the main
+  buffer has rotated. Restarted-framework start minus first animation end:
+  **3 496 ms** here, **3 792 ms** in `e8146b67`. Dispatch to restarted
+  `boot_progress_start`: 2 648 and 2 693 ms - stable across the two boots, and
+  larger than everything before it in either.
+- **The early boot-health read §3.6.2 called owed.** Pre-exec read at
+  19 391 ms: `init.svc.bootchecker=running`, `init.svc.bootchecker-bootc` absent,
+  `dev.platform_bootcomplete` absent. Post: both stopped, both flags seen,
+  converged. One clean early dispatch with the watchdog live; it says nothing
+  about a run that rolls back.
+- **The dispatch interval is still not decomposed.** Collected at 116 s, the
+  main buffer had again rotated past it. A collector cannot recover it reliably;
+  only a durable per-phase record written by the receiver can.
+
+## Boot `a982437d` (2026-12-24 20:12, cold device): the early job never ran
+
+Shutdown re-arm of `93e2e678` wrote `EARLY_ROOT_ARMED` with
+`schedule_result=1` at wall 01:12:31.6Z; this boot started about 01:12:45Z. The
+boot was the fastest on record (cold: AMS ready 12 212, animation end 15 634,
+firmware bootcomplete 15 846). No `EARLY_ROOT_JOB_ENTERED` was ever written. The
+locked-boot trigger arrived at 16 643, found `sys.boot_completed=1`, and refused
+`EARLY_ROOT_BOOT_ALREADY_COMPLETED` (cycle `BOUND`, `claim_elapsed_ms=-1`). Auto
+Root then rooted the boot: post-root `total_ms=582`, against 1 047 – 1 546 in
+the warm boots. At collection (35.9 s) the scheduler held **no** registered job
+block for this package.
+
+What is not known: whether the job was never restored or was restored and
+removed. The filtered capture kept no scheduler lines. Read from AOSP: `JobStore`
+persists asynchronously, `JOB_PERSIST_DELAY = 2000L` after the schedule call,
+and `JobSchedulerService` has no shutdown flush. A re-arm whose `system_server`
+dies within 2 s of `schedule()` would therefore never reach disk. That fits this
+boot and is **a candidate, not a finding**: the Samsung build was not read, and
+the earlier shutdown re-arms that did run are not timed against it. The
+collector now archives the on-disk job store, `PersistStats` and the scheduler's
+lines for this package, so the next such boot can tell the two apart.
+
+Even on time, the structure would not have fitted. AMS ready to dispatch measured
+4 421 ms (`93e2e678`) and 4 456 ms (`e8146b67`), against an AMS-to-animation-end
+window of 3 422 ms here.
+
+### 2026-12-25: the shutdown re-arm now waits for the job store (owner decision)
+
+The owner approved one change for the a982437d candidate: after an ARMED
+shutdown re-arm, `DfrBootReceiver.awaitJobPersisted` holds the shutdown
+broadcast, at most `EarlyRootPolicy.PERSIST_WAIT_BUDGET_MS` = 3 000 ms, until the
+arming's 128-bit generation appears in a `/data/system/job/jobs*.xml` file.
+The re-arm stays at shutdown (§3.11). No gate changed.
+
+Grounds, read from AOSP source:
+
+- `JobStore.JOB_PERSIST_DELAY = 2000L`: `schedule()` only posts the write, on
+  `IoThread`, 2 s later. `JobSchedulerService` has no shutdown flush.
+- `ShutdownThread` sends `ACTION_SHUTDOWN` with a completion callback and waits
+  `MAX_BROADCAST_TIME` = 10 000 ms for it before `am.shutdown()`. A receiver that
+  returns at once lets the shutdown continue inside the 2 s window.
+
+Not established. The Samsung build is unread, and the mechanism is a candidate
+for a982437d, not a finding. The re-arm record now carries
+`persist=CONFIRMED|UNCONFIRMED|UNCHECKABLE` and `persist_wait_ms`, so every
+shutdown measures it:
+
+| reading after the next boot | meaning |
+|---|---|
+| `CONFIRMED`, `persist_wait_ms` ≈ 2 000, early run happened | the delay is real and the wait covered it |
+| `CONFIRMED` and still no early run | the job reached disk; the loss is elsewhere (restore or removal at boot) |
+| `UNCONFIRMED`, early run happened | the detector is wrong (store format does not carry extras as plain bytes); the record is not evidence |
+| `UNCONFIRMED`, no early run | consistent with a write that never landed within 3 s |
+
+Cost: up to 3 s of shutdown, on system_server's main looper, only when the
+re-arm armed. The job store writes on `IoThread`, so this wait cannot block the
+write it waits for.
+
+### Boot 36e94b66 (2026-12-24): first boot after the persistence wait
+
+- Shutdown re-arm of boot 08293447: `outcome=ARMED persist=CONFIRMED
+  persist_wait_ms=1643`. The job store write landed 1.6 s after the arm.
+- The early job ran: entered 46 398, native 47 006 -> 47 549, post-root 48 535,
+  soft reboot dispatched 48 547, SELinux Enforcing, journal COMPLETE.
+- The whole boot was ~27 s late: `mount_all /vendor/etc/fstab.qcom --late`
+  (the /data mount) took 27 823 ms against 701-937 ms in the three earlier
+  captures. Cause not recorded: the collector dropped vold's fsck lines. Fixed
+  in the collector (fsck/libfs_mgr lines, boot reason properties, DropBox
+  SYSTEM_FSCK/LAST_KMSG listing in 31_boot_reason.txt).
+
+Chain position against the boot animation, three early runs:
+
+| boot | ams_ready | job entered | sf_stop_bootanim | dispatch | dispatch - anim end |
+|---|---|---|---|---|---|
+| e8146b67 | 15 265 | 17 139 | 18 627 | 19 728 | +1 101 |
+| 93e2e678 | 14 819 | 16 945 | 18 391 | 19 246 | +855 |
+| 36e94b66 | 44 592 | 46 398 | 47 982 | 48 547 | +565 |
+
+The job arrives 1.8-2.1 s after AMS ready and 1.4-1.6 s before the animation
+ends in all three, including the 27 s late boot. Job to dispatch is 2.1-2.6 s
+and dispatch to framework teardown about 1.4 s, so the lock screen is visible
+for roughly 2-2.5 s. In all three boots the native step had already returned
+(root available) BEFORE the animation ended.
+
+### 2026-12-25: holding the boot animation across the teardown (owner decision)
+
+The owner authorised holding the boot animation, on the stated premise that it
+"will not cause a block", and then required that premise be checked against
+Samsung's bootchecker rather than assumed - the third question an earlier draft
+of this change had not asked.
+
+**What was read, in AOSP source, before the code was written:**
+
+`WindowManagerService.performEnableScreen()` runs, in this order: set
+`service.bootanim.exit=1` if `!mBootAnimationStopped`; return early while
+`checkBootAnimationCompleteLocked()` sees `init.svc.bootanim == running`
+(re-posting every 50 ms); then `mActivityManager.bootAnimationComplete()`.
+`ActivityManagerService.bootAnimationComplete()` reaches `finishBooting()`,
+which sets `sys.boot_completed=1` AND `dev.bootcomplete=1`.
+
+So a running boot animation **does** hold back `dev.bootcomplete`, which is the
+property §3.6.2 records Samsung's `dev.platform_bootcomplete` restore as being
+keyed on - the region of the two unexplained
+`reboot,rollback_staged_install(bootchecker_timeout)` reboots. The premise was
+not free.
+
+**Why the hold does not sit on it:** the restarted framework's `system_server`
+is a new process with `mBootAnimationStopped == false`, so its first
+`performEnableScreen` sets the exit property itself *before* it checks. The hold
+is therefore cleared by the restarted framework, not waited out, and what
+remains between that write and `finishBooting()` is the service's own exit
+latency - one 50 ms poll in `BootAnimation.cpp`'s `checkExit()` plus teardown -
+which every ordinary boot on this device already pays.
+
+**Not established:** that Samsung's WMS matches AOSP here, and that a restarted
+framework which never reaches `performEnableScreen` is survivable. The second is
+not, hold or no hold: a framework that never declares boot complete is the
+rollback condition itself. What the hold adds in that case is that the failure
+is hidden behind an animation for 45 s instead of behind a lock screen, and the
+trace says which happened.
+
+The 45 s watchdog is armed in the same shell **before** the hold and detached
+with `setsid`, so the teardown cannot take it. Its real case is the teardown
+that never happens: the old framework has `mDisplayEnabled == true`, so
+`performEnableScreen` returns at its first line and nothing would clear the flag
+again. That boot also never restarted zygote, so bootchecker has nothing
+pending.
+
+No verdict refuses anything, and `releaseBootAnimation` takes the hold down at
+once on a policy refusal or an exec that returns.
+
+### The soft-reboot phase record, reinstated
+
+Withdrawn on the strength of the three-boot table above and reinstated the same
+day, correctly: the trace is single-slot, so only `phase=EXEC_RETURNED` survives
+a dispatch, and dispatch-to-restart - the exact interval the hold changes - had
+nothing decomposing it. `/data/system/dfreroot-softreboot-timing` carries
+`sent_ms`, `received_ms`, `thread_ms`, `transport_ready_ms`,
+`probe_returned_ms`, `bootanim_hold_start_ms`, `bootanim_hold_done_ms`,
+`claimed_ms`, `exec_start_ms`, `exec_returned_ms`.
+
+It is telemetry and must stay telemetry: it refuses nothing, its write failure
+is logged and dropped, and `tools/profile_binding_audit.py` fails if any policy
+file reads it. The trace keeps the power to refuse; a measurement does not get
+it.
+
+### Reading note on boot 36e94b66
+
+That boot's `/data` mount took 27.8 s, so every absolute timestamp in it is
+shifted. It is evidence that the job fired after a CONFIRMED persistence and
+evidence about the chain's own internal intervals. It is **not** a sample for
+the boot-animation question, whose quantity is the gap between the scheduler's
+hand-off and `sf_stop_bootanim`, and whose other two samples come from ordinary
+boots.
+
+### Boot 92038a97 (2026-12-24): the hold works, and its release defeated it
+
+First physical run of the boot-animation hold and of the phase record.
+
+**The hold itself: PASS.** `BOOTANIM_HOLD=HELD rc=0`. SELinux Enforcing did not
+refuse `setprop service.bootanim.exit 0` or `setprop ctl.start bootanim` from
+the chain's own root shell, which was the open question.
+
+**The defect, measured rather than reasoned.** The release ran 252 ms later:
+
+```
+22:14:32.841 BOOTANIM_HOLD=HELD rc=0
+22:14:33.093 BOOTANIM_RELEASE=DONE (exec returned rc=0)
+```
+
+ksud daemonises, returns 0 and tears userspace down **afterwards**, so rc=0 is
+the successful dispatch, not evidence that the teardown did not happen. The
+first draft released on every exec return, on the premise that a surviving
+process means no teardown. The animation was therefore taken down immediately
+before the teardown it existed to cover: net effect zero. Fixed to release only
+on `rc != 0`, with an audit guard naming this boot.
+
+**What the hold would have covered**, from this boot's own clocks:
+
+| event | elapsed ms |
+|---|---|
+| job entered | 15 465 |
+| native returned | 16 913 |
+| `sf_stop_bootanim` (first boot) | 16 939 |
+| post-root complete | 18 206 |
+| hold taken | 19 247 |
+| exec | 19 260 |
+| restarted `boot_progress_start` | 20 964 |
+| restarted `boot_progress_enable_screen` | 33 341 |
+| restarted `sf_stop_bootanim` | 36 572 |
+
+19 247 -> 36 572 is 17.3 s with nothing of ours on screen. That is the interval
+the hold covers once it is not released, and it is far longer than the 2-2.5 s
+the three earlier boots suggested: this boot's restart took 15.6 s from
+`boot_progress_start` to the restarted animation being dismissed.
+
+The 45 s watchdog therefore has 2.6x the observed need, not the 20x the earlier
+table implied. One sample.
+
+**Also in this capture, and unexplained:** `sys.rescue_boot_count=2` and
+`crashrecovery.rescue_boot_count=2`. The collector first read these in this
+boot, so there is no baseline and nothing here says when they were incremented.
+No RescueParty or rollback line appears in this boot's log,
+`post_crash_recovery_seen=0`, and `dumpsys dropbox` lists only `_RP` (ordinary
+reboot) entries with one `SYSTEM_FSCK` at 20:54:30 - which is the 27.8 s mount
+of boot 36e94b66, now attributed. Watch the counters across the next boots
+before reading anything into them.
+
+### Boot a0c89bba (2026-12-25): the hold survives the teardown — PASS
+
+Second physical run, with the release restricted to a failed exec.
+
+```
+10:03:01.806  BOOTANIM_HOLD=HELD rc=0
+```
+
+and no `BOOTANIM_RELEASE` anywhere in the log; the trace's last phase is
+`EXEC_RETURNED rc=0`. The hold outlived the teardown, which is what boot
+92038a97 proved it had to do.
+
+| event | elapsed ms |
+|---|---|
+| job entered | 14 615 |
+| native returned | 15 857 |
+| `sf_stop_bootanim` (first boot) | 15 886 |
+| post-root complete | 17 204 |
+| chain dispatched | 17 220 |
+| probe returned / hold issued | 17 658 |
+| hold verified | 18 254 |
+| exec | 18 260 |
+| restarted `boot_progress_start` | 20 028 |
+| restarted `boot_progress_ams_ready` | 28 892 |
+| restarted `boot_progress_enable_screen` | 32 134 |
+| restarted `sf_stop_bootanim` | 34 541 |
+
+**What changed, measured:** the uncovered window went from 15 886 -> 34 541
+(18.7 s, boot 92038a97's shape) to 15 886 -> ~17 700 (about 1.8 s). The
+`setprop` pair runs at the start of the hold command; the 596 ms between
+`bootanim_hold_start_ms` and `bootanim_hold_done_ms` is mostly the deliberate
+`sleep 0.4` before reading `init.svc.bootanim` back, which is verification, not
+hold latency.
+
+**The residual 1.8 s is structural.** The first animation ends at 15 886 and
+root does not exist until `NATIVE_RETURNED` at 15 857 / `POST_ROOT_COMPLETE` at
+17 204, so nothing can hold the animation before it ends. Moving the hold into
+the early service would buy ~0.5 s at the price of a second grant.
+
+**The bootchecker region, as read after the fact:** `post_dev_bootcomplete=1`,
+`post_dev_platform_bootcomplete=1`, `post_crash_recovery_seen=0`, no
+RescueParty or rollback line, and `enable_screen -> sf_stop_bootanim` in the
+restarted boot is 2 407 ms against 3 231 ms in boot 92038a97, which had no hold
+to clear. The hold did not measurably delay the restarted framework's
+boot-complete handshake, which is what the AOSP reading predicted. Two samples,
+one each side.
+
+`sys.rescue_boot_count` and `crashrecovery.rescue_boot_count` both still read 2,
+unchanged from boot 92038a97, so neither of these runs incremented them.
+
+### 2026-12-25, same day: the hold is REMOVED. The premise was wrong.
+
+The owner described what the screen actually did - full Samsung animation, lock
+screen, back to the Samsung animation from the start, lock screen again,
+animation again - and the `BootAnimation` lines in the two captures say why.
+They were in the archive the whole time and the earlier entries in this file
+reasoned from `sf_stop_bootanim` timestamps without reading them. That tag is
+written by `SurfaceFlinger::bootFinished()` whether or not an animation was
+running, so it never said what was on screen.
+
+Boot a0c89bba, three `bootanimation` processes:
+
+| pid | from | to | what it is |
+|---|---|---|---|
+| 2556 | boot | 10:02:59.393 | the boot's own animation; WMS set exit=1 |
+| 6186 | 10:03:01.506 | 10:03:02.468 | OUR hold. Killed by `SurfaceFlinger died, exiting...` |
+| 6784 | 10:03:03.352 | 10:03:18.045 | the RESTARTED framework's own animation |
+
+Three findings, each fatal to the approach on its own:
+
+1. **The teardown kills SurfaceFlinger.** `D BootAnimation: SurfaceFlinger
+   died, exiting...` - so no boot animation can span the restart. Continuity
+   across the teardown is impossible through this mechanism, whatever is held
+   and whenever.
+2. **The restart already has its own animation.** pid 6784 covers
+   10:03:03.352 -> 10:03:18.045 unaided, and pid 6801 did the same in boot
+   92038a97 before any of this existed. There was never a 17 s lock screen
+   during the restart; that number came from reading `sf_stop_bootanim` as if it
+   proved an animation.
+3. **There is no root while the animations that matter are playing.** The
+   owner's own point, and the measurement agrees: the first animation exits at
+   15 886 ms and `NATIVE_RETURNED` is 15 857 ms - 29 ms earlier, with no root
+   shell for another 1.8 s. Nothing can hold an animation that has already
+   exited, and winning the race against WMS's `exit=1` would need a root shell
+   before the animation's next poll.
+
+**What the hold actually did:** replaced ~1 s of the gap with a third animation
+cycle restarted from frame 0 and then killed, which is the flicker the owner
+saw. The animation cannot be resumed; `ctl.start bootanim` always begins at
+`bootsamsung.qmg` (MAIN) and there is no way to select a later part - the
+service plays MAIN then `bootsamsungloop.qmg` (LOOP) on its own.
+
+**The real window, now correctly measured.** Boot 92038a97, with no effective
+hold: the first animation ends at 16 939 and the restart's animation starts at
+~20 752. That is **3.8 s**, and it is the whole of what the owner sees. Its
+composition: post-root 1.35 s (ksud's own `total_ms`), dispatch to exec 1.04 s
+(transport prepare 0.44 s, batched grant, claim), then SurfaceFlinger's death
+and the restart reaching its animation ~0.9 s later. Removing the hold also
+removes its 0.6 s.
+
+So the lever is the chain's own latency between `NATIVE_RETURNED` and the
+teardown, not the animation. `BootAnimationHold` is deleted and
+`tools/profile_binding_audit.py` fails if a shipped source writes
+`service.bootanim.exit` or starts the service again - reading the animation's
+state stays allowed, because that is a pre-existing gate at the point of no
+return. The phase record stays: it is what measures the 3.8 s.
+
+### 2026-12-25: the hold, rebuilt from the owner's observation
+
+The removal above was right about the first attempt and wrong about what to do
+next. Three things arrived after it, two from the owner and one from reading
+the primary sources, and together they name a different mechanism.
+
+**1. The review of the removal.** `D BootAnimation: SurfaceFlinger died,
+exiting...` is BootAnimation reporting a LOST CONNECTION; it does not prove
+SurfaceFlinger died. The conclusion survives for another reason, read in
+`system/core/toolbox/start.cpp`:
+
+```c
+static void ControlDefaultServices(bool start) {
+    std::vector<std::string> services = {
+        "netd", "surfaceflinger", "audioserver", "zygote",
+    };
+```
+
+A bare `stop` stops those four BY NAME, plus `zygote_secondary` unless
+`ro.zygote` is single-arch. `surfaceflinger.rc` is `class core animation`, not
+`main`, so a class-based reading would have concluded the opposite. The shipped
+daemon uses the bare form: strings in
+`ksud-pa3q-S938BXXUCDZIF-OWO-managerless-review-v3.3.0`
+(sha256 95b2cc36...81d8a5) are `emulating soft_reboot!emulated-soft-reboot`,
+`stop failed`, `post-fs-data`, `start failed`, `930s`, `timeout`.
+
+**2. The owner's report, which is the mechanism.** On the rare boots where
+post-root finished BEFORE the boot's own animation exited, the screen froze on
+the frame it was showing, stayed frozen through the teardown, and the lock
+screen then appeared exactly once. Nothing held it. When SurfaceFlinger stops
+composing, the panel keeps scanning out the last frame it was given - which is
+also why a crashed SurfaceFlinger shows a frozen screen rather than a black one.
+
+So the frozen frame is whatever was last composed, and the single variable that
+separates "one lock screen" from the cycle the owner saw is whether the teardown
+begins before the running animation exits. In boot a0c89bba that deadline was
+15 886 ms. `NATIVE_RETURNED` was 15 857 ms - 29 ms inside it - and the teardown
+began at 18 260 ms, 2.4 s outside.
+
+**3. Where "Powered by Android" comes from does not have to be found for
+this.** Three captures load only `/system/media/bootsamsung.qmg` (MAIN) and
+`bootsamsungloop.qmg` (LOOP), with a hole at animation type (1); a hole in an
+enum is not evidence of a resource. Whatever draws that screen draws it before
+the teardown, and the frozen frame is whatever was last composed, so the lever
+is the same either way. `tools/earlyroot_collect_timeline.sh` now archives
+`32_bootanim_assets.txt` (the `.qmg` listing and the bootanim properties) so the
+question is answered from the device rather than argued.
+
+**The correction, and why it is not the removed hold under another name.** AOSP
+policy, `system/sepolicy/private`:
+
+```
+service.bootanim.exit   u:object_r:bootanim_system_prop:s0 exact int
+ctl.bootanim            u:object_r:ctl_bootanim_prop:s0
+system_server.te:   set_prop(system_server, bootanim_system_prop)
+surfaceflinger.te:  set_prop(surfaceflinger, ctl_bootanim_prop)
+```
+
+This app declares `android:process="system"`, so it may write
+`service.bootanim.exit` itself - no root, no shell, no `ctl.start`. It may NOT
+write `ctl.bootanim`: starting the service is SurfaceFlinger's. The removed
+version did exactly the half policy does not grant, which is why it needed a
+root shell and why it replayed the intro from frame 0.
+
+`BootAnimationFreezeController` therefore keeps the animation that is ALREADY
+running alive, from `DfrEarlyRootService` at dispatch - before the readiness
+sweep and before the policy, because the hold has to precede the thing it holds.
+The write repeats every 300 ms: WindowManagerService's own write of 1 lands
+AFTER the hold begins (15.9 s against a 14.8 s dispatch), and Samsung's
+BootAnimation re-reads the property about every 840 ms, so a single write would
+be overwritten.
+
+**What it costs, stated here rather than discovered later.** WMS will not call
+`bootAnimationComplete()` while `init.svc.bootanim` is running, and that call is
+what reaches `finishBooting()`, which sets `sys.boot_completed` AND
+`dev.bootcomplete`. While the hold is up this boot has not completed as far as
+the firmware is concerned - the region 3.6.2 describes, where this device has
+two unexplained `rollback_staged_install(bootchecker_timeout)` reboots. Three
+properties bound it, and none of them is an argument that it is safe:
+
+1. 40 s ceiling in the holding process;
+2. every path that does not dispatch the teardown releases it, in a `finally`,
+   with the same root-free write - so unlike the removed version's release it
+   cannot fail for want of a root shell;
+3. the holder IS `system_server`, so its death restarts the framework and the
+   new WMS writes 1 itself. No state leaves the animation up forever.
+
+It also means Auto Root cannot fire while a hold is up, since `AutoRootPolicy`
+requires `sys.boot_completed`. That is correct rather than incidental: the hold
+only exists on a boot where the early path is running, and if the early path
+refuses, the release restores the ordinary boot and Auto Root's own trigger with
+it.
+
+**The precedent, and its exact weight.** The owner's rare good boots already
+tore userspace down before this boot completed, and none of them rolled back.
+That is precedent on this device for the state the hold creates. It is not
+proof: those runs held nothing and were short, and the two rollbacks have no
+established cause. The hold is cosmetic by construction -
+`tools/profile_binding_audit.py` fails if any policy consumes it - so a run is
+never permitted or refused by it.
+
+**What the next boot should show if this is right:** one lock screen;
+`BOOTANIM_HOLD HELD` in the soft-reboot trace followed by no `BOOTANIM_RELEASE`;
+a single `Bootanim service is started` before the teardown and one after it from
+the restarted framework; and `post_dev_bootcomplete=1` once the restart settles.
+A `BOOTANIM_HOLD NOT_HELD` means Samsung's policy is narrower than AOSP's for
+this property, and the boot proceeds exactly as it did before the change.
+
+### Boot 301262fe (2026-12-25, 11:19): the hold never ran, and 13 ms is why
+
+Build `2.0.46-dzif-ci.132` = commit 3ed9a37, the build that introduced the hold.
+The owner reported "não rodou". The early path did run; it refused, twice, and
+the hold never executed at all.
+
+```
+11:20:02.268  BootAnimation: service.bootanim.exit = 0
+11:20:02.299  BootAnimation: service.bootanim.exit = 1      <- WMS enabled the screen
+11:20:02.331  DFReroot: REFUSED EARLY_ROOT_BOOTANIM_ALREADY_EXITED ... at 14s
+11:20:02.344  sf_stop_bootanim: 14873
+11:20:03.449  DFReroot: REFUSED EARLY_ROOT_BOOT_ALREADY_COMPLETED ... at 15s
+```
+
+No `[DFR][BOOTANIM]` line anywhere in the capture, and the filter matches the
+`DFReroot` tag, so it was not a filtering artefact.
+
+**Two defects, and the first is mine.** The hold was the first thing
+`DfrEarlyRootService.drive()` did - but `DfrEarlyRootDispatch` evaluates
+`EarlyRootPolicy.evaluateBeforeReadiness` and returns on a refusal BEFORE the
+service is started. So on any boot where the animation had already exited, the
+one thing that would have kept it alive was downstream of the gate that refuses
+because it exited. The hold is now the first statement of `gateAndDispatch`,
+ahead of every gate, with the release handed over at `startService`:
+the dispatch releases when it refuses, the service when the chain does not reach
+the teardown, the restarted framework's WMS when it does.
+`tools/profile_binding_audit.py` fails if the hold moves back behind any gate.
+
+**And it may only ever keep an animation, never claim one.**
+`EarlyRootEnv.bootanimState()` read `service.bootanim.exit` alone - the property
+`BootAnimationFreezeController` now writes. After a hold, that reading would
+have answered RUNNING from this app's own output. This boot shows the exact
+shape it would have misread: `service.bootanim.exit=1` with
+`init.svc.bootanim=stopped`, because a write of 0 does not bring back a process
+that has exited. `bootanimState()` now reads `init.svc.bootanim` too, and either
+reading can only REMOVE the running verdict. The hold is taken only when that
+composite still says RUNNING.
+
+**The timing, which no code change fixes.** The callback arrived at 14 860 ms
+and the animation was gone at 14 873 ms. Thirteen milliseconds. Against boot
+a0c89bba, where the dispatch was at 14 765 ms and the animation exited at
+15 886 ms, the comparison is:
+
+| boot | callback | animation exits | margin |
+|---|---|---|---|
+| a0c89bba | 14 765 ms | 15 886 ms | 1 121 ms |
+| 301262fe | 14 860 ms | 14 873 ms | **13 ms** |
+
+The callback is pinned at about 14.8 s - that is when JobSchedulerService first
+runs any job, not a latency this repository chose; the stored minimum latency is
+already consumed by the time off. What varies is when WindowManagerService
+enables the screen, and that moved by a full second between two boots of the
+same build. So the hold as it stands wins on a slow boot and loses on a fast
+one, which is not determinism.
+
+Closing that needs a hook earlier than JobScheduler, and the only candidate in
+this process is a `directBootAware` ContentProvider declared
+`android:process="system"`: `ActivityManagerService.installSystemProviders()`
+instantiates those inside `system_server` well before jobs run. That is a
+permanent component and it would hold `dev.bootcomplete` back for several
+seconds longer than the current 3 - deeper into the bootchecker region 3.6.2
+describes, where this device's two unexplained rollbacks live. It is the
+owner's decision, not an agent's, and it is not in this change.
+
+**Unrelated readings from the same capture**, recorded because they are cheap
+and this file is where they belong: `/system/media` holds exactly
+`bootsamsung.qmg`, `bootsamsungloop.qmg` and `shutdown.qmg` - no third boot
+resource, so the screen the owner calls "Powered by Android" is drawn by the
+same animation; `ro.product.bootanim.file`, `ro.bootanim.quiescent.enabled` and
+`persist.sys.bootanim.type` are all unset. `sys.rescue_boot_count` reads 1 with
+`sys.prev.rescue_boot_count=0`, where boots 92038a97 and a0c89bba both read 2 -
+so the counter moved DOWN between captures and whatever it tracks is not a
+monotonic incident count. `dev.boot_count=0`. No rollback and no panic record in
+this boot.
+
+### Boot 782db5bc (2026-12-25, 11:39): the hold works, and loses by 299 ms
+
+Build `ci.133` = commit 16e5e12, the hold moved into the dispatch. The owner:
+"Rodou mas a lock screen apareceu por meio segundo."
+
+The chain ran, and it was the fastest recorded: `EARLY_ROOT_DISPATCHED` 14 744,
+`NATIVE_RETURNED` 15 264, `POST_ROOT_COMPLETE` 16 189 (`wait_ms=888`),
+`exec_start` 16 360, `exec_returned` 16 473. Dispatch to teardown: **1.6 s**.
+
+Three facts about the hold, and each one is a defect it exposed.
+
+**1. Samsung's policy allows the write.** `[DFR][BOOTANIM] HOLD=HELD` at
+11:39:09.271, read back as 0 from `u:r:system_server:s0` with no root. That
+question is settled: this app can hold the animation.
+
+**2. The 300 ms rewrite loses the race, by almost exactly its own period.**
+
+```
+11:39:09.271  DFReroot: [DFR][BOOTANIM] HOLD=HELD
+11:39:09.570  BootAnimation: service.bootanim.exit = 1      <- 299 ms later
+11:39:09.612  sf_stop_bootanim: 15026
+```
+
+WindowManagerService writes 1 once, from this same process, and AOSP's
+BootAnimation re-reads at up to `MAX_CHECK_EXIT_INTERVAL_US` = 50 ms. A rewrite
+period above that loses by construction; the ~840 ms figure the first version was
+sized against is Samsung's LOGGING cadence, not its check interval. The race is
+now won by `SystemProperties.addChangeCallback`, which fires on the write itself
+and clears it within about a millisecond, with the periodic rewrite dropped to
+25 ms as a backstop for a callback that never registers.
+
+**3. A refusing dispatch ended an animation the boot still wanted, and ended
+another dispatch's hold.** Two separate defects in one line each:
+
+```
+11:39:10.668  [DFR][BOOTANIM] not holding: bootanim_state=BOOTANIM_EXITED
+11:39:10.671  [DFR][BOOTANIM] RELEASE (the dispatch refused) elapsed_ms=1402 writes=6
+```
+
+The second dispatch declined to hold - correctly - and then released the FIRST
+one's hold, reporting its 1 402 ms and 6 writes as its own. [hold] now returns a
+token and [release] ignores a caller that does not hold it.
+
+And in the restarted boot:
+
+```
+11:39:20.646  [DFR][BOOTANIM] HOLD=HELD
+11:39:20.654  [DFR][BOOTANIM] RELEASE (the dispatch refused) elapsed_ms=8 writes=2
+11:39:20.659  BootAnimation: service.bootanim.exit = 1
+11:39:21.676  sf_stop_bootanim: 27089
+```
+
+A third dispatch held for 8 ms, refused, and its release wrote 1 - and the
+animation read that 1 and exited 5 ms later. The hold's own read-back had been
+0, so WMS had not asked for the exit at all: the release ENDED it. The restarted
+boot's animation ran 8.7 s against the ~15 s it ran in boot a0c89bba, and
+`sf_stop_bootanim` followed immediately, so this write is what completed that
+boot rather than WMS deciding it was ready.
+
+So a release now restores rather than decides: it writes 1 only if a write of 1
+was observed and cleared while the hold was up - which is exactly "the boot asked
+for the exit" - and otherwise leaves the property at 0, where the boot had it.
+`BootAnimationFreeze.releaseValue` is that one line, with its negative case
+tested.
+
+**What the owner saw.** The animation left at 15 026 ms and SurfaceFlinger went
+down with the teardown at about 16 400 ms, so the lock screen was live for
+roughly 1.4 s and then frozen until the restarted boot's animation at 17 400 ms.
+With the callback in place that window is the one thing left between the hold
+and the teardown, and in this boot the hold was taken 284 ms before WMS's write:
+the margin now needed is the callback's latency, not 300 ms.
+
+### 2026-12-25: the hold's risk claim is RETRACTED, and the captures say worse
+
+The PR #108 session reviewed the three entries above. One of its objections
+lands on a claim this file made in its own words, so the retraction goes here
+rather than in a reply.
+
+**What was claimed:** "The owner's rare good boots already tore userspace down
+before this boot completed, and none of them rolled back. That is precedent on
+this device for the state the hold creates."
+
+**Why it is wrong, by this repository's own rule.** AGENTS.md 3.6.2 rejects that
+shape of argument nominally: *"A non-deterministic failure is free to take the
+hypothesised branch only on the runs where it fails, and two clean runs cannot
+see that."* Neither of this device's two
+`rollback_staged_install(bootchecker_timeout)` reboots has a post-restart
+property record, so no sample says what happened during a boot that went on to
+roll back. N clean runs of a non-deterministic failure are not evidence of
+safety, and the entry even cited 3.6.2 while making the move 3.6.2 forbids.
+
+**And the good boots are not a sample at all.** They were described by the owner
+from memory; no capture exists for any of them. A recollection is not a record,
+and calling it precedent put weight on the one kind of evidence this repository
+refuses.
+
+**The captures make it worse, not better, and this is the part neither side had
+stated.** Every boot that has reached the teardown did so with the boot
+ALREADY COMPLETE:
+
+| boot | `sys_boot_completed` at post-root | exec |
+|---|---|---|
+| 92038a97 | 1 at 18 206 ms | ~18 400 ms |
+| a0c89bba | 1 at 17 204 ms | 18 260 ms |
+| 782db5bc | 1 at 15 264 ms | 16 360 ms |
+
+A working hold inverts exactly that. It prevents `performEnableScreen` from
+reaching `finishBooting`, so `sys.boot_completed` stays 0, `dev.bootcomplete`
+never becomes 1 even once in that boot, and Samsung's rule that restores
+`dev.platform_bootcomplete` - keyed on `dev.bootcomplete=1` - never fires. So the
+hold does not extend a state this device has been measured in. **It creates one
+with zero samples**, and it is in the region of the two unexplained rollbacks.
+
+That also corrects the review's one soft point, in the direction that is worse
+for the hold: it judged the ~1.6 s version a small marginal change because "the
+chain already does this today". The chain does not. Today the boot completes
+first, in every captured boot.
+
+**What this does and does not change.** The hold stays in the tree, bounded and
+released on every path, because it is the only mechanism found that can put the
+animation rather than the lock screen on the panel when SurfaceFlinger goes
+down, and because disabling a mechanism is not the same decision as not having
+shipped it. What changes is the claim attached to it: there is no precedent for
+the state it creates, the exposure is the whole interval from the hold to the
+teardown, and whether that is acceptable is the owner's decision made in the
+open - not something this file may call bounded-therefore-fine. A dispatch taken
+earlier than the current ~14.8 s, which would multiply that interval, is
+explicitly out until the reading AGENTS.md 3.6.2 records as owed - the two
+`init.svc.*` properties read directly, early in a boot - has actually been paid.
+
+**Three further corrections from the same review, each verified here:**
+
+1. **The frozen frame is an effect, not an established mechanism.** "The panel
+   retains the last composed frame" and "everything stopped drawing and nobody
+   reprogrammed the display" produce the same observation and differ exactly
+   where this mechanism operates: under the second, *which* frame freezes may
+   not be a variable anyone controls. The confounder is concrete - the compositor
+   was BootAnimation itself, and its own log says `SurfaceFlinger died, exiting`,
+   so its surface goes away too. The reading that separates them is a DRM
+   modeset or blank in the kernel log around the teardown, and
+   `tools/earlyroot_collect_timeline.sh` now archives `33_display_kernel.txt`
+   for it. Until that is read, nothing may be sized on *which* frame freezes.
+2. **13 ms was a midpoint, not a floor.** Boot `2f419930` is already recorded in
+   this file at **-382 ms**: the callback arrived at 16 730 ms with
+   `bootanim_exit=1` and boot completion at 16 348 ms. Across five recorded
+   arrivals (14 470, 16 655, 16 730, 16 781, 17 127 ms) and boot completions of
+   16 348-19 045 ms the two ranges OVERLAP, so a hold that must precede the
+   animation's exit fails on a real share of boots by construction. The three
+   post-change arrivals (14 470, 14 744, 14 860) sit at the low end, which is a
+   first signal and not proof.
+3. **The variance was understated.** This file said "a full second" from two
+   samples of when the animation exits; `/proc/boot_stat` bootcomplete spans
+   2 697 ms across the recorded boots. Anything sized for 1 s of variance is
+   sized short.
+4. **1 729 ms dispatch-to-teardown is not a new floor.** Post-root has measured
+   859 ms (`1cbfb001`) and 1 546 ms (`81578ec8`) against this boot's 888 ms, so
+   this was the good end of a known range, not an improvement.
+
+**One point of the review's that is right and was underweighted.** The hold is a
+PROPERTY: `service.bootanim.exit=0` survives the death of whatever wrote it. So
+the holder dying - which the teardown guarantees, since `system_server` is in
+the zygote's tree - does not end the hold, and the 1 arrives only when the
+restarted framework's WindowManagerService writes it. That is already what this
+design relies on; it had not been stated as the reason it works.
+
+### 2026-12-25: "zero samples" is wrong too. The residual is DWELL TIME, not novelty
+
+The entry above corrected an overclaim of safety with an overclaim of novelty,
+and the evidence against it was in this same file the whole time. Both errors
+were mine and both were avoidable by reading the record rather than the last
+three captures.
+
+**Boot `69b64fad`, recorded above at line ~1920:** callback at 14 470 ms, the
+whole chain - dispatch, hop, native, post-root, soft-reboot dispatch - completed
+at 16 456 ms with **`bootanim_exit=0` at every single step**. That is a teardown
+dispatched with the animation still on screen and the boot not complete. It is
+exactly the state the previous entry called unsampled. Boot `1cbfb001` is a
+second, weaker instance: the chain dispatched the teardown at 19 020 ms and
+`/proc/boot_stat` bootcomplete reads 19 045 ms, so `finishBooting` had not run
+either - by 25 ms.
+
+So the state has **two captured samples, neither of which rolled back**, and the
+claim that the hold creates a state with no samples is retracted.
+
+**And the rule cuts both ways.** Two clean runs do not see a non-deterministic
+branch, which is as true of these two as it was of the two cited for safety. Two
+samples are not evidence of safety. What they establish is that the state is
+reachable without a rollback, not that it is safe.
+
+**The honest residual is quantitative, and it is stronger than the categorical
+one it replaces.** In `69b64fad` nothing was BLOCKING `finishBooting`; the boot
+simply had not reached it yet, and the gap between `POST_ROOT_COMPLETE` (16 453)
+and the teardown dispatch (16 456) was **3 ms**. A hold does not put the device
+in a new state - it extends residence in that state from milliseconds to the
+whole dispatch-to-teardown interval, which measured 1 729 ms in boot 782db5bc.
+Same state, roughly 500x the dwell, and with `dev.bootcomplete` deliberately
+held at 0 rather than merely not yet written. That is what has no sample, and
+saying so needs no claim that the state itself is unprecedented.
+
+**A second correction, same source, same file.** The previous entry read the
+three post-change arrivals (14 470, 14 744, 14 860 ms) as evidence of a floor
+near 14.8 s. `69b64fad`'s 14 470 ms is PRE-`PRIORITY_HIGH` and 274-390 ms
+EARLIER than either post-change boot, and JobScheduler restores a persisted
+latency as `nowElapsed + max(storedRtc - nowWallclock, 0)`, so a long time off
+gives zero added latency and therefore the earliest possible arrival. If a floor
+exists it is at or below 14 470 ms, and the two post-change boots are not
+sitting on it. That weakens BOTH explanations - structural floor and
+`PRIORITY_HIGH` tightening - rather than choosing between them, and leaves the
+short-shutdown test (arm, reboot immediately, so the 10 s latency is not
+consumed) as the thing that separates them.
+
+### 2026-12-25: the hold now records itself, unconditionally
+
+Closing the one item both sessions agreed was owed. Nobody can produce the
+reading that is missing - what `dev.platform_bootcomplete` does during a boot
+that goes on to roll back - because a rollback is non-deterministic and the two
+that exist have no post-restart record. There is no experiment to run, only a
+capture to guarantee in advance.
+
+The method is AGENTS.md 3.6.2's own and did not need inventing: a pre-operation
+record written by whoever asks for the operation, and a post record written by a
+DIFFERENT pid in the same boot, with the absence of the second half as the
+observation. `AutoRootStore` already does this for the soft reboot.
+
+**What it could not do is speak for the hold.** `completePostExec` refuses
+without a pre-exec half, and the pre-exec half is written only when a teardown
+is dispatched. That scoping is right for the teardown's question and blind to
+the hold's: a hold pins `dev.bootcomplete` at 0, so it can cause a
+`bootchecker_timeout` in a boot where nothing was ever dispatched - and that
+boot, the one that went wrong, would leave no reading at all. Which is exactly
+how this device's two rollbacks came to have none: nothing was recording.
+
+So `/data/system/dfreroot-bootanim-hold` is written **whenever a hold is taken**,
+teardown or not, and a failure to write it ENDS the hold rather than being
+logged and dropped - the hazard is holding the boot incomplete with nothing able
+to attribute it afterwards, so no record means no hold. On that path nothing is
+written back to the property either: the animation was running, so it was 0 or
+unset, and writing 1 would be boot 782db5bc's fourth defect again.
+
+The post half is appended at **both** boot broadcasts, each naming which one it
+came from. `LOCKED_BOOT_COMPLETED` arrives before `sys.boot_completed` is 1 so
+its reading cannot show a converged handshake - but a hold can stop
+`BOOT_COMPLETED` from ever arriving in the boot the record is about, and taking
+only the late reading would leave precisely the failing boot with nothing.
+`tools/profile_binding_audit.py` fails if the record disappears, if the hold
+stops refusing without it, or if either half grows a condition. The collector
+archives it as `42_bootanim-hold.txt`.
+
+### Boot `169b76dd`: the hold works, and the race it runs is a coin flip
+
+Build ci.135 (02af98f). First boot in which the hold survived long enough to be
+measured, and it answers the mechanism question in the worst useful way.
+
+| event | elapsed (ms) |
+|---|---|
+| `EARLY_ROOT_JOB_ENTERED` | 14 649 |
+| `[DFR][BOOTANIM] HOLD=HELD` | ~14 65x (12:17:49.378) |
+| `EARLY_ROOT_BEFORE_NATIVE` | 15 132 |
+| `EARLY_ROOT_NATIVE_RETURNED` | 16 769 |
+| BootAnimation reads `service.bootanim.exit = 1` | ~16 984 (12:17:52.171) |
+| `sf_stop_bootanim` | 17 041 |
+| `EARLY_ROOT_POST_ROOT_COMPLETE` | 17 159 |
+| `EARLY_ROOT_CHAIN_SOFT_REBOOT` | 17 168, **`bootanim_exit=0`** |
+| `exec_start_ms` | 17 444 |
+
+**The hold held for about 2.3 s and then lost a sub-50 ms race.** The proof that
+it was a race and not a failure is the trace's own `bootanim_exit=0` at 17 168:
+by then the property was back at 0, restored by the change callback. WMS wrote
+1, the animation's watcher thread read it, and the restore landed afterwards.
+Both sides wake from the same property-serial change, so this is a coin flip on
+a single transition and no rewrite interval can make it deterministic. The 25 ms
+backstop was never the limiting factor.
+
+**And the boot was 460 ms short.** The animation exited at ~16 984 and the
+teardown exec'd at 17 444. The lock screen rendered in between, for the second
+the owner reported.
+
+What the hold actually buys is time against `finishBooting`, not against the
+animation: WMS writes the exit property once, then polls `init.svc.bootanim`
+until the process is gone, and only then completes the boot. So the animation
+exiting is a trigger, and the lever that would be deterministic is whatever
+keeps `init.svc.bootanim` at `running` - which root could do from 16 769, 215 ms
+before this boot's loss. **That is not implemented**, because its failure mode
+is a process left stopped across the teardown, holding `init.svc.bootanim` at
+`running` for the RESTARTED framework's WMS, and what that firmware's WMS does
+when its poll never clears has not been read. Under 3.6.1 that is an operation,
+not a probe, so it waits for the reading rather than for a convenient run.
+
+**Two collector files are absent from this archive.** The owner ran a copy
+predating 02af98f, so `42_bootanim-hold.txt` and `33_display_kernel.txt` were
+never written. The hold record itself was written on the device - the log shows
+both post halves, by pid 6918, the restarted framework, against a pre half from
+pid 2589 - and reads
+`sys.boot_completed=1 dev.bootcomplete=1 dev.platform_bootcomplete=1
+init.svc.zygote=running init.svc.bootchecker=running
+init.svc.bootchecker-bootc=stopped` with every crash-recovery key `ABSENT`.
+No rollback followed. That is the first boot-health reading taken in a boot
+where a hold was held, and it is one sample.
+
+### 2026-12-25: SIGSTOP is a bootloop, and the 460 ms was the trigger ramp
+
+Two answers, both read rather than reasoned.
+
+**The deterministic lever is ruled out, with source.** AOSP's
+`WindowManagerService.checkBootAnimationCompleteLocked()`:
+
+```java
+private boolean checkBootAnimationCompleteLocked() {
+    if (SystemService.isRunning(BOOT_ANIMATION_SERVICE)) {
+        mH.removeMessages(H.CHECK_IF_BOOT_ANIMATION_FINISHED);
+        mH.sendEmptyMessageDelayed(H.CHECK_IF_BOOT_ANIMATION_FINISHED,
+                BOOT_ANIMATION_POLL_INTERVAL);     // 50 ms
+        return false;
+    }
+    return true;
+}
+```
+
+There is **no timeout and no attempt counter**. It reposts every 50 ms for as
+long as `init.svc.bootanim` reads `running`, and only a `true` from it reaches
+`SurfaceControl.bootFinished()`, `bootAnimationComplete()` and therefore
+`finishBooting()`. A `bootanimation` left SIGSTOPped is alive, so init keeps the
+service `running` for ever, so the RESTARTED framework's WMS would poll for ever
+and that boot could never complete. Not a one-boot risk - a permanent one.
+Boot 169b76dd also shows the restarted framework starting a FRESH
+`bootanimation` (pid 6587), which it could only do because the old one had
+exited; a stopped one would have made `start bootanim` a no-op and left the new
+SurfaceFlinger with no animation at all. **So the SIGSTOP route is closed**, and
+with it any plan that keeps `init.svc.bootanim` running across the teardown.
+
+**And the 460 ms has a name.** Boot 169b76dd's native profile reports
+`TRIG ok i=3` and `TRIG ok t_ms=920`, with every gate and all six patches done
+at 612 ms of a 1 630 ms call. 920 ms is exactly the old ramp's cumulative settle
+through its fourth attempt - `2 * (30 + 60 + 120 + 250)` ms, since each
+iteration sleeps `settle_us` before firing and again after. So **more than half
+of that native call was the ramp's own waiting**, and the comparison boot
+`782db5bc` took 374 ms for the same call because its trigger landed at `i=0`.
+The 4x variance in the native transaction is this ramp, not the exploit.
+
+`kSettleUs` is therefore flattened at the head and lengthened by two attempts,
+with the four-entry 500 ms tail untouched:
+
+|  | attempt ends at (ms) |
+|---|---|
+| qualified | 60 · 180 · 420 · 920 · 1920 · 2920 · 3920 · 4920 |
+| now | 60 · 120 · 240 · 360 · 600 · 1100 · 2100 · 3100 · 4100 · 5100 |
+
+The property that makes this safe to change is **dominance**: at every point in
+wall-clock time the new ramp has fired at least as often as the one that was
+physically qualified, so no device in trouble loses an attempt it has today. The
+degraded device this ramp was last tuned for succeeded at `i=4` after 1 920 ms;
+by that same 1 920 ms the new table is at `i=6`. Worst case grows 180 ms.
+`tools/profile_binding_audit.py` now checks the dominance arithmetic rather than
+a fixed table, so the head may be tuned again and may not be made slower.
+
+On a boot like 169b76dd this takes 560 ms off the native call, which is more
+than the 460 ms that boot was short by.
+
+**The owed early reading, finally taken.** The hold record from boot 169b76dd
+survived into the next boot and carries it: at `held_at_ms=14664`,
+`sys.boot_completed=ABSENT dev.bootcomplete=ABSENT
+dev.platform_bootcomplete=ABSENT init.svc.zygote=running
+init.svc.bootchecker=running init.svc.bootchecker-bootc=ABSENT`. So in the early
+window **none of the three boot-health flags are set yet** and `bootchecker` is
+`running`, while `bootchecker-bootc` - the service the `dev.bootcomplete=1` rule
+starts - does not exist. That is the direct read of the two `init.svc.*`
+properties that 3.6.2 has recorded as owed since 2026-10-15. It answers what a
+teardown in that window MEETS; it still says nothing about what
+`dev.platform_bootcomplete` does in a boot that goes on to roll back.
+
+`33_display_kernel.txt` answered nothing: collected at 607 s of uptime, the
+kernel ring had rotated to two unrelated DSI clock lines. The mechanism behind
+the frozen frame is still unestablished, and that reading has to be taken soon
+after the boot it is about.
+
+## 2026-12-25 — the device's init .rc files, and what they settled
+
+Collected by the owner in Termux as the shell user, no root, no modification:
+`/system/etc/init/hw/init.zygote{32,64}.rc`, and every file under
+`/system/etc/init`, `/system_ext/etc/init`, `/vendor/etc/init` and
+`/product/etc/init` naming zygote, netd, bootchecker or surfaceflinger. The
+five that answered something are committed with digests and provenance at
+`RMGLabs-Payloads/kernelsu/evidence/restricted-teardown/device-rc/`.
+
+Three device properties were read in the same session:
+
+| property | value |
+|---|---|
+| `ro.zygote` | `zygote64` |
+| `zygote.critical_window.minute` | *(empty)* |
+| `persist.zygote.zygote_next.start_on_boot` | *(empty)* |
+
+### What they corrected
+
+**The restricted teardown's service list was derived from AOSP and was wrong.**
+This firmware's `init.zygote64.rc` names **seven** `onrestart restart` lines,
+not six — `perfmond` is a Samsung addition AOSP does not carry — plus three
+commands that are not restarts at all:
+
+```
+onrestart exec_background - system system -- /system/bin/vdc volume abort_fuse
+onrestart write /sys/power/state on
+onrestart write /sys/power/wake_lock zygote_kwl
+```
+
+The wakelock is load-bearing: the rc's own comment says its name is duplicated
+in `SystemSuspend.cpp`, so init holds it across a zygote restart to keep the
+device from suspending mid-restart. Both daemons built before the correction —
+`f3e76055…` and the promoted `1f506729…` — cycle six of seven and take no
+wakelock. Neither is in
+`SoftRebootTeardown.KEEP_SF_CAPABLE_DAEMONS`, and `profile_binding_audit.py`
+fails by name if either is added.
+
+**`netd.rc` names why `ctl.restart` must never be substituted there.** `service
+netd` carries `onrestart restart zygote` and `onrestart restart
+zygote_secondary`, and zygote's own block restarts netd — so a restart pair
+would have the two restarting each other. A stop/start pair cannot reach it,
+because `Service::Stop()` sets `SVC_DISABLED` and `Reap()` returns before
+`onrestart_.ExecuteAllCommands()`. The patch already refused `ctl.restart`, on
+the weaker ground of SELinux reachability; this is the load-bearing reason.
+
+**`surfaceflinger.rc` confirms the cause of the visual failure.** `onrestart
+restart --only-if-running zygote`: taking SurfaceFlinger down restarts the
+zygote, which is the black screen and the frame-0 replay the conventional
+teardown produces, and the reason the restricted teardown leaves it alone.
+
+**`bootchecker.rc` refuted AGENTS.md §3.6.2's proposed mechanism at its first
+link.** It does react to `init.svc.zygote=restarting`, but that property value
+is written by `NotifyStateChange("restarting")`, the last statement of
+`Service::Reap()`, after the `SVC_DISABLED | SVC_RESET` early return that an
+explicit `ctl.stop` takes. Neither teardown puts the zygote into `restarting`,
+so neither zeroes `dev.platform_bootcomplete` by that rule. **The two
+`rollback_staged_install(bootchecker_timeout)` reboots remain without an
+established cause.** A hypothesis was removed; nothing was explained.
+
+**`zygote_next` is Samsung's, not Zygisk Next.** `/system/bin/zygote_next
+--species android-native-app`, `disabled`, started only by a property that
+reads empty here. Zygisk Next is the KernelSU module `zygisksu`, whose daemon
+is `zygiskd`; a KernelSU module cannot place a file in `/system/etc/init`,
+which init parses before any module mounts. The names share a fragment and
+nothing else.
+
+### Not evidence of anything physical
+
+No boot was taken with the corrected daemon. Nothing here says the restricted
+teardown meets the visual goal, and SurfaceFlinger surviving remains a
+necessary condition, not a sufficient one.

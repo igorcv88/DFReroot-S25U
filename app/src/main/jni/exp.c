@@ -2385,8 +2385,41 @@ Java_org_lsposed_lspromise_DirtyFrag_runAll(JNIEnv *env, jobject thiz) {
      * mutex claimed LATE, which today ends the loop with zero grace for a stage 2
      * mid-flight, and a log that called four vacuous waits "attempts".
      */
-    static const useconds_t kSettleUs[8] = {
-        30000, 60000, 120000, 250000, 500000, 500000, 500000, 500000
+    /*
+     * The head was flattened on 2026-12-25, and boot 169b76dd is the reason.
+     *
+     * That run reported `TRIG ok i=3` and `TRIG ok t_ms=920`, which is exactly
+     * the old ramp's cumulative settle through its fourth attempt
+     * (2 * (30 + 60 + 120 + 250) ms, since every iteration sleeps settle_us
+     * before firing AND after). So 920 ms of that boot's 1 630 ms native call
+     * was the ramp's own waiting, not the kernel's work - the gates and all six
+     * patches were done at 612 ms. The teardown exec'd 460 ms after the boot
+     * animation had already gone, so the ramp's head is what cost that boot its
+     * window.
+     *
+     * The new table is chosen so that no device can lose an attempt to it. At
+     * every point in wall-clock time it has fired at least as many times as the
+     * old one:
+     *
+     *     attempt i ended at (ms)   old:  60  180  420  920 1920 2920 3920 4920
+     *                               new:  60  120  240  360  600 1100 2100 3100 4100 5100
+     *
+     * The degraded device this ramp was last tuned for succeeded at i=4 after
+     * 1 920 ms; by that same 1 920 ms the new table is at i=6. Two extra
+     * attempts, 180 ms more worst case, and a head that costs a boot in trouble
+     * 560 ms less to reach its fourth try.
+     *
+     * The tail of four 500 000 entries is deliberately untouched: that is the
+     * timing this device has always worked with, and the head is only allowed
+     * to be fast in FRONT of it. Firing more often before the mutex is claimed
+     * is provably cheap - stage 1's first action is
+     * openat("/dev/df", O_CREAT|O_EXCL), so a second orphan either claims it
+     * first or exits, and either way one stage 2 runs - which is the same
+     * reasoning the firing/polling split already rests on.
+     */
+    static const useconds_t kSettleUs[10] = {
+        30000, 30000, 60000, 60000, 120000, 250000,
+        500000, 500000, 500000, 500000
     };
     /*
      * The poll interval and the ceiling on cumulative settle. 500 000 is the

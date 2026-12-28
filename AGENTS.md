@@ -490,6 +490,55 @@ restarting its own boot watchdog, and the rule that restores that flag is keyed
 on `dev.bootcomplete=1`. So a restart the framework survives can still leave the
 firmware believing the boot never completed.
 
+**That mechanism is REFUTED at its first link, and the refutation explains
+nothing.** On 2026-12-25 the device's own rc files were collected and read
+(`RMGLabs-Payloads/kernelsu/evidence/restricted-teardown/device-rc/`, with
+digests and provenance). `bootchecker.rc` does carry that rule, verbatim. But
+`init.svc.zygote=restarting` is written by `NotifyStateChange("restarting")`,
+which is the **last** statement of `Service::Reap()` in
+`system/core/init/service.cpp` — reached only after
+
+```cpp
+    if (flags_ & (SVC_DISABLED | SVC_RESET))  {
+        NotifyStateChange("stopped");
+        return;
+    }
+```
+
+has not fired. `Service::Stop()` sets `SVC_DISABLED`, and every teardown here
+goes through `ctl.stop`: the conventional one through the bare `stop` that
+`ControlDefaultServices()` expands, the restricted one through explicit
+per-service stops. **So the zygote never enters `restarting` on either path,
+`dev.platform_bootcomplete` is never zeroed by that rule, and `bootchecker` is
+never restarted by it.**
+
+Read what that does and does not do. It removes the one mechanism this
+repository had written down for the two `rollback_staged_install
+(bootchecker_timeout)` reboots. It does not explain them, and it is not a
+clearance: **those two reboots remain without an established cause**, and the
+paragraphs below — the non-reproduction, the unread service state at ~27 s —
+stand exactly as they did.
+
+One adjacent path was found in the same read and is **not** reachable from
+either teardown, recorded so the next investigation does not have to find it
+again. The crash block of `Reap()` is guarded by `|| !boot_completed`, so
+before `sys.boot_completed` is set, any *unclean* exit of a `critical` or
+`updatable` service counts at once with no window; `netd` is `updatable`, and
+passing four sets `sys.init.updatable_crashing=1`, which is what notifies
+`update_verifier` and `apexd` — the rollback machinery itself. That block sits
+**after** the `SVC_DISABLED` early return, so an explicit stop does not reach
+it either. It is the closest thing to a named mechanism for those reboots that
+anyone has found, and the path to it is not one this chain takes.
+
+Two further readings from the same collection, both of which close questions
+rather than open them. `zygote.critical_window.minute` reads EMPTY, so zygote's
+`critical window=${zygote.critical_window.minute:-off}` resolves to `off` and
+the crash-counter reboot cannot fire on this firmware at all. And
+`surfaceflinger.rc` carries `onrestart restart --only-if-running zygote`, which
+is why taking SurfaceFlinger down restarts the zygote — the mechanism behind
+the black screen and the frame-0 animation replay, and the reason the
+restricted teardown leaves SurfaceFlinger alone.
+
 **MEASURED on 2026-10-15: the flags DO come back, which is evidence against the
 proposed mechanism and not a refutation of it.** This section
 used to carry the question "does anything set `dev.bootcomplete=1` again after a

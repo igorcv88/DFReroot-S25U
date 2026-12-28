@@ -94,6 +94,30 @@ $JAVAC -nowarn -d "$OUT" \
     tools/tests/EarlyRootPolicyTest.java
 java -cp "$OUT" EarlyRootPolicyTest
 
+# The boot-animation hold. Its policy decides whether a device can sit in a boot
+# animation whose boot never completes, so the budget and the read-back verdict
+# are asserted here rather than reviewed.
+$JAVAC -nowarn -d "$OUT" \
+    app/src/main/java/com/polygraphene/df/reroot/BootAnimationFreeze.java \
+    tools/tests/BootAnimationFreezeTest.java
+java -cp "$OUT" BootAnimationFreezeTest
+
+# The soft-reboot phase record: the only instrument that decomposes the
+# dispatch, since the trace beside it keeps just its last phase.
+$JAVAC -nowarn -d "$OUT" \
+    app/src/main/java/com/polygraphene/df/reroot/SoftRebootTiming.java \
+    tools/tests/SoftRebootTimingTest.java
+java -cp "$OUT" SoftRebootTimingTest
+
+# Which teardown the soft reboot asks for. The negative cases ARE the gate:
+# the allowlist is empty, so every digest must select the conventional
+# teardown, and the two keepsf daemons built before the service list was
+# corrected must be refused by name.
+$JAVAC -nowarn -d "$OUT" \
+    app/src/main/java/com/polygraphene/df/reroot/SoftRebootTeardown.java \
+    tools/tests/SoftRebootTeardownTest.java
+java -cp "$OUT" SoftRebootTeardownTest
+
 # DFInstaller's root authorization. The permissive cases are the point: the
 # Activity used to decide it had root by substring-testing stdout, stderr and
 # [rc=N] concatenated together, so a refusal that merely echoed uid=0 enabled

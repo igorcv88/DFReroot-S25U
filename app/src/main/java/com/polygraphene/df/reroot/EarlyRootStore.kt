@@ -410,12 +410,13 @@ object EarlyRootStore {
      * the same rule [trace] states and the reason its failure is returned.
      */
     fun writeRearm(bootId: String, action: String, delivery: String,
-                   outcome: String, elapsedMs: Long,
-                   detail: String): String? = synchronized(lock) {
+                   outcome: String, elapsedMs: Long, detail: String,
+                   persist: String? = null,
+                   persistWaitMs: Long = -1L): String? = synchronized(lock) {
         if (bootId.isEmpty()) return "boot_id unavailable"
         if (elapsedMs < 0) return "monotonic_clock_unavailable"
         val body = EarlyRootPolicy.formatRearmAttempt(
-            bootId, action, delivery, outcome, elapsedMs, detail)
+            bootId, action, delivery, outcome, elapsedMs, detail, persist, persistWaitMs)
         // The vocabulary is closed, as it is for a trace step: a record this
         // build cannot read back would leave the writer believing it had one.
         if (EarlyRootPolicy.parseRearmAttempt(body) == null) {

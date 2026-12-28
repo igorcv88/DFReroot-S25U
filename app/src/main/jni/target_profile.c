@@ -337,8 +337,8 @@ const struct TargetProfile DFR_PROFILE_DZIF_OWO = {
      * dispatches to it.
      */
     .ksud_sha256 =
-        "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e04937545439db",
-    .ksud_size        = 5820488,
+        "19599ff7adb63f123017fce67e979e49c57a682d0c2242d96bb5359438558ebb",
+    .ksud_size        = 5826112,
     .post_root_record = "/data/system/dfreroot-post-root",
     .kernelsu_version = 32601,
     .kernelsu_uapi_version = 2,

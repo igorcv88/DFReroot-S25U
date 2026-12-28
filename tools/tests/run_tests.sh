@@ -86,3 +86,8 @@ rm -f "${TMPDIR:-/tmp}/dfr_scm_test.$$"
 cc -O1 -Wall -Werror -o "${TMPDIR:-/tmp}/dfr_loop_test.$$" tools/tests/test_helper_loop.c
 "${TMPDIR:-/tmp}/dfr_loop_test.$$"
 rm -f "${TMPDIR:-/tmp}/dfr_loop_test.$$"
+# Whether a bundled ksud implements the contract the app blocks on, which no
+# digest can say. Written after a run completed the whole native chain and
+# then failed at POST_ROOT because the daemon shipped was built for a
+# different staging profile and never writes the record.
+python3 -I tools/tests/test_ksud_contract_host.py

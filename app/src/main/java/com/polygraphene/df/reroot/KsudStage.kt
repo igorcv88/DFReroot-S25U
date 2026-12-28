@@ -60,8 +60,8 @@ object KsudStage {
                 "S938BXXUCDZIF_OWOCDZIF:user/release-keys",
         assetName = "ksud-dzif-owo",
         sha256 =
-            "d717d19252ee548e454b4edf3cf353c943c4236ed490c4b1c4e04937545439db",
-        size = 5820488L,
+            "19599ff7adb63f123017fce67e979e49c57a682d0c2242d96bb5359438558ebb",
+        size = 5826112L,
     )
 
     private fun currentSpec(): KsudSpec? = when (Build.FINGERPRINT) {
